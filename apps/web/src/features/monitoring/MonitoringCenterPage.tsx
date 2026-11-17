@@ -83,6 +83,7 @@ import {
   CODEX_CONFIG,
   DEVIN_CONFIG,
   KIMI_CONFIG,
+  PLUGIN_CONFIG,
   XAI_CONFIG,
   refreshQuotaWithConfig,
   type QuotaConfig,
@@ -274,6 +275,7 @@ export function MonitoringCenterPage() {
   const codexQuota = useQuotaStore((state) => state.codexQuota);
   const devinQuota = useQuotaStore((state) => state.devinQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
+  const pluginQuota = useQuotaStore((state) => state.pluginQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
   const sharedQuotaStores = useMemo<MonitoringQuotaStores>(
     () => ({
@@ -282,15 +284,17 @@ export function MonitoringCenterPage() {
       codexQuota,
       devinQuota,
       kimiQuota,
+      pluginQuota,
       xaiQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, devinQuota, kimiQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, devinQuota, kimiQuota, pluginQuota, xaiQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
   const setDevinQuota = useQuotaStore((state) => state.setDevinQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
+  const setPluginQuota = useQuotaStore((state) => state.setPluginQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
   const [selectedAccount, setSelectedAccount] = useState(
     () => initialMonitoringCenterUiState.current.selectedAccount
@@ -1355,6 +1359,12 @@ export function MonitoringCenterPage() {
             setKimiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.kimiQuota, target.file)
           );
+        case 'plugin':
+          return run(
+            PLUGIN_CONFIG,
+            setPluginQuota,
+            getCredentialScopedQuotaState(sharedQuotaStores.pluginQuota, target.file)
+          );
         case 'devin':
           return run(
             DEVIN_CONFIG,
@@ -1377,6 +1387,7 @@ export function MonitoringCenterPage() {
       setCodexQuota,
       setDevinQuota,
       setKimiQuota,
+      setPluginQuota,
       setXaiQuota,
       t,
     ]

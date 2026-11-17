@@ -310,3 +310,84 @@ describe('accountOverviewQuotaTargets', () => {
   });
 });
 
+
+describe('accountOverviewQuotaTargets plugin providers', () => {
+  it('resolves plugin quota targets for credentials advertising supports_quota', () => {
+    const authStateByRowId = new Map<string, MonitoringAccountAuthState>([
+      [
+        'account@example.com',
+        createAuthState({
+          files: [
+            {
+              name: 'commandcode-cli-abc.json',
+              type: 'commandcode',
+              authIndex: '9',
+              label: 'Command Code Go · 官方 CLI',
+              supports_quota: true,
+              quota_provider: 'commandcode',
+              quota_plugin_id: 'commandcode',
+            },
+            {
+              name: 'plain-codex.json',
+              type: 'codex',
+              authIndex: '1',
+              label: 'Codex',
+            },
+          ],
+          enabledState: 'enabled',
+        }),
+      ],
+    ]);
+
+    const result = buildMonitoringAccountQuotaTargetsByRowId(
+      [
+        createAccountRow({
+          id: 'account@example.com',
+          account: 'account@example.com',
+          authIndices: ['9', '1'],
+        }),
+      ],
+      authStateByRowId
+    );
+
+    const targets = result.get('account@example.com') ?? [];
+    expect(targets.map((target) => `${target.provider}:${target.authIndex}`)).toEqual([
+      'codex:1',
+      'plugin:9',
+    ]);
+    expect(targets[1].file.name).toBe('commandcode-cli-abc.json');
+    expect(targets[1].authLabel).toBe('Command Code Go · 官方 CLI');
+  });
+
+  it('does not resolve plugin targets for credentials without supports_quota', () => {
+    const authStateByRowId = new Map<string, MonitoringAccountAuthState>([
+      [
+        'account@example.com',
+        createAuthState({
+          files: [
+            {
+              name: 'commandcode-cli-abc.json',
+              type: 'commandcode',
+              authIndex: '9',
+              label: 'Command Code Go · 官方 CLI',
+            },
+          ],
+          enabledState: 'enabled',
+        }),
+      ],
+    ]);
+
+    const result = buildMonitoringAccountQuotaTargetsByRowId(
+      [
+        createAccountRow({
+          id: 'account@example.com',
+          account: 'account@example.com',
+          authIndices: ['9'],
+        }),
+      ],
+      authStateByRowId
+    );
+
+    expect(result.get('account@example.com') ?? []).toEqual([]);
+  });
+});

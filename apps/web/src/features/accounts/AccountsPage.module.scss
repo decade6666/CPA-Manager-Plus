@@ -2001,6 +2001,12 @@
   min-width: 0;
 }
 
+// Plugin quota credentials (e.g. Command Code) stack one full-width window per
+// row, matching the grouped model-window style of built-in providers.
+.quotaWindowGridStacked {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .quotaWindowGrid > .quotaWindowCard:only-child,
 .quotaWindowGrid > .quotaWindowCard:nth-child(3):last-child,
 .quotaWindowGrid > .quotaWindowCard:nth-child(5):last-child {

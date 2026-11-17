@@ -26,6 +26,7 @@ import {
   selectAccountQuotaMainListWindows,
   selectMetaQuotaListWindows,
   getQuotaWindowReadableLabel,
+  resolveMainListQuotaWindowLimit,
 } from './accountsPagePresentation';
 import type { AccountRow } from './accountRows';
 import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
@@ -1066,5 +1067,41 @@ describe('accountsPagePresentation', () => {
       expect(formatQuotaRemainingPercentDisplay('', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('80%')).toBe('剩余 80%');
     });
+  });
+});
+
+describe('resolveMainListQuotaWindowLimit', () => {
+  const pluginRaw = {
+    name: 'commandcode-cli-abc.json',
+    type: 'commandcode',
+    supports_quota: true,
+    quota_provider: 'commandcode',
+    quota_plugin_id: 'commandcode',
+  } as AccountRow['raw'];
+
+  it('shows all three plugin quota windows in both layout modes', () => {
+    const row = { provider: 'commandcode', raw: pluginRaw } as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', row)).toBe(3);
+    expect(resolveMainListQuotaWindowLimit('table', row)).toBe(3);
+  });
+
+  it('keeps builtin provider limits unchanged', () => {
+    const codexRow = { provider: 'codex', raw: { name: 'codex.json', type: 'codex' } } as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', codexRow)).toBe(2);
+    expect(resolveMainListQuotaWindowLimit('table', codexRow)).toBe(4);
+
+    const antigravityRow = { provider: 'antigravity', canonicalPlanType: null, raw: {} } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', antigravityRow)).toBe(2);
+    expect(resolveMainListQuotaWindowLimit('table', antigravityRow)).toBe(5);
+
+    const antigravityPro = { provider: 'antigravity', canonicalPlanType: 'pro', raw: {} } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', antigravityPro)).toBe(5);
+  });
+
+  it('treats any credential advertising supports_quota as a plugin quota row', () => {
+    // Mirrors the refresh path: the flag wins regardless of the entry's type.
+    const flaggedRow = { provider: 'codex', raw: { name: 'codex.json', type: 'codex', supports_quota: true } } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', flaggedRow)).toBe(3);
+    expect(resolveMainListQuotaWindowLimit('table', flaggedRow)).toBe(3);
   });
 });

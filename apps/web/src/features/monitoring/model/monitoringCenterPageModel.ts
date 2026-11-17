@@ -1186,7 +1186,7 @@ const buildPluginAccountQuotaWindows = (
         resetLabel: formatQuotaResetTime(bucket.resetTime),
         resetAtMs: reset.resetAtMs,
         resetAccuracy: reset.resetAccuracy,
-        usageLabel: bucket.description ?? group.description ?? null,
+        usageLabel: null,
       };
     })
   );

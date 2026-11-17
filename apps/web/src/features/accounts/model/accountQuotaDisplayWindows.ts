@@ -853,22 +853,30 @@ const buildPluginQuotaDisplayWindows = (
       const label = labelKey
         ? options.translateQuotaWindowLabel(bucket.label, `plugin_quota.${labelKey}`)
         : bucket.label;
+      const kind =
+        inferAccountQuotaWindowKind({
+          key: bucket.window ?? '',
+          label,
+        }) ?? undefined;
+      // Plugin buckets are interval windows; without a mode they would fail
+      // the list-card window filter and disappear from the account cards.
+      const windowMode: QuotaWindowMode | undefined =
+        kind === 'five_hour'
+          ? 'rolling'
+          : kind === 'weekly' || kind === 'monthly' || kind === 'daily'
+            ? 'fixed'
+            : undefined;
       return buildAccountQuotaDisplayWindow({
         key: `${group.id}:${bucket.id}`,
         label,
-        kind:
-          inferAccountQuotaWindowKind({
-            key: bucket.window ?? '',
-            label,
-          }) ?? undefined,
+        kind,
+        windowMode,
         remainingPercent,
         usedPercent: clampDisplayPercent(100 - remainingPercent),
         resetLabel: formatDisplayResetTime(bucket.resetTime),
         resetAtMs: reset.resetAtMs,
         resetAccuracy: reset.resetAccuracy,
         limitWindowSeconds: parsePluginQuotaWindowSeconds(bucket.window),
-        description: bucket.description ?? group.description,
-        groupLabel: group.label,
         source: 'plugin',
         modelScope: { kind: 'all', complete: true },
         observedAtMs: quota?.fetchedAtMs ?? null,

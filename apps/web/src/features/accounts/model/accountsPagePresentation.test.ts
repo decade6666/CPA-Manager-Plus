@@ -1070,6 +1070,64 @@ describe('accountsPagePresentation', () => {
   });
 });
 
+describe('selectAccountQuotaMainListWindows plugin rows', () => {
+  it('keeps plugin interval windows in the account card quota list', async () => {
+    const { buildAccountQuotaDisplayWindows } = await import('./accountQuotaDisplayWindows');
+    const { getQuotaCredentialStoreKey } = await import('@/utils/quota/credentialScope');
+    const file = {
+      name: 'commandcode-cli-abc.json',
+      type: 'commandcode',
+      authIndex: 'cc-1',
+      supports_quota: true,
+      quota_provider: 'commandcode',
+      quota_plugin_id: 'commandcode',
+    } as AccountRow['raw'];
+    const storeKey = getQuotaCredentialStoreKey(file);
+    const stores = {
+      pluginQuota: {
+        [storeKey]: {
+          status: 'success',
+          authFileKey: storeKey,
+          authFileName: file.name,
+          authIndex: 'cc-1',
+          authFileIdentityVerified: true,
+          fetchedAtMs: 3_000,
+          groups: [
+            {
+              id: 'g',
+              label: '官方 CLI 限额（取整显示）',
+              buckets: [
+                { id: '5h', label: '5h', window: '5h', remainingFraction: 0.86 },
+                { id: 'weekly', label: 'weekly', window: 'weekly', remainingFraction: 0.59 },
+                { id: 'monthly', label: 'monthly', window: 'monthly', remainingFraction: 0.92 },
+              ],
+            },
+          ],
+          summary: [],
+          subscription: { plan: 'Go', tierName: null, tierId: null },
+          serverTimeOffsetMs: null,
+          pluginId: 'commandcode',
+          quotaProvider: 'commandcode',
+        },
+      },
+    };
+    const row = { provider: 'commandcode', raw: file } as AccountRow;
+    const quotaWindows = buildAccountQuotaDisplayWindows(row, {
+      stores: stores as never,
+      translateQuotaWindowLabel: (label: string | undefined) => label ?? '',
+      t: ((key: string) => key) as never,
+    });
+    expect(quotaWindows).toHaveLength(3);
+
+    const main = selectAccountQuotaMainListWindows(
+      row,
+      quotaWindows,
+      resolveMainListQuotaWindowLimit('grid', row)
+    );
+    expect(main.map((window) => window.key)).toEqual(['g:5h', 'g:weekly', 'g:monthly']);
+  });
+});
+
 describe('resolveMainListQuotaWindowLimit', () => {
   const pluginRaw = {
     name: 'commandcode-cli-abc.json',

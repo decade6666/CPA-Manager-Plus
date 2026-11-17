@@ -624,7 +624,7 @@ describe('monitoringCenterPageModel account quota', () => {
         { id: 'official-cli-limits:monthly', remainingPercent: 92 },
       ],
     });
-    expect(entry?.windows[1].usageLabel).toContain('套餐额度池已用 8%');
+    expect(entry?.windows[1].usageLabel).toBeNull();
     expect(entry?.windows[1].label).toBe('Monthly limit');
   });
 

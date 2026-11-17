@@ -71,7 +71,7 @@ After a successful xAI OAuth quota refresh, CPAMP queries `/user?include=subscri
 
 ### Plugin credentials
 
-CPA plugins can declare a `quota_provider` capability. When a credential entry advertises `supports_quota`, Accounts shows the regular quota refresh actions for it. Refreshing resolves the owning plugin from the credential entry (`quota_plugin_id`) or the plugin registry (`quota_provider`), then queries CPA's generic plugin quota endpoint, which asks the plugin for live data. Plugin quota windows follow the same refresh, caching, and evidence rules as built-in providers.
+CPA plugins can declare a `quota_provider` capability. When a credential entry advertises `supports_quota`, Accounts shows the regular quota refresh actions for it. Refreshing resolves the owning plugin from the credential entry (`quota_plugin_id`) or the plugin registry (`quota_provider`), then queries CPA's generic plugin quota endpoint, which asks the plugin for live data. Plugin quota windows follow the same refresh, caching, and evidence rules as built-in providers. The monitoring center "Account Quota" panel resolves plugin credentials the same way, including monthly windows.
 
 ## Quota Cooldown And Account Actions
 

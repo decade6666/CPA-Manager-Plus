@@ -71,7 +71,7 @@ xAI OAuth 配额刷新成功后，会在后台通过 CPA 查询 `/user?include=s
 
 ### 插件凭证
 
-CPA 插件可以声明 `quota_provider` 能力。当凭证条目带有 `supports_quota` 标记时，凭证管理会为它显示常规的额度刷新入口。刷新时 CPAMP 从凭证条目（`quota_plugin_id`）或插件注册表（`quota_provider`）解析所属插件，然后调用 CPA 的通用插件额度接口，由插件现查上游数据。插件额度窗口遵循与内置 Provider 相同的刷新、缓存和证据规则。
+CPA 插件可以声明 `quota_provider` 能力。当凭证条目带有 `supports_quota` 标记时，凭证管理会为它显示常规的额度刷新入口。刷新时 CPAMP 从凭证条目（`quota_plugin_id`）或插件注册表（`quota_provider`）解析所属插件，然后调用 CPA 的通用插件额度接口，由插件现查上游数据。插件额度窗口遵循与内置 Provider 相同的刷新、缓存和证据规则。监控中心「账号统计 → 账号额度」对插件凭证同样生效，月额度等窗口与凭证管理一致。
 
 ## 配额冷却与账号处理
 

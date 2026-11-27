@@ -183,6 +183,19 @@ describe('buildEventRows', () => {
     expect(row.searchText).toContain('medium');
   });
 
+  it('prefers effective_service_tier over inbound service_tier when building event rows', () => {
+    const [row] = buildRows({
+      executor_type: 'CodexExecutor',
+      service_tier: 'auto',
+      effective_service_tier: 'priority',
+      response_service_tier: 'default',
+    });
+
+    expect(row.requestServiceTier).toBe('priority');
+    expect(row.serviceTier).toBe('priority');
+    expect(row.responseServiceTier).toBe('default');
+  });
+
   it('uses the analytics model as primary identity while keeping requested and resolved models searchable', () => {
     const [row] = buildRows({
       __modelName: 'deepseek-v4-flash',

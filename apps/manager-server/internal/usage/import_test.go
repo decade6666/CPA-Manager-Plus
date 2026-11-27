@@ -1638,6 +1638,52 @@ func TestNormalizeRawPrefersResponseServiceTierForNonCodex(t *testing.T) {
 	}
 }
 
+func TestNormalizeRawPrefersEffectiveServiceTierOverInboundServiceTier(t *testing.T) {
+	payload := `{
+	  "timestamp": "2026-11-27T09:33:15Z",
+	  "provider": "codex",
+	  "executor_type": "CodexExecutor",
+	  "model": "gpt-6.1-sol",
+	  "service_tier": "auto",
+	  "effective_service_tier": "priority",
+	  "response_service_tier": "default",
+	  "tokens": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+	}`
+
+	event, err := NormalizeRaw([]byte(payload))
+	if err != nil {
+		t.Fatalf("normalize raw: %v", err)
+	}
+	if event.RequestServiceTier != "priority" || event.ResponseServiceTier != "default" || event.ServiceTier != "priority" {
+		t.Fatalf("service tiers = %q/%q/%q", event.RequestServiceTier, event.ResponseServiceTier, event.ServiceTier)
+	}
+}
+
+func TestParseImportPayloadUsesEffectiveServiceTierForCodex(t *testing.T) {
+	payload := `{
+	  "timestamp": "2026-11-27T09:33:15Z",
+	  "provider": "codex",
+	  "executor_type": "CodexExecutor",
+	  "model": "gpt-6.1-sol",
+	  "service_tier": "auto",
+	  "effective_service_tier": "priority",
+	  "response_service_tier": "default",
+	  "tokens": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+	}` + "\n"
+
+	parsed, err := ParseImportPayload([]byte(payload))
+	if err != nil {
+		t.Fatalf("parse import payload: %v", err)
+	}
+	if len(parsed.Events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(parsed.Events))
+	}
+	event := parsed.Events[0]
+	if event.RequestServiceTier != "priority" || event.ResponseServiceTier != "default" || event.ServiceTier != "priority" {
+		t.Fatalf("service tiers = %q/%q/%q", event.RequestServiceTier, event.ResponseServiceTier, event.ServiceTier)
+	}
+}
+
 func TestCompatibleCachedTokensDoesNotDoubleCountFineGrainedCache(t *testing.T) {
 	if got := CompatibleCachedTokens(5, 0, 4, 1); got != 0 {
 		t.Fatalf("fully mirrored cached tokens = %d, want 0", got)

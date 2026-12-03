@@ -54,8 +54,19 @@ export const oauthApi = {
   submitCallback: (
     provider: OAuthProvider,
     redirectUrl: string,
-    requestScope?: ApiClientRequestScope
+    requestScope?: ApiClientRequestScope,
+    state?: string
   ) => {
+    if (provider === 'commandcode') {
+      return apiClient.post<OAuthCallbackResponse>(
+        '/commandcode/oauth-callback',
+        {
+          state,
+          redirect_url: redirectUrl,
+        },
+        requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+      );
+    }
     return apiClient.post<OAuthCallbackResponse>(
       '/oauth-callback',
       {

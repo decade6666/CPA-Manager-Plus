@@ -135,4 +135,34 @@ describe('oauthApi', () => {
     });
     expect(result).toEqual(metaResponse);
   });
+
+  it('submits commandcode plugin callback URLs to the plugin management endpoint with state', async () => {
+    const requestScope = {
+      apiBase: 'http://cpa.example:8317',
+      managementKey: 'cpa-key-1',
+    };
+    const scopedConfig = {
+      baseURL: 'http://cpa.example:8317/v0/management',
+      headers: { Authorization: 'Bearer cpa-key-1' },
+      cpampScopedRequest: true,
+    };
+    mocks.post.mockResolvedValue({ status: 'ok' });
+
+    await oauthApi.submitCallback(
+      'commandcode',
+      'http://127.0.0.1:29557/callback?apiKey=k&state=official&userId=u1&userName=alice&keyName=cli',
+      requestScope,
+      'bridge-state-1'
+    );
+
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/commandcode/oauth-callback',
+      {
+        state: 'bridge-state-1',
+        redirect_url:
+          'http://127.0.0.1:29557/callback?apiKey=k&state=official&userId=u1&userName=alice&keyName=cli',
+      },
+      scopedConfig
+    );
+  });
 });

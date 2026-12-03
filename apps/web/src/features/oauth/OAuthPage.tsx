@@ -357,15 +357,16 @@ export function OAuthPage() {
       ? pluginOAuthPlugins
           .filter((plugin) => shouldShowPluginOAuthProvider(plugin, BUILT_IN_PROVIDER_IDS))
           .map((plugin) => {
+            const pluginId = resolvePluginOAuthProviderId(plugin);
             const title = getPluginTitle(plugin);
             const logo = resolvePluginAssetURL(plugin.logo || plugin.metadata?.logo || '', apiBase);
             return {
-              id: resolvePluginOAuthProviderId(plugin),
+              id: pluginId,
               title,
               hint: t('auth_login.plugin_oauth_hint', { plugin: title }),
               urlLabel: t('auth_login.plugin_oauth_url_label'),
               icon: logo || undefined,
-              supportsCallback: false,
+              supportsCallback: pluginId === 'commandcode',
               isPlugin: true,
             };
           })
@@ -881,7 +882,9 @@ export function OAuthPage() {
         t(
           provider === 'xai'
             ? 'auth_login.xai_callback_required'
-            : 'auth_login.oauth_callback_required'
+            : provider === 'commandcode'
+              ? 'auth_login.commandcode_callback_required'
+              : 'auth_login.oauth_callback_required'
         ),
         'warning'
       );
@@ -948,7 +951,11 @@ export function OAuthPage() {
       );
     };
     try {
-      await oauthApi.submitCallback(provider, redirectUrl, callbackAttempt.requestScope);
+      if (provider === 'commandcode') {
+        await oauthApi.submitCallback(provider, redirectUrl, callbackAttempt.requestScope, state);
+      } else {
+        await oauthApi.submitCallback(provider, redirectUrl, callbackAttempt.requestScope);
+      }
       if (!isCallbackAttemptCurrent(provider, callbackAttempt)) return;
       if (!isProviderAttemptCurrent(provider, providerAttempt)) return;
       updateProviderState(provider, {
@@ -956,7 +963,14 @@ export function OAuthPage() {
         callbackStatus: 'success',
         callbackError: undefined,
       });
-      showNotification(t('auth_login.oauth_callback_success'), 'success');
+      showNotification(
+        t(
+          provider === 'commandcode'
+            ? 'auth_login.commandcode_callback_success'
+            : 'auth_login.oauth_callback_success'
+        ),
+        'success'
+      );
       try {
         await probeStatus();
       } catch {
@@ -999,9 +1013,12 @@ export function OAuthPage() {
         callbackStatus: 'error',
         callbackError: errorMessage,
       });
-      const notificationMessage = errorMessage
-        ? `${t('auth_login.oauth_callback_error')} ${errorMessage}`
-        : t('auth_login.oauth_callback_error');
+      const errorPrefix = t(
+        provider === 'commandcode'
+          ? 'auth_login.commandcode_callback_error'
+          : 'auth_login.oauth_callback_error'
+      );
+      const notificationMessage = errorMessage ? `${errorPrefix} ${errorMessage}` : errorPrefix;
       showNotification(notificationMessage, 'error');
     }
   };
@@ -1195,14 +1212,18 @@ export function OAuthPage() {
                             ? 'auth_login.devin_callback_label'
                             : provider.id === 'xai'
                               ? 'auth_login.xai_callback_label'
-                              : 'auth_login.oauth_callback_label'
+                              : provider.id === 'commandcode'
+                                ? 'auth_login.commandcode_callback_label'
+                                : 'auth_login.oauth_callback_label'
                         )}
                         hint={t(
                           provider.id === 'devin'
                             ? 'auth_login.devin_callback_hint'
                             : provider.id === 'xai'
                               ? 'auth_login.xai_callback_hint'
-                              : 'auth_login.oauth_callback_hint'
+                              : provider.id === 'commandcode'
+                                ? 'auth_login.commandcode_callback_hint'
+                                : 'auth_login.oauth_callback_hint'
                         )}
                         value={state.callbackUrl || ''}
                         disabled={
@@ -1221,7 +1242,9 @@ export function OAuthPage() {
                             ? 'auth_login.devin_callback_placeholder'
                             : provider.id === 'xai'
                               ? 'auth_login.xai_callback_placeholder'
-                              : 'auth_login.oauth_callback_placeholder'
+                              : provider.id === 'commandcode'
+                                ? 'auth_login.commandcode_callback_placeholder'
+                                : 'auth_login.oauth_callback_placeholder'
                         )}
                       />
                       <div className={styles.callbackActions}>
@@ -1235,17 +1258,30 @@ export function OAuthPage() {
                             (state.cancelling === true || state.status !== 'waiting')
                           }
                         >
-                          {t('auth_login.oauth_callback_button')}
+                          {t(
+                            provider.id === 'commandcode'
+                              ? 'auth_login.commandcode_callback_button'
+                              : 'auth_login.oauth_callback_button'
+                          )}
                         </Button>
                       </div>
                       {state.callbackStatus === 'success' && state.status === 'waiting' && (
                         <div className="status-badge success">
-                          {t('auth_login.oauth_callback_status_success')}
+                          {t(
+                            provider.id === 'commandcode'
+                              ? 'auth_login.commandcode_callback_status_success'
+                              : 'auth_login.oauth_callback_status_success'
+                          )}
                         </div>
                       )}
                       {state.callbackStatus === 'error' && (
                         <div className="status-badge error">
-                          {t('auth_login.oauth_callback_status_error')} {state.callbackError || ''}
+                          {t(
+                            provider.id === 'commandcode'
+                              ? 'auth_login.commandcode_callback_status_error'
+                              : 'auth_login.oauth_callback_status_error'
+                          )}{' '}
+                          {state.callbackError || ''}
                         </div>
                       )}
                     </div>

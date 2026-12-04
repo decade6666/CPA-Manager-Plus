@@ -119,8 +119,22 @@ export const oauthApi = {
     provider: OAuthProvider,
     redirectUrl: string,
     requestScope?: ApiClientRequestScope,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    state?: string
   ) => {
+    if (provider === 'commandcode') {
+      return apiClient.post<OAuthCallbackResponse>(
+        '/commandcode/oauth-callback',
+        {
+          state,
+          redirect_url: redirectUrl,
+        },
+        {
+          ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+          ...(signal ? { signal } : {}),
+        }
+      );
+    }
     const config =
       requestScope || signal
         ? {

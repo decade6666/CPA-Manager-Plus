@@ -844,7 +844,9 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         const message = t(
           provider === 'xai'
             ? 'auth_login.xai_callback_required'
-            : 'auth_login.oauth_callback_required'
+            : provider === 'commandcode'
+              ? 'auth_login.commandcode_callback_required'
+              : 'auth_login.oauth_callback_required'
         );
         updateProviderState(provider, { callbackValidation: message });
         showNotification(message, 'warning');
@@ -922,7 +924,8 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           provider,
           redirectUrl,
           callbackAttempt.requestScope,
-          callbackAttempt.handle.signal
+          callbackAttempt.handle.signal,
+          provider === 'commandcode' ? state : undefined
         );
         if (!isCallbackAttemptCurrent(provider, callbackAttempt)) return;
         if (!isProviderAttemptCurrent(provider, providerAttempt)) return;
@@ -931,7 +934,14 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           callbackStatus: 'success',
           callbackError: undefined,
         });
-        showNotification(t('auth_login.oauth_callback_success'), 'success');
+        showNotification(
+          t(
+            provider === 'commandcode'
+              ? 'auth_login.commandcode_callback_success'
+              : 'auth_login.oauth_callback_success'
+          ),
+          'success'
+        );
         try {
           await probeStatus();
         } catch {
@@ -974,9 +984,12 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           callbackStatus: 'error',
           callbackError: errorMessage,
         });
-        const notificationMessage = errorMessage
-          ? `${t('auth_login.oauth_callback_error')} ${errorMessage}`
-          : t('auth_login.oauth_callback_error');
+        const errorPrefix = t(
+          provider === 'commandcode'
+            ? 'auth_login.commandcode_callback_error'
+            : 'auth_login.oauth_callback_error'
+        );
+        const notificationMessage = errorMessage ? `${errorPrefix} ${errorMessage}` : errorPrefix;
         showNotification(notificationMessage, 'error');
       }
     },

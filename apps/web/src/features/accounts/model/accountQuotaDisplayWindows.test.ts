@@ -27,6 +27,7 @@ import { buildAccountDetailViewModel } from './accountDetailViewModel';
 import { buildAccountListItem } from './accountListPresentation';
 import { buildAccountRecommendation } from './quotaRecommendations';
 import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
+import { selectAccountQuotaMainListWindows } from './accountsPagePresentation';
 import { accountWindowUsageRequestKey } from './accountWindowUsageRows';
 
 const emptyStores = (): AccountQuotaStores => ({
@@ -1445,5 +1446,76 @@ describe('accountQuotaDisplayWindows', () => {
         t,
       })
     ).toEqual([]);
+  });
+
+  describe('plugin quota windows', () => {
+    const buildPluginFixture = () => {
+      const file = {
+        name: 'commandcode-cli.json',
+        type: 'commandcode',
+        authIndex: 'abc',
+        supports_quota: true,
+        quota_provider: 'commandcode',
+      } as unknown as AuthFileItem;
+      const identity = buildQuotaCredentialIdentity(file);
+      const storeKey = getQuotaCredentialStoreKey(file);
+      const stores = {
+        ...emptyStores(),
+        pluginQuota: {
+          [storeKey]: {
+            ...identity,
+            authFileKey: storeKey,
+            status: 'success',
+            fetchedAtMs: Date.now(),
+            subscription: { plan: 'Go', tierName: null, tierId: null },
+            summary: [],
+            serverTimeOffsetMs: null,
+            pluginId: 'commandcode',
+            quotaProvider: 'commandcode',
+            groups: [
+              {
+                id: 'official',
+                label: 'Official CLI limits',
+                buckets: [
+                  { id: 'b5h', window: '5h', label: '5-hour limit', remainingFraction: 1 },
+                  { id: 'bw', window: 'weekly', label: 'Weekly limit', remainingFraction: 0 },
+                  { id: 'bm', window: 'monthly', label: 'Monthly limit', remainingFraction: 0.03 },
+                ],
+              },
+            ],
+          },
+        },
+      } satisfies AccountQuotaStores;
+      return { file, stores, row: buildRow(file, stores) };
+    };
+
+    it('marks plugin buckets as interval windows so list cards can show them', () => {
+      const { stores, row } = buildPluginFixture();
+      const windows = buildAccountQuotaDisplayWindows(row, {
+        stores,
+        translateQuotaWindowLabel,
+        t,
+      });
+
+      expect(windows.map((window) => window.windowMode)).toEqual([
+        'rolling',
+        'fixed',
+        'fixed',
+      ]);
+      expect(windows.every(isStandardAccountQuotaListWindow)).toBe(true);
+    });
+
+    it('selects plugin windows for the main account list projection', () => {
+      const { stores, row } = buildPluginFixture();
+      const windows = buildAccountQuotaDisplayWindows(row, {
+        stores,
+        translateQuotaWindowLabel,
+        t,
+      });
+
+      expect(
+        selectAccountQuotaMainListWindows(row, windows, 3).map((window) => window.key)
+      ).toEqual(['official:b5h', 'official:bw', 'official:bm']);
+    });
   });
 });

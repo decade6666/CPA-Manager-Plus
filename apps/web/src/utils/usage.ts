@@ -212,6 +212,8 @@ export interface UsageDetail {
   reasoningEffort?: string;
   service_tier?: string;
   serviceTier?: string;
+  effective_service_tier?: string;
+  effectiveServiceTier?: string;
   request_service_tier?: string;
   requestServiceTier?: string;
   response_service_tier?: string;
@@ -973,7 +975,10 @@ export function collectUsageDetails(usageData: unknown): UsageDetail[] {
           latency_ms: latencyMs ?? undefined,
           ttft_ms: ttftMs ?? undefined,
           request_service_tier: readDetailString(
-            detailRaw.request_service_tier ?? detailRaw.requestServiceTier
+            detailRaw.request_service_tier ??
+              detailRaw.requestServiceTier ??
+              detailRaw.effective_service_tier ??
+              detailRaw.effectiveServiceTier
           ),
           response_service_tier: readDetailString(
             detailRaw.response_service_tier ?? detailRaw.responseServiceTier
@@ -1106,7 +1111,10 @@ export function collectUsageDetailsWithEndpoint(usageData: unknown): UsageDetail
           requested_model: requestedModel,
           resolved_model: readDetailString(detailRaw.resolved_model ?? detailRaw.resolvedModel),
           request_service_tier: readDetailString(
-            detailRaw.request_service_tier ?? detailRaw.requestServiceTier
+            detailRaw.request_service_tier ??
+              detailRaw.requestServiceTier ??
+              detailRaw.effective_service_tier ??
+              detailRaw.effectiveServiceTier
           ),
           response_service_tier: readDetailString(
             detailRaw.response_service_tier ?? detailRaw.responseServiceTier
@@ -1208,6 +1216,8 @@ export function calculateCost(
     | '__resolvedModel'
     | 'service_tier'
     | 'serviceTier'
+    | 'effective_service_tier'
+    | 'effectiveServiceTier'
     | 'request_service_tier'
     | 'requestServiceTier'
     | 'response_service_tier'
@@ -1266,6 +1276,8 @@ export function calculateCost(
   const serviceTier = identity.includes('codex')
     ? detail.request_service_tier ||
       detail.requestServiceTier ||
+      detail.effective_service_tier ||
+      detail.effectiveServiceTier ||
       detail.service_tier ||
       detail.serviceTier ||
       detail.response_service_tier ||
@@ -1275,7 +1287,9 @@ export function calculateCost(
       detail.service_tier ||
       detail.serviceTier ||
       detail.request_service_tier ||
-      detail.requestServiceTier;
+      detail.requestServiceTier ||
+      detail.effective_service_tier ||
+      detail.effectiveServiceTier;
 
   const inputTokens = Math.max(toFiniteNumber(detail.tokens.input_tokens), 0);
   const completionTokens = Math.max(toFiniteNumber(detail.tokens.output_tokens), 0);

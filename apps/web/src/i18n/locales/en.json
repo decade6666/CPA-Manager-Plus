@@ -2445,6 +2445,8 @@
     "detail_quota_other_items": "Other quota items",
     "detail_quota_other_items_desc": "Amount, product, and other quota items not classified as standard or model windows.",
     "detail_quota_reset_records": "Reset records",
+    "detail_plugin_quota_summary": "Plugin quota summary",
+    "detail_plugin_quota_summary_desc": "Label/value facts reported by the owning plugin (overall usage, extra balance). Shown as declared; missing data stays unknown and is not a window percentage.",
     "detail_no_quota_windows": "No quota window was resolved for this account.",
     "detail_window_requests": "Window requests",
     "detail_window_tokens": "Window tokens",
@@ -3265,6 +3267,15 @@
     "oauth_callback_label": "Submit Callback URL",
     "oauth_callback_placeholder": "http://localhost:1455/auth/callback?code=...&state=...",
     "oauth_callback_hint": "Local browsers usually complete automatically. For remote access where localhost cannot be reached, paste the full redirect URL here.",
+    "commandcode_callback_label": "Command Code API Key or Callback URL",
+    "commandcode_callback_placeholder": "Paste the API key from the fallback page (or full callback URL with params)",
+    "commandcode_callback_hint": "Remote browser mode: after browser login, the page redirects to a fallback screen showing an API key. Copy and paste that API key here (no SSH tunnel needed; full callback URLs with query parameters are also supported).",
+    "commandcode_callback_button": "Submit API Key / Callback",
+    "commandcode_callback_required": "Please paste the fallback API key or full callback URL first.",
+    "commandcode_callback_success": "Credentials submitted. Confirming login status.",
+    "commandcode_callback_error": "Failed to submit credentials:",
+    "commandcode_callback_status_success": "Credentials submitted, waiting for confirmation...",
+    "commandcode_callback_status_error": "Submission failed:",
     "oauth_callback_button": "Submit",
     "oauth_callback_required": "Please paste the full redirect URL first.",
     "oauth_callback_success": "Callback URL submitted. Continue waiting for authentication.",
@@ -6417,5 +6428,16 @@
     "expired": "The binding session expired. Please start over.",
     "detail_status_label": "SIWC Status",
     "detail_expires_label": "SIWC Expires"
+  },
+  "plugin_quota": {
+    "plan_label": "Plan",
+    "missing_auth_index": "Auth file is missing auth_index",
+    "probe_unsupported": "This CPA version does not support declarative plugin quota probing (quota_probe)",
+    "plugin_not_found": "No enabled plugin provides quota lookup for {{provider}}",
+    "empty_data": "No quota data available yet",
+    "window_five_hour": "5-hour limit",
+    "window_daily": "Daily limit",
+    "window_weekly": "Weekly limit",
+    "window_monthly": "Monthly limit"
   }
 }

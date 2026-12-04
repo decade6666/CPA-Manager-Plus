@@ -2445,6 +2445,8 @@
     "detail_quota_other_items": "其他額度項目",
     "detail_quota_other_items_desc": "金額、產品及其他不屬於已識別標準或模型視窗的額度。",
     "detail_quota_reset_records": "重置記錄",
+    "detail_plugin_quota_summary": "外掛額度摘要",
+    "detail_plugin_quota_summary_desc": "所屬外掛回報的標籤/數值事實（總體用量、額外餘額等）。按宣告原樣顯示；缺失資料保持未知，不會變成視窗百分比。",
     "detail_no_quota_windows": "該帳號暫未解析出額度視窗。",
     "detail_window_requests": "視窗請求",
     "detail_window_tokens": "視窗 Token",
@@ -3265,6 +3267,15 @@
     "oauth_callback_label": "手動提交回調 URL",
     "oauth_callback_placeholder": "http://localhost:1455/auth/callback?code=...&state=...",
     "oauth_callback_hint": "本地存取通常會自動完成；遠端部署無法自動回調 localhost 時，請複製瀏覽器跳轉後的完整 URL 提交到這裡。",
+    "commandcode_callback_label": "Command Code API Key 或回調 URL",
+    "commandcode_callback_placeholder": "貼上備用頁複製的 API Key（或帶參數的完整回調 URL）",
+    "commandcode_callback_hint": "遠端瀏覽器模式：在瀏覽器完成登入後，頁面會自動跳轉到備用頁並顯示 API Key，複製該 API Key 貼到這裡提交即可（無需橋接本地與伺服器網路，也支援帶參數的完整回調 URL）。",
+    "commandcode_callback_button": "提交 API Key / 回調",
+    "commandcode_callback_required": "請先貼上備用頁中的 API Key 或完整的回調 URL。",
+    "commandcode_callback_success": "驗證資訊已提交，正在確認登入狀態。",
+    "commandcode_callback_error": "提交驗證資訊失敗:",
+    "commandcode_callback_status_success": "驗證資訊已提交，等待確認中...",
+    "commandcode_callback_status_error": "驗證提交失敗:",
     "oauth_callback_button": "提交回調",
     "oauth_callback_required": "請先貼上完整的回調 URL。",
     "oauth_callback_success": "回調 URL 已提交，請繼續等待驗證。",
@@ -6416,5 +6427,16 @@
     "expired": "綁定工作階段已過期，請重新開始。",
     "detail_status_label": "SIWC 狀態",
     "detail_expires_label": "SIWC 到期時間"
+  },
+  "plugin_quota": {
+    "plan_label": "方案",
+    "missing_auth_index": "驗證檔案缺少 auth_index",
+    "probe_unsupported": "目前 CPA 版本不支援宣告式插件額度探測（quota_probe）",
+    "plugin_not_found": "找不到為 {{provider}} 提供額度查詢的已啟用插件",
+    "empty_data": "暫無可用額度資料",
+    "window_five_hour": "5 小時限額",
+    "window_daily": "日限額",
+    "window_weekly": "週限額",
+    "window_monthly": "月限額"
   }
 }

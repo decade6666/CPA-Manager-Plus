@@ -14,6 +14,8 @@ import type {
   AccountRowSortDirection,
   AccountRowSortKey,
 } from '@/features/accounts/model/accountRows';
+import type { AccountsLayoutMode } from '@/features/accounts/model/accountsWorkspaceUiState';
+import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import {
   getAuthFilePatchTarget,
   type AuthFileCodexInspectionSnapshot,
@@ -717,6 +719,24 @@ export const getQuotaWindowReadableLabel = (
   }
 
   return baseLabel;
+};
+
+const PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT = 3;
+const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
+const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
+
+export const resolveMainListQuotaWindowLimit = (
+  layoutMode: AccountsLayoutMode,
+  row: AccountRow
+): number => {
+  if (row.provider === ANTIGRAVITY_CONFIG.type) {
+    if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
+    return ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES.has(row.canonicalPlanType ?? '')
+      ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
+      : 2;
+  }
+  if (isPluginQuotaCandidateFile(row.raw)) return PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT;
+  return layoutMode === 'table' ? 4 : 2;
 };
 
 export const selectAccountQuotaMainListWindows = (

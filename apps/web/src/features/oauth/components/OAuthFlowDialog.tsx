@@ -322,13 +322,19 @@ export function OAuthFlowDialog({
               <div className={styles.stepCard}>
                 <div className={styles.stepHeader}>
                   <span className={styles.stepBadgeMuted}>{callbackStepNumber}</span>
-                  <span className={styles.stepTitle}>{t('auth_login.oauth_callback_label')}</span>
+                  <span className={styles.stepTitle}>
+                    {card.id === 'commandcode'
+                      ? t('auth_login.commandcode_callback_label')
+                      : t('auth_login.oauth_callback_label')}
+                  </span>
                   <span className={styles.optionalTag}>{t('auth_login.optional_remote_step')}</span>
                 </div>
                 <p className={styles.stepDescription}>
                   {card.id === 'xai'
                     ? t('auth_login.xai_callback_hint')
-                    : t('auth_login.oauth_callback_hint')}
+                    : card.id === 'commandcode'
+                      ? t('auth_login.commandcode_callback_hint')
+                      : t('auth_login.oauth_callback_hint')}
                 </p>
                 <form
                   className={styles.callbackForm}
@@ -345,7 +351,9 @@ export function OAuthFlowDialog({
                       placeholder={
                         card.id === 'xai'
                           ? t('auth_login.xai_callback_placeholder')
-                          : t('auth_login.oauth_callback_placeholder')
+                          : card.id === 'commandcode'
+                            ? t('auth_login.commandcode_callback_placeholder')
+                            : t('auth_login.oauth_callback_placeholder')
                       }
                       aria-invalid={Boolean(callbackErrorText)}
                       aria-describedby={callbackErrorText ? callbackErrorId : undefined}
@@ -360,7 +368,9 @@ export function OAuthFlowDialog({
                     loading={Boolean(state.callbackSubmitting)}
                     disabled={Boolean(state.callbackSubmitting) || Boolean(state.cancelling)}
                   >
-                    {t('auth_login.oauth_callback_button')}
+                    {card.id === 'commandcode'
+                      ? t('auth_login.commandcode_callback_button')
+                      : t('auth_login.oauth_callback_button')}
                   </Button>
                 </form>
 
@@ -370,7 +380,11 @@ export function OAuthFlowDialog({
                     <span>
                       {state.callbackValidation
                         ? state.callbackValidation
-                        : `${t('auth_login.oauth_callback_status_error')} ${callbackErrorText}`}
+                        : `${t(
+                            card.id === 'commandcode'
+                              ? 'auth_login.commandcode_callback_status_error'
+                              : 'auth_login.oauth_callback_status_error'
+                          )} ${callbackErrorText}`}
                     </span>
                   </div>
                 )}
@@ -378,7 +392,11 @@ export function OAuthFlowDialog({
                 {state.callbackStatus === 'success' && !callbackErrorText && (
                   <div className={styles.inlineAlertSuccess}>
                     <IconCheck size={14} />
-                    <span>{t('auth_login.oauth_callback_status_success')}</span>
+                    <span>
+                      {card.id === 'commandcode'
+                        ? t('auth_login.commandcode_callback_status_success')
+                        : t('auth_login.oauth_callback_status_success')}
+                    </span>
                   </div>
                 )}
               </div>

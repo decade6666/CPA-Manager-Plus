@@ -120,6 +120,7 @@ describe('buildPluginOAuthProviderCards', () => {
       enabled: true,
       effectiveEnabled: true,
       supportsOAuth: true,
+      supportsQuota: false,
       logo: '',
       configFields: [],
       menus: [],

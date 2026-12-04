@@ -9,6 +9,8 @@ import type {
   CodexQuotaWindow,
   KimiQuotaState,
   KimiQuotaRow,
+  PluginQuotaGroup,
+  PluginQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
@@ -38,6 +40,7 @@ import type {
   MonitoringAccountQuotaTarget,
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import { formatStatusWindowLabel } from '@/features/monitoring/model/statusWindow';
+import { getPluginQuotaWindowLabelKey } from '@/utils/quota/pluginQuota';
 import {
   buildCodexQuotaWindowInfos,
   filterFreshCodexQuotaWindows,
@@ -1225,6 +1228,27 @@ const buildAntigravityAccountQuotaWindows = (
     })
   );
 
+const buildPluginAccountQuotaWindows = (
+  groups: PluginQuotaGroup[],
+  t: TFunction
+): AccountQuotaWindow[] =>
+  groups.flatMap((group) =>
+    group.buckets.map((bucket) => {
+      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+      const labelKey = getPluginQuotaWindowLabelKey(bucket.window);
+      const label = labelKey ? t(`plugin_quota.${labelKey}`) : bucket.label;
+      return {
+        id: `${group.id}:${bucket.id}`,
+        label,
+        remainingPercent: clampRemainingPercent(bucket.remainingFraction * 100),
+        resetLabel: formatQuotaResetTime(bucket.resetTime),
+        resetAtMs: reset.resetAtMs,
+        resetAccuracy: reset.resetAccuracy,
+        usageLabel: null,
+      };
+    })
+  );
+
 const buildKimiAccountQuotaWindows = (rows: KimiQuotaRow[], t: TFunction): AccountQuotaWindow[] =>
   rows.map((row) => {
     const limit = row.limit;
@@ -1407,6 +1431,7 @@ export type MonitoringQuotaStores = {
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
+  pluginQuota?: Record<string, PluginQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
 };
 
@@ -1415,6 +1440,7 @@ export type MonitoringProviderQuotaState =
   | ClaudeQuotaState
   | CodexQuotaState
   | KimiQuotaState
+  | PluginQuotaState
   | XaiQuotaState;
 
 type ProviderQuotaStateMetadata = {
@@ -1523,6 +1549,22 @@ export const buildAccountQuotaEntryFromProviderState = (
         quota
       );
     }
+    case 'plugin': {
+      const quota = state as PluginQuotaState;
+      const planType = quota.subscription?.plan ?? target.planType;
+      const metaLabels: string[] = [];
+      if (quota.pluginId) {
+        metaLabels.push(quota.pluginId);
+      }
+      return applyProviderQuotaStateMetadata(
+        {
+          ...buildBaseAccountQuotaEntry({ ...target, planType }, t, metaLabels),
+          planType,
+          windows: buildPluginAccountQuotaWindows(quota.groups, t),
+        },
+        quota
+      );
+    }
     case 'codex':
     default: {
       const quota = state as CodexQuotaState;
@@ -1573,6 +1615,12 @@ export const buildCachedAccountQuotaEntry = (
       return buildAccountQuotaEntryFromProviderState(
         target,
         getCredentialScopedQuotaState(stores.kimiQuota, target.file),
+        t
+      );
+    case 'plugin':
+      return buildAccountQuotaEntryFromProviderState(
+        target,
+        getCredentialScopedQuotaState(stores.pluginQuota ?? {}, target.file),
         t
       );
     case 'xai':

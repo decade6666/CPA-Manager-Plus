@@ -2445,6 +2445,8 @@
     "detail_quota_other_items": "其他额度项",
     "detail_quota_other_items_desc": "金额、产品及其他不属于已识别标准或模型窗口的额度。",
     "detail_quota_reset_records": "重置记录",
+    "detail_plugin_quota_summary": "插件额度摘要",
+    "detail_plugin_quota_summary_desc": "所属插件上报的标签/数值事实（总体用量、额外余额等）。按声明原样显示；缺失数据保持未知，不会变成窗口百分比。",
     "detail_no_quota_windows": "该账号暂未解析出额度窗口。",
     "detail_window_requests": "窗口请求",
     "detail_window_tokens": "窗口 Token",
@@ -3265,6 +3267,15 @@
     "oauth_callback_label": "手动提交回调 URL",
     "oauth_callback_placeholder": "http://localhost:1455/auth/callback?code=...&state=...",
     "oauth_callback_hint": "本地访问通常会自动完成；远程部署无法自动回调 localhost 时，请复制浏览器跳转后的完整 URL 提交到这里。",
+    "commandcode_callback_label": "Command Code API Key 或回调 URL",
+    "commandcode_callback_placeholder": "粘贴备用页复制的 API Key（或带参数的完整回调 URL）",
+    "commandcode_callback_hint": "远程浏览器模式：在浏览器完成登录后，页面会自动跳转到备用页并显示 API Key，复制该 API Key 粘贴到这里提交即可（无需桥接本地与服务器网络，也支持带参数的完整回调 URL）。",
+    "commandcode_callback_button": "提交 API Key / 回调",
+    "commandcode_callback_required": "请先粘贴备用页中的 API Key 或完整的回调 URL。",
+    "commandcode_callback_success": "认证信息已提交，正在确认登录状态。",
+    "commandcode_callback_error": "提交认证信息失败:",
+    "commandcode_callback_status_success": "认证信息已提交，等待确认中...",
+    "commandcode_callback_status_error": "认证提交失败:",
     "oauth_callback_button": "提交回调",
     "oauth_callback_required": "请先粘贴完整的回调 URL。",
     "oauth_callback_success": "回调 URL 已提交，请继续等待认证完成。",
@@ -6416,5 +6427,16 @@
     "expired": "绑定会话已过期，请重新开始。",
     "detail_status_label": "SIWC 状态",
     "detail_expires_label": "SIWC 到期时间"
+  },
+  "plugin_quota": {
+    "plan_label": "方案",
+    "missing_auth_index": "认证文件缺少 auth_index",
+    "probe_unsupported": "当前 CPA 版本不支持声明式插件额度探测（quota_probe）",
+    "plugin_not_found": "未找到为 {{provider}} 提供额度查询的已启用插件",
+    "empty_data": "暂无可用额度数据",
+    "window_five_hour": "5 小时限额",
+    "window_daily": "日限额",
+    "window_weekly": "周限额",
+    "window_monthly": "月限额"
   }
 }

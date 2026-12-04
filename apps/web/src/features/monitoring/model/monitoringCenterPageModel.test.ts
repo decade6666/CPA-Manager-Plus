@@ -144,7 +144,7 @@ const buildEntryFromMockedProviderFetch = async (
   target: MonitoringAccountQuotaTarget,
   translate: TFunction
 ): Promise<AccountQuotaEntry> => {
-  let entry: AccountQuotaEntry | null;
+  let entry: AccountQuotaEntry | null = null;
   switch (target.provider) {
     case 'antigravity': {
       const data = await fetchAntigravityQuota(target.file, translate);
@@ -190,6 +190,9 @@ const buildEntryFromMockedProviderFetch = async (
         translate
       );
       break;
+    }
+    case 'plugin': {
+      throw new Error('plugin quota fetch is not covered by this fixture');
     }
   }
   if (!entry) throw new Error(`No quota entry for ${target.provider}`);

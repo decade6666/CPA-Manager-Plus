@@ -451,6 +451,7 @@ describe('OAuthPage request lifecycle and refactored flows', () => {
       enabled: true,
       effectiveEnabled: true,
       supportsOAuth: true,
+      supportsQuota: false,
       logo: '',
       configFields: [],
       menus: [],

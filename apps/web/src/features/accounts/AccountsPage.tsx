@@ -67,6 +67,7 @@ import {
   CODEX_CONFIG,
   CODEX_SUMMARY_CONFIG,
   KIMI_CONFIG,
+  PLUGIN_CONFIG,
   XAI_CONFIG,
   buildObservedCodexQuotaState,
   buildQuotaFailureState,
@@ -93,6 +94,7 @@ import {
   parseExcludedModelsText,
   type QuotaProviderType,
 } from '@/features/authFiles/constants';
+import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import {
   useAuthFilesData,
   type AuthFilesCredentialMutation,
@@ -225,6 +227,9 @@ import {
   buildAccountDetailViewModel,
   buildOverviewRecentStatus,
 } from '@/features/accounts/model/accountDetailViewModel';
+import { resolveAccountPluginQuotaSummaryItems } from '@/features/accounts/model/accountQuotaSummary';
+import { formatPluginQuotaSummaryValue } from '@/utils/quota/pluginQuota';
+import { PluginQuotaSummary } from '@/features/accounts/components/PluginQuotaSummary';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
@@ -249,6 +254,7 @@ import {
   getProviderLabel,
   getQuotaWindowReadableLabel,
   parsePriorityValue,
+  resolveMainListQuotaWindowLimit,
   resolveWindowDurationSeconds,
   selectAccountQuotaMainListWindows,
   toAuthFileCodexInspectionSnapshot,
@@ -351,7 +357,13 @@ import {
   type UsageHeaderSnapshot,
   type UsageHeaderSnapshotsResponse,
 } from '@/services/api';
-import type { AuthFileItem, CodexQuotaState, XaiQuotaState } from '@/types';
+import type {
+  AuthFileItem,
+  CodexQuotaState,
+  PluginQuotaData,
+  PluginQuotaState,
+  XaiQuotaState,
+} from '@/types';
 import {
   fetchCodexResetCredits,
   type CodexResetCreditsData,
@@ -448,26 +460,11 @@ const PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS = 60_000;
 const CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX = 'unique-file-name\u0000';
 const CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX = 'source-file\u0000';
 const CREDENTIAL_EVIDENCE_PROVIDER_BOUNDARY_PREFIX = 'provider\u0000';
-const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
-const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
 
 type AccountQuotaRefreshMode = 'summary' | 'detail';
 
 const getAccountQuotaRefreshKey = (row: AccountRow): string =>
   `${row.provider}:${getQuotaCredentialStoreKey(row.raw)}`;
-
-const getMainListQuotaWindowLimit = (
-  layoutMode: AccountsLayoutMode,
-  row: AccountRow
-): number => {
-  if (row.provider === ANTIGRAVITY_CONFIG.type) {
-    if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
-    return ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES.has(row.canonicalPlanType ?? '')
-      ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
-      : 2;
-  }
-  return layoutMode === 'table' ? 4 : 2;
-};
 
 const getCardQuotaWindowGroups = (
   row: AccountRow,
@@ -1392,6 +1389,7 @@ export function AccountsPage() {
   const claudeQuota = useQuotaStore((state) => state.claudeQuota);
   const codexQuota = useQuotaStore((state) => state.codexQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
+  const pluginQuota = useQuotaStore((state) => state.pluginQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
   const baseQuotaStores = useMemo(
     () => ({
@@ -1399,14 +1397,16 @@ export function AccountsPage() {
       claudeQuota,
       codexQuota,
       kimiQuota,
+      pluginQuota,
       xaiQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, pluginQuota, xaiQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
+  const setPluginQuota = useQuotaStore((state) => state.setPluginQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
 
   const [activeView, setActiveView] = useState<AccountsView>(
@@ -3084,6 +3084,9 @@ export function AccountsPage() {
           prune(XAI_CONFIG, setXaiQuota);
           break;
         default:
+          if (targetFiles.some((file) => isPluginQuotaCandidateFile(file))) {
+            prune(PLUGIN_CONFIG, setPluginQuota);
+          }
           break;
       }
       return targetFiles;
@@ -3096,6 +3099,7 @@ export function AccountsPage() {
       setCredentialEvidenceBoundaries,
       setCodexQuota,
       setKimiQuota,
+      setPluginQuota,
       setXaiQuota,
     ]
   );
@@ -4937,7 +4941,7 @@ export function AccountsPage() {
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
         quotaWindows,
-        getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+        resolveMainListQuotaWindowLimit(effectiveLayoutMode, row)
       );
       const existingDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey);
       let definitions: AccountQuotaWindowDefinition[];
@@ -6506,6 +6510,15 @@ export function AccountsPage() {
             )
           );
         default:
+          if (isPluginQuotaCandidateFile(row.raw)) {
+            return toAccountQuotaRefreshOutcome(
+              await refreshWithConfig<PluginQuotaState, PluginQuotaData>(
+                PLUGIN_CONFIG,
+                setPluginQuota,
+                getScopedQuotaState(PLUGIN_CONFIG, baseQuotaStores.pluginQuota ?? {}, row.raw)
+              )
+            );
+          }
           return { status: 'error', error: t('common.unknown_error') };
       }
     },
@@ -6515,6 +6528,7 @@ export function AccountsPage() {
       setClaudeQuota,
       setCodexQuota,
       setKimiQuota,
+      setPluginQuota,
       setXaiQuota,
       t,
       authFilesRequestScope,
@@ -8697,8 +8711,9 @@ export function AccountsPage() {
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
       quotaWindows,
-      getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+      resolveMainListQuotaWindowLimit(effectiveLayoutMode, row)
     );
+    const pluginSummaryItems = resolveAccountPluginQuotaSummaryItems(row.raw, baseQuotaStores);
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;
     const codexStatus = codexStatusBySelectionKey.get(row.selectionKey) ?? null;
     const item = buildAccountListItem(row, {
@@ -8741,12 +8756,16 @@ export function AccountsPage() {
         ? t('accounts.quota_details_only')
         : t('accounts.quota_source_none');
     const quotaWindowTitle =
-      mainListWindows
-        .map((window) => {
+      [
+        ...mainListWindows.map((window) => {
           const label = getQuotaWindowReadableLabel(window, t);
           return `${label}: ${formatPercent(window.remainingPercent)}`;
-        })
-        .join('\n') || quotaEmptyLabel;
+        }),
+        ...pluginSummaryItems.map((item) => {
+          const valueText = formatPluginQuotaSummaryValue(item, i18n.language) ?? '-';
+          return `${item.label}: ${valueText}`;
+        }),
+      ].join('\n') || quotaEmptyLabel;
     const healthTitle = t(
       item.health.tooltipKey,
       formatQuotaResetTooltipParams(
@@ -8774,6 +8793,7 @@ export function AccountsPage() {
       quotaWindows,
       quotaLifecycleBarOverride,
       mainListWindows,
+      pluginSummaryItems,
       quotaCooldown,
       codexStatus,
       item,
@@ -9480,11 +9500,21 @@ export function AccountsPage() {
                               )
                             )}
                       </div>
-                    ) : (
+                    ) : null}
+                    {ctx.pluginSummaryItems.length > 0 ? (
+                      <div className={styles.accountGridCardPluginQuotaSummary}>
+                        <PluginQuotaSummary
+                          items={ctx.pluginSummaryItems}
+                          variant="compact"
+                          locale={i18n.language}
+                        />
+                      </div>
+                    ) : null}
+                    {ctx.mainListWindows.length === 0 && ctx.pluginSummaryItems.length === 0 ? (
                       <span className={styles.quotaEmptyState} data-account-quota-empty="true">
                         {ctx.quotaEmptyLabel}
                       </span>
-                    )}
+                    ) : null}
                   </div>
 
                   <div
@@ -9731,11 +9761,19 @@ export function AccountsPage() {
                               ctx.quotaLifecycleBarOverride
                             )
                           )
-                        ) : (
+                        ) : null}
+                        {ctx.pluginSummaryItems.length > 0 ? (
+                          <PluginQuotaSummary
+                            items={ctx.pluginSummaryItems}
+                            variant="compact"
+                            locale={i18n.language}
+                          />
+                        ) : null}
+                        {ctx.mainListWindows.length === 0 && ctx.pluginSummaryItems.length === 0 ? (
                           <span className={styles.quotaEmptyState} data-account-quota-empty="true">
                             {ctx.quotaEmptyLabel}
                           </span>
-                        )}
+                        ) : null}
                       </span>
                       ),
                     });
@@ -9829,6 +9867,10 @@ export function AccountsPage() {
       quotaCooldown: selectedQuotaCooldown,
       codexStatus: selectedCodexStatus,
       quotaWindows: selectedQuotaWindows,
+      pluginQuotaSummaryItems: resolveAccountPluginQuotaSummaryItems(
+        selectedRow.raw,
+        baseQuotaStores
+      ),
       windowUsageByKey: matchingAccountWindowUsageByKey,
       actionCandidates: accountActionCandidates,
       matchedActionCandidates: actionCandidatesByRowKey.get(selectedRow.selectionKey) ?? [],

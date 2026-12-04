@@ -172,7 +172,10 @@ export const buildEventRows = (
       const taskKey = `${detail.timestamp}|${sourceKey}|${authIndex}`;
       const reasoningEffort = readString(detail.reasoning_effort ?? detail.reasoningEffort);
       const requestServiceTier = readString(
-        detail.request_service_tier ?? detail.requestServiceTier
+        detail.request_service_tier ??
+          detail.requestServiceTier ??
+          detail.effective_service_tier ??
+          detail.effectiveServiceTier
       );
       const responseServiceTier = readString(
         detail.response_service_tier ?? detail.responseServiceTier

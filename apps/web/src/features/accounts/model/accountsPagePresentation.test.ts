@@ -26,6 +26,7 @@ import {
   selectAccountQuotaMainListWindows,
   selectMetaQuotaListWindows,
   getQuotaWindowReadableLabel,
+  resolveMainListQuotaWindowLimit,
 } from './accountsPagePresentation';
 import type { AccountRow } from './accountRows';
 import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
@@ -1292,5 +1293,99 @@ describe('accountsPagePresentation', () => {
       expect(formatQuotaRemainingPercentDisplay('', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('80%')).toBe('剩余 80%');
     });
+  });
+});
+
+describe('selectAccountQuotaMainListWindows plugin rows', () => {
+  it('keeps plugin interval windows in the account card quota list', async () => {
+    const { buildAccountQuotaDisplayWindows } = await import('./accountQuotaDisplayWindows');
+    const { getQuotaCredentialStoreKey } = await import('@/utils/quota/credentialScope');
+    const file = {
+      name: 'commandcode-cli-abc.json',
+      type: 'commandcode',
+      authIndex: 'cc-1',
+      supports_quota: true,
+      quota_provider: 'commandcode',
+      quota_plugin_id: 'commandcode',
+    } as AccountRow['raw'];
+    const storeKey = getQuotaCredentialStoreKey(file);
+    const stores = {
+      pluginQuota: {
+        [storeKey]: {
+          status: 'success',
+          authFileKey: storeKey,
+          authFileName: file.name,
+          authIndex: 'cc-1',
+          authFileIdentityVerified: true,
+          fetchedAtMs: 3_000,
+          groups: [
+            {
+              id: 'g',
+              label: '官方 CLI 限额（取整显示）',
+              buckets: [
+                { id: '5h', label: '5h', window: '5h', remainingFraction: 0.86 },
+                { id: 'weekly', label: 'weekly', window: 'weekly', remainingFraction: 0.59 },
+                { id: 'monthly', label: 'monthly', window: 'monthly', remainingFraction: 0.92 },
+              ],
+            },
+          ],
+          summary: [],
+          subscription: { plan: 'Go', tierName: null, tierId: null },
+          serverTimeOffsetMs: null,
+          pluginId: 'commandcode',
+          quotaProvider: 'commandcode',
+        },
+      },
+    };
+    const row = { provider: 'commandcode', raw: file } as AccountRow;
+    const quotaWindows = buildAccountQuotaDisplayWindows(row, {
+      stores: stores as never,
+      translateQuotaWindowLabel: (label: string | undefined) => label ?? '',
+      t: ((key: string) => key) as never,
+    });
+    expect(quotaWindows).toHaveLength(3);
+
+    const main = selectAccountQuotaMainListWindows(
+      row,
+      quotaWindows,
+      resolveMainListQuotaWindowLimit('grid', row)
+    );
+    expect(main.map((window) => window.key)).toEqual(['g:5h', 'g:weekly', 'g:monthly']);
+  });
+});
+
+describe('resolveMainListQuotaWindowLimit', () => {
+  const pluginRaw = {
+    name: 'commandcode-cli-abc.json',
+    type: 'commandcode',
+    supports_quota: true,
+    quota_provider: 'commandcode',
+    quota_plugin_id: 'commandcode',
+  } as AccountRow['raw'];
+
+  it('shows all three plugin quota windows in both layout modes', () => {
+    const row = { provider: 'commandcode', raw: pluginRaw } as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', row)).toBe(3);
+    expect(resolveMainListQuotaWindowLimit('table', row)).toBe(3);
+  });
+
+  it('keeps builtin provider limits unchanged', () => {
+    const codexRow = { provider: 'codex', raw: { name: 'codex.json', type: 'codex' } } as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', codexRow)).toBe(2);
+    expect(resolveMainListQuotaWindowLimit('table', codexRow)).toBe(4);
+
+    const antigravityRow = { provider: 'antigravity', canonicalPlanType: null, raw: {} } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', antigravityRow)).toBe(2);
+    expect(resolveMainListQuotaWindowLimit('table', antigravityRow)).toBe(5);
+
+    const antigravityPro = { provider: 'antigravity', canonicalPlanType: 'pro', raw: {} } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', antigravityPro)).toBe(5);
+  });
+
+  it('treats any credential advertising supports_quota as a plugin quota row', () => {
+    // Mirrors the refresh path: the flag wins regardless of the entry's type.
+    const flaggedRow = { provider: 'codex', raw: { name: 'codex.json', type: 'codex', supports_quota: true } } as unknown as AccountRow;
+    expect(resolveMainListQuotaWindowLimit('grid', flaggedRow)).toBe(3);
+    expect(resolveMainListQuotaWindowLimit('table', flaggedRow)).toBe(3);
   });
 });

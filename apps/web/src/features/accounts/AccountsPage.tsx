@@ -224,6 +224,7 @@ import {
   getQuotaWindowReadableLabel,
   parsePriorityValue,
   resolveWindowDurationSeconds,
+  resolveMainListQuotaWindowLimit,
   selectAccountQuotaMainListWindows,
   toAuthFileCodexInspectionSnapshot,
   type AccountSortFieldValue,
@@ -442,9 +443,6 @@ const PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS = 60_000;
 const CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX = 'unique-file-name\u0000';
 const CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX = 'source-file\u0000';
 const CREDENTIAL_EVIDENCE_PROVIDER_BOUNDARY_PREFIX = 'provider\u0000';
-const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
-const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
-
 type AccountQuotaRefreshMode = 'summary' | 'detail';
 
 const getAccountQuotaRefreshKey = (row: AccountRow): string =>
@@ -455,25 +453,6 @@ const getAccountQuotaRefreshKey = (row: AccountRow): string =>
 const isQuotaRefreshSupportedRow = (row: AccountRow): boolean =>
   !row.runtimeOnly &&
   (isQuotaRefreshSupportedProvider(row.provider) || isPluginQuotaCandidateFile(row.raw));
-
-const getMainListQuotaWindowLimit = (
-  layoutMode: AccountsLayoutMode,
-  row: AccountRow
-): number => {
-  if (row.provider === ANTIGRAVITY_CONFIG.type) {
-    if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
-    return ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES.has(row.canonicalPlanType ?? '')
-      ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
-      : 2;
-  }
-  if (layoutMode === 'table') return 4;
-  // User-approved amendment (2026-11-11): genuine plugin-served rows show all
-  // three approved reported windows (5h/weekly/monthly) in the grid. Every
-  // built-in provider keeps the existing limit of 2.
-  return !isQuotaRefreshSupportedProvider(row.provider) && isPluginQuotaCandidateFile(row.raw)
-    ? 3
-    : 2;
-};
 
 const getCardQuotaWindowGroups = (
   row: AccountRow,
@@ -4982,7 +4961,7 @@ export function AccountsPage() {
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
         quotaWindows,
-        getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+        resolveMainListQuotaWindowLimit(effectiveLayoutMode, row)
       );
       const existingDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey);
       let definitions: AccountQuotaWindowDefinition[];
@@ -9020,7 +8999,7 @@ export function AccountsPage() {
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
       quotaWindows,
-      getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+      resolveMainListQuotaWindowLimit(effectiveLayoutMode, row)
     );
     const pluginSummaryItems = resolveAccountPluginQuotaSummaryItems(row.raw, baseQuotaStores);
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;
@@ -9961,7 +9940,14 @@ export function AccountsPage() {
                       kind: 'quota',
                       onOpen: () => void openAccountDetail(row, 'quota'),
                       children: (
-                        <span className={styles.quotaWindowGrid} title={ctx.quotaWindowTitle}>
+                        <span
+                          className={
+                            isPluginQuotaCandidateFile(row.raw)
+                              ? `${styles.quotaWindowGrid} ${styles.quotaWindowGridStacked}`
+                              : styles.quotaWindowGrid
+                          }
+                          title={ctx.quotaWindowTitle}
+                        >
                         {ctx.mainListWindows.length > 0
                           ? ctx.mainListWindows.map((window, windowIndex) =>
                               renderSingleQuotaWindowCard(

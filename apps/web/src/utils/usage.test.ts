@@ -259,6 +259,45 @@ describe('usage detail collection', () => {
     }
   });
 
+  it('prefers effective_service_tier over inbound service_tier for Codex', () => {
+    const usageData = {
+      apis: {
+        'POST /v1/messages': {
+          models: {
+            'gpt-5.4': {
+              details: [
+                {
+                  timestamp: '2026-11-27T09:33:15Z',
+                  source: 'codex-account',
+                  auth_index: 'auth-1',
+                  provider: 'codex',
+                  executor_type: 'CodexExecutor',
+                  service_tier: 'auto',
+                  effective_service_tier: 'priority',
+                  response_service_tier: 'default',
+                  tokens: { input_tokens: 100_000 },
+                  failed: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+
+    for (const detail of [
+      collectUsageDetails(usageData)[0],
+      collectUsageDetailsWithEndpoint(usageData)[0],
+    ]) {
+      expect(detail.request_service_tier).toBe('priority');
+      expect(
+        calculateCost(detail, {
+          'gpt-5.4': { prompt: 2.5, completion: 5, cache: 1 },
+        })
+      ).toBeCloseTo(0.5);
+    }
+  });
+
   it('copies project id snapshots into normalized usage details', () => {
     const usageData = {
       apis: {

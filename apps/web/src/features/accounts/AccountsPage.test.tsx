@@ -631,7 +631,7 @@ const { mocks } = vi.hoisted(() => {
         devinQuota: {},
         kimiQuota: {},
         metaQuota: {},
-        pluginQuota: {},
+        pluginQuota: {} as Record<string, PluginQuotaState>,
         xaiQuota: {},
         setAntigravityQuota: vi.fn(),
         setClaudeQuota: vi.fn(),
@@ -20940,5 +20940,63 @@ describe('AccountsPage replacement flows', () => {
         vi.useRealTimers();
       }
     });
+  });
+});
+
+describe('plugin quota list rendering', () => {
+  const pluginFile = {
+    name: 'commandcode-cli-abc.json',
+    type: 'commandcode',
+    authIndex: 'cc-1',
+    label: 'Command Code Go · 官方 CLI',
+    supports_quota: true,
+    quota_provider: 'commandcode',
+    quota_plugin_id: 'commandcode',
+  } as AuthFileItem;
+
+  const pluginState: PluginQuotaState = {
+    status: 'success',
+    authFileKey: getQuotaCredentialStoreKey(pluginFile),
+    authFileName: pluginFile.name,
+    authIndex: 'cc-1',
+    authFileIdentityVerified: true,
+    fetchedAtMs: 3_000,
+    groups: [
+      {
+        id: 'official-cli-limits',
+        label: '官方 CLI 限额（取整显示）',
+        buckets: [
+          { id: '5h', label: '5h', window: '5h', remainingFraction: 0.86 },
+          { id: 'weekly', label: 'weekly', window: 'weekly', remainingFraction: 0.59 },
+          { id: 'monthly', label: 'monthly', window: 'monthly', remainingFraction: 0.92 },
+        ],
+      },
+    ],
+    summary: [],
+    subscription: { plan: 'Go', tierName: null, tierId: null },
+    serverTimeOffsetMs: null,
+    pluginId: 'commandcode',
+    quotaProvider: 'commandcode',
+  };
+
+  it('renders all three plugin quota windows on the account card', async () => {
+    mocks.files = [pluginFile];
+    mocks.quotaState.pluginQuota = buildCredentialScopedQuotaRecord(pluginFile, pluginState);
+
+    const renderer = await renderAccountsPage();
+    const card = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+    expect(card).toBeDefined();
+
+    const windowSpans = card.findAll((node) => Boolean(node.props['data-account-quota-window']));
+    expect(windowSpans.map((span) => span.props['data-account-quota-window'])).toEqual([
+      'official-cli-limits:5h',
+      'official-cli-limits:weekly',
+      'official-cli-limits:monthly',
+    ]);
+    const cardText = readText(card);
+    // The card shows remaining percentages for all three windows.
+    expect(cardText).toContain('86%');
+    expect(cardText).toContain('59%');
+    expect(cardText).toContain('92%');
   });
 });

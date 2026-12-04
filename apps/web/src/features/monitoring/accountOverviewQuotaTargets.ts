@@ -11,10 +11,18 @@ import {
   resolveCodexChatgptAccountId,
   resolveCodexPlanType,
 } from '@/utils/quota';
+import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import type { MonitoringAccountAuthState } from './accountOverviewState';
 import type { MonitoringAccountRow } from './hooks/useMonitoringData';
 
-export type MonitoringAccountQuotaProvider = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'devin';
+export type MonitoringAccountQuotaProvider =
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'kimi'
+  | 'xai'
+  | 'devin'
+  | 'plugin';
 
 export type MonitoringAccountQuotaTarget = {
   key: string;
@@ -50,6 +58,10 @@ export const resolveMonitoringAccountQuotaProvider = (
   if (isDevinFile(file)) return 'devin';
   if (isKimiFile(file)) return 'kimi';
   if (isXaiFile(file)) return 'xai';
+  // Credentials served by a CPA plugin quota provider carry `supports_quota`
+  // (annotated by CPA for plugin-backed auth entries). Builtin providers keep
+  // priority; anything else falls back to the owning plugin's quota probe.
+  if (isPluginQuotaCandidateFile(file)) return 'plugin';
   return null;
 };
 

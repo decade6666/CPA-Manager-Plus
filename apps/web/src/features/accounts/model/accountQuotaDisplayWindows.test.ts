@@ -1992,6 +1992,46 @@ describe('Plugin quota display windows', () => {
     });
   });
 
+  it('keeps unknown plugin boundaries honest while preserving known interval windows', () => {
+    const stores = storesWithPluginQuota();
+    const row = buildRow(pluginFile, stores);
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores,
+      translateQuotaWindowLabel,
+      t,
+    });
+
+    expect(isIntervalAccountQuotaWindow(windows[0])).toBe(false);
+    expect(windows[0].windowMode).toBe('unknown');
+    expect(windows[1].windowMode).toBe('fixed');
+    expect(windows[2].windowMode).toBe('fixed');
+    // Plugin windows render as plain bars: no group headers or provenance notes.
+    expect(windows.every((window) => window.groupLabel === undefined)).toBe(true);
+    expect(windows.every((window) => window.description === undefined)).toBe(true);
+  });
+
+  it('keeps unknown plugin window hints without an interval mode', () => {
+    const stores = storesWithPluginQuota();
+    const record = stores.pluginQuota![pluginStoreKey];
+    record.groups = [
+      {
+        id: 'g',
+        label: 'G',
+        buckets: [
+          { id: 'milestone', label: 'milestone', window: 'milestone', remainingFraction: 0.5 },
+        ],
+      },
+    ];
+    const row = buildRow(pluginFile, stores);
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores,
+      translateQuotaWindowLabel,
+      t,
+    });
+    expect(windows[0].windowMode).toBe('unknown');
+    expect(isIntervalAccountQuotaWindow(windows[0])).toBe(false);
+  });
+
   it('falls back to the raw plugin label for unknown window hints', () => {
     const stores = storesWithPluginQuota();
     const record = stores.pluginQuota![pluginStoreKey];

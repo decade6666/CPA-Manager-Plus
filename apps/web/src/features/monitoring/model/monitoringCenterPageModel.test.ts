@@ -23,6 +23,7 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   DevinQuotaState,
+  PluginQuotaState,
 } from '@/types';
 import { getQuotaCredentialStoreKey } from '@/utils/quota/credentialScope';
 import type { MonitoringAccountQuotaTarget } from '@/features/monitoring/accountOverviewQuotaTargets';
@@ -89,6 +90,10 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'devin_quota.empty_data': 'No Devin quota data',
     'kimi_quota.title': 'Kimi Quota',
     'kimi_quota.empty_data': 'No Kimi quota data',
+    'plugin_quota.window_five_hour': '5-hour limit',
+    'plugin_quota.window_daily': 'Daily limit',
+    'plugin_quota.window_weekly': 'Weekly limit',
+    'plugin_quota.window_monthly': 'Monthly limit',
     'xai_quota.title': 'xAI Quota',
     'xai_quota.empty_data': 'No xAI quota data',
     'xai_quota.monthly_limit': 'Monthly billing limit',
@@ -152,7 +157,7 @@ const buildEntryFromMockedProviderFetch = async (
   target: MonitoringAccountQuotaTarget,
   translate: TFunction
 ): Promise<AccountQuotaEntry> => {
-  let entry: AccountQuotaEntry | null;
+  let entry: AccountQuotaEntry | null = null;
   switch (target.provider) {
     case 'antigravity': {
       const data = await fetchAntigravityQuota(target.file, translate);
@@ -219,6 +224,7 @@ const emptyQuotaStores = (): MonitoringQuotaStores => ({
   codexQuota: {},
   devinQuota: {},
   kimiQuota: {},
+  pluginQuota: {},
   xaiQuota: {},
 });
 
@@ -549,6 +555,77 @@ describe('monitoringCenterPageModel account quota', () => {
       failedAtMs: 100,
       lastRefreshedAt: 90,
     });
+  });
+
+  it('derives a Monitoring entry from the credential-scoped shared plugin state', () => {
+    const file = {
+      name: 'commandcode-cli-abc.json',
+      type: 'commandcode',
+      provider: 'commandcode',
+      authIndex: '9',
+      supports_quota: true,
+      quota_provider: 'commandcode',
+      quota_plugin_id: 'commandcode',
+    };
+    const target = createTarget({
+      key: 'plugin::9::commandcode-cli-abc.json',
+      provider: 'plugin',
+      authIndex: '9',
+      fileName: file.name,
+      file,
+    });
+    const stores = emptyQuotaStores();
+    const pluginState: PluginQuotaState = {
+      status: 'success',
+      authFileKey: getQuotaCredentialStoreKey(file),
+      authFileName: file.name,
+      authIndex: '9',
+      authFileIdentityVerified: true,
+      fetchedAtMs: 3_000,
+      groups: [
+        {
+          id: 'official-cli-limits',
+          label: '官方 CLI 限额（取整显示）',
+          buckets: [
+            {
+              id: '5h',
+              label: '5h',
+              window: '5h',
+              remainingFraction: 0.86,
+              description: '官方 CLI 取整值：已用 14%',
+            },
+            {
+              id: 'monthly',
+              label: 'monthly',
+              window: 'monthly',
+              remainingFraction: 0.92,
+              description: '官方 CLI 总条：套餐额度池已用 8%；本月已发 88 请求；24 天后续订',
+            },
+          ],
+        },
+      ],
+      summary: [],
+      subscription: { plan: 'Go', tierName: null, tierId: null },
+      serverTimeOffsetMs: null,
+      pluginId: 'commandcode',
+      quotaProvider: 'commandcode',
+    };
+    stores.pluginQuota[getQuotaCredentialStoreKey(file)] = pluginState;
+
+    const entry = buildCachedAccountQuotaEntry(target, stores, t);
+
+    expect(entry).toMatchObject({
+      key: target.key,
+      provider: 'plugin',
+      planType: 'Go',
+      fetchedAtMs: 3_000,
+      windows: [
+        { id: 'official-cli-limits:5h', remainingPercent: 86 },
+        { id: 'official-cli-limits:monthly', remainingPercent: 92 },
+      ],
+    });
+    expect(entry?.windows[1].usageLabel).toBeNull();
+    expect(entry?.windows[1].label).toBe('Monthly limit');
   });
 
   it('derives a Monitoring entry from the credential-scoped shared Provider state', () => {

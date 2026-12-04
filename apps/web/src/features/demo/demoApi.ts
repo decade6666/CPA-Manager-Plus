@@ -672,7 +672,9 @@ export async function handleDemoApiRequest<T = unknown>(
     return { url: '#/demo/oauth?provider=demo', state: 'demo-oauth-state' } as T;
   }
   if (pathname === '/get-auth-status') return { status: 'ok' } as T;
-  if (pathname === '/oauth-callback') return { status: 'ok', message: 'demo' } as T;
+  if (pathname === '/oauth-callback' || pathname === '/commandcode/oauth-callback') {
+    return { status: 'ok', message: 'demo' } as T;
+  }
   if (pathname === '/vertex/import') return { imported: 1, skipped: 0, items: [] } as T;
 
   return ok as T;

@@ -18,6 +18,8 @@ import {
   getAuthFilePatchTarget,
   type AuthFileCodexInspectionSnapshot,
 } from '@/features/authFiles/model/credentialStatus';
+import type { AccountsLayoutMode } from '@/features/accounts/model/accountsWorkspaceUiState';
+import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import type { MonitoringAccountHistoryItem, MonitoringAnalyticsEventRow } from '@/services/api';
 import { parseQuotaResetLabelMs } from '@/utils/quota/formatters';
 import { formatUsd } from '@/utils/usage';
@@ -627,6 +629,27 @@ const selectKimiQuotaListWindows = (
     return [...limits, summary];
   }
   return limits;
+};
+
+// Plugin-served credentials advertise at most three windows (5h / weekly /
+// monthly); keep all of them visible in both layout modes so the monthly
+// window is never truncated from the list cards.
+const PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT = 3;
+const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
+const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
+
+export const resolveMainListQuotaWindowLimit = (
+  layoutMode: AccountsLayoutMode,
+  row: AccountRow
+): number => {
+  if (row.provider === ANTIGRAVITY_CONFIG.type) {
+    if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
+    return ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES.has(row.canonicalPlanType ?? '')
+      ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
+      : 2;
+  }
+  if (isPluginQuotaCandidateFile(row.raw)) return PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT;
+  return layoutMode === 'table' ? 4 : 2;
 };
 
 export const selectMetaQuotaListWindows = (

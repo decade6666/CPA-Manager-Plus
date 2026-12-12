@@ -20,8 +20,10 @@ import {
 } from '@/features/authFiles/model/credentialStatus';
 import type { MonitoringAccountHistoryItem, MonitoringAnalyticsEventRow } from '@/services/api';
 import { parseQuotaResetLabelMs } from '@/utils/quota/formatters';
+import { resolveCredentialQuotaCapability } from '@/utils/quota/capability';
 import { formatUsd } from '@/utils/usage';
 import { getEffectiveAccountInspectionAction } from './accountCredentialEvidence';
+import type { AccountsLayoutMode } from './accountsWorkspaceUiState';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
 export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
@@ -729,6 +731,41 @@ export const getQuotaWindowReadableLabel = (
   }
 
   return baseLabel;
+};
+
+const isListablePluginQuotaRow = (row: AccountRow): boolean => {
+  if (row.runtimeOnly) return false;
+  return resolveCredentialQuotaCapability(row).mode === 'plugin';
+};
+
+const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
+const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
+// Plugin-served credentials report up to three interval windows (5h, weekly,
+// monthly). The card layout must keep all of them so the monthly window is not
+// cut off by the two-window default; the duration sort places it last.
+const PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT = 3;
+
+/**
+ * How many quota windows the account card/table shows for a row. Native
+ * providers keep their historical limits, while plugin-served credentials keep
+ * the full three-window set in the card layout.
+ */
+export const getMainListQuotaWindowLimit = (
+  layoutMode: AccountsLayoutMode,
+  row: AccountRow
+): number => {
+  if (row.provider === ANTIGRAVITY_CONFIG.type) {
+    if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
+    return ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES.has(row.canonicalPlanType ?? '')
+      ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
+      : 2;
+  }
+  if (!isListablePluginQuotaRow(row)) {
+    return layoutMode === 'table' ? 4 : 2;
+  }
+  return layoutMode === 'table'
+    ? Math.max(4, PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT)
+    : PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT;
 };
 
 export const selectAccountQuotaMainListWindows = (

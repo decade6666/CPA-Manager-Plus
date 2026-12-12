@@ -16,6 +16,7 @@ import {
   formatTimestamp,
   formatTimestampTitle,
   getAccountQuotaLifecycleBarOverride,
+  getMainListQuotaWindowLimit,
   getAccountQuotaFallbackVisibleScopeLabel,
   getAccountHistoryTitle,
   parsePriorityValue,
@@ -439,6 +440,22 @@ describe('accountsPagePresentation', () => {
     expect(matrix?.windowKeys).toEqual(
       new Set(['five-claude', 'five-gemini', 'weekly-claude', 'weekly-gemini'])
     );
+  });
+
+  describe('getMainListQuotaWindowLimit', () => {
+    it('keeps three windows for plugin-served credentials in card layout', () => {
+      const row = {
+        provider: 'commandcode-usage',
+        supportsQuota: true,
+        quotaPluginId: 'commandcode-usage',
+      } as AccountRow;
+      expect(getMainListQuotaWindowLimit('grid', row)).toBe(3);
+    });
+
+    it('keeps two windows for native credentials in card layout', () => {
+      const row = makeAccountRow('claude');
+      expect(getMainListQuotaWindowLimit('grid', row)).toBe(2);
+    });
   });
 
   describe('selectAccountQuotaMainListWindows', () => {

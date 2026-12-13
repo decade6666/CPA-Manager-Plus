@@ -47,6 +47,7 @@ import {
   CLAUDE_USAGE_WINDOW_KEYS,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_USAGE_URL,
+  buildCodexRemainingBalanceUrl,
   KIMI_REQUEST_HEADERS,
   KIMI_USAGE_URL,
   XAI_BILLING_MONTHLY_URL,
@@ -119,6 +120,7 @@ export type CodexQuotaData = {
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsBalance?: string | null;
+  creditsBalanceObservedAtMs?: number | null;
   creditsOverageLimitReached?: boolean | null;
   creditsApproxLocalMessages?: number | null;
   creditsApproxCloudMessages?: number | null;
@@ -473,6 +475,66 @@ const resolveCodexCreditsInfo = (payload: CodexUsagePayload) => {
   };
 };
 
+export type CodexWorkspaceBalanceData = {
+  balance: string | null;
+  observedAtMs: number | null;
+  error: string | null;
+};
+
+// `wham/usage` reports `credits.balance: null` for Team / Business workspaces —
+// the paid balance lives on the workspace-scoped endpoint instead. Returns a
+// null balance (not an error) whenever the workspace exposes no amount.
+export const fetchCodexWorkspaceBalance = async (
+  file: AuthFileItem,
+  t: TFunction,
+  requestScope?: ApiClientRequestScope
+): Promise<CodexWorkspaceBalanceData> => {
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
+  const accountId = resolveCodexChatgptAccountId(file);
+  if (!authIndex || !accountId) {
+    return { balance: null, observedAtMs: null, error: null };
+  }
+
+  const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+
+  try {
+    const result = await apiCallApi.request(
+      {
+        authIndex,
+        method: 'GET',
+        url: buildCodexRemainingBalanceUrl(accountId),
+        header: buildCodexUsageRequestHeaders(accountId),
+      },
+      { ...requestConfig, timeout: CODEX_RESET_CREDITS_REQUEST_TIMEOUT_MS }
+    );
+
+    if (result.statusCode < 200 || result.statusCode >= 300) {
+      return {
+        balance: null,
+        observedAtMs: null,
+        error: getApiCallErrorMessage(result),
+      };
+    }
+
+    const payload = parseCodexUsagePayload(result.body ?? result.bodyText) as
+      | { balance?: unknown }
+      | null;
+    // A workspace can answer 200 with no amount when the caller lacks billing
+    // visibility; that is a normal "unknown", not a failure to surface.
+    return {
+      balance: normalizeStringValue(payload?.balance),
+      observedAtMs: Date.now(),
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      balance: null,
+      observedAtMs: null,
+      error: err instanceof Error ? err.message : t('codex_quota.load_failed', { message: '' }),
+    };
+  }
+};
+
 const normalizeCodexSpendControlAmount = (value: unknown): string | null => {
   const normalized = normalizeStringValue(value);
   if (normalized === null || !Number.isFinite(Number(normalized))) return null;
@@ -684,6 +746,13 @@ export const fetchCodexQuotaSummary = async (
       mainRateLimit?.limit_reached === true ||
       mainRateLimit?.limitReached === true);
   const usageResetCreditsAvailableCount = resolveCodexRateLimitResetCreditsAvailableCount(payload);
+  const creditsInfo = resolveCodexCreditsInfo(payload);
+  // Team / Business workspaces answer `credits.balance: null`; read the
+  // workspace-scoped balance only in that case so other plans cost no request.
+  const workspaceBalance =
+    creditsInfo.creditsBalance === null && creditsInfo.creditsHasCredits === true
+      ? await fetchCodexWorkspaceBalance(file, t, requestScope)
+      : null;
 
   return {
     planType,
@@ -693,7 +762,13 @@ export const fetchCodexQuotaSummary = async (
     mainRateLimitHealthy,
     mainRateLimitExhausted,
     subscriptionActiveUntil: resolveCodexSubscriptionActiveUntil(payload),
-    ...resolveCodexCreditsInfo(payload),
+    ...creditsInfo,
+    ...(workspaceBalance?.balance !== null && workspaceBalance?.balance !== undefined
+      ? {
+          creditsBalance: workspaceBalance.balance,
+          creditsBalanceObservedAtMs: workspaceBalance.observedAtMs,
+        }
+      : {}),
     ...resolveCodexSpendControlInfo(payload),
     rateLimitResetCreditsAvailableCount: usageResetCreditsAvailableCount,
     resetCreditsCountSource: 'summary',

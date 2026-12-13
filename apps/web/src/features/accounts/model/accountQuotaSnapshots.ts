@@ -20,7 +20,10 @@ import type {
   AccountQuotaWindowKind,
   AccountQuotaWindowSource,
 } from './accountQuotaDisplayWindows';
-import { remainingPercentFromUsed } from './accountQuotaDisplayWindows';
+import {
+  CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+  remainingPercentFromUsed,
+} from './accountQuotaDisplayWindows';
 import {
   CODEX_MAIN_QUOTA_SCOPE_KEY,
   canonicalizeCodexProviderWindowIdForScope,
@@ -600,7 +603,11 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
     const definitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
-      (definition) => definition.provider !== 'summary'
+      (definition) =>
+        definition.provider !== 'summary' &&
+        // Workspace credits are a live-only metric: persisting them would drop
+        // their display label/amount on the round-trip.
+        definition.providerWindowId !== CODEX_WORKSPACE_CREDITS_WINDOW_KEY
     );
     const target = targets.get(row.selectionKey);
     if (!target || !isValidQuotaSnapshotProvider(row.provider)) return [];
@@ -834,6 +841,9 @@ export const mergeAccountQuotaSnapshotWindows = (
       !scopedProviderWindowIds.has(definition.providerWindowId)
   );
   const compatibleSnapshots = canonicalSnapshots.filter((snapshot) => {
+    // Live-only metrics never round-trip: a stored row would surface as a bare
+    // provider window id with no label or amount. Ignore any legacy residue.
+    if (snapshot.provider_window_id === CODEX_WORKSPACE_CREDITS_WINDOW_KEY) return false;
     if (snapshot.model_scope_kind.trim().toLowerCase() !== 'all') return true;
     if (options.provider !== 'codex') return true;
     const isKnownScopedLegacy = isCodexKnownScopedProviderWindowId(snapshot.provider_window_id);

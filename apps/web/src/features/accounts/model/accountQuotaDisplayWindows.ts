@@ -129,6 +129,14 @@ const ANTIGRAVITY_BUCKET_LABEL_KEYS = new Map<string, string>([
 
 export const clampDisplayPercent = (value: number) => Math.max(0, Math.min(100, value));
 
+// Live-only window key. The workspace credit balance is derived from the
+// current credential read and carries no usage window, so it must never be
+// persisted as a quota snapshot: a round-trip would drop the display label and
+// amount (snapshots only carry used/limit values) and the server would
+// re-classify it into a `feature` scope. Consumers that write snapshots skip
+// this key; display-only channels read it straight from the live state.
+export const CODEX_WORKSPACE_CREDITS_WINDOW_KEY = 'workspace-credits';
+
 export const remainingPercentFromUsed = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) ? clampDisplayPercent(100 - value) : null;
 
@@ -288,6 +296,23 @@ const getXaiPeriodWindowLabel = (billing: XaiBillingSummary, t: TFunction): stri
   if (billing.periodType === 'weekly') return t('xai_quota.weekly_credits');
   if (billing.periodType === 'monthly') return t('xai_quota.monthly_credits');
   return t('xai_quota.monthly_credits');
+};
+
+// Codex credits are a count, not money: keep whole counts bare ("2348") and
+// trim trailing zeros for fractional ones ("12.5"), matching how Codex renders
+// them. Non-numeric payloads pass through untouched.
+const formatCodexCreditsBalance = (
+  balance: string | null | undefined,
+  locale?: string
+): string | null => {
+  const trimmed = String(balance ?? '').trim();
+  if (!trimmed) return null;
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric)) return trimmed;
+  return new Intl.NumberFormat(locale, {
+    maximumFractionDigits: 2,
+    minimumFractionDigits: 0,
+  }).format(numeric);
 };
 
 const durationKindFromSeconds = (
@@ -512,8 +537,8 @@ const buildCodexQuotaDisplayWindows = (
   const quota =
     options.getDisplayCodexQuota?.(row.raw) ??
     getCredentialScopedQuotaState(options.stores.codexQuota, row.raw);
-  if (!quota?.windows?.length) return [];
-  return quota.windows.map((window) =>
+  if (!quota) return [];
+  const windows = (quota.windows ?? []).map((window) =>
     buildAccountQuotaDisplayWindow({
       key: window.id,
       label: options.translateQuotaWindowLabel(window.label, window.labelKey, window.labelParams),
@@ -536,6 +561,32 @@ const buildCodexQuotaDisplayWindows = (
       nowMs: options.nowMs,
     })
   );
+
+  const creditsBalance = formatCodexCreditsBalance(quota.creditsBalance, options.locale);
+  if (creditsBalance) {
+    windows.push(
+      buildAccountQuotaDisplayWindow({
+        key: CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+        label: options.t('codex_quota.workspace_credits_label', {
+          defaultValue: 'Workspace credits',
+        }),
+        kind: 'billing',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        amountLabel: creditsBalance,
+        description: options.t('codex_quota.workspace_credits_desc', {
+          defaultValue: '超出套餐额度后从共享额度池扣减',
+        }),
+        source: 'codex',
+        observedAtMs: quota.creditsBalanceObservedAtMs ?? quota.fetchedAtMs ?? null,
+        windowMode: 'non_window',
+        nowMs: options.nowMs,
+      })
+    );
+  }
+
+  return windows;
 };
 
 const buildClaudeQuotaDisplayWindows = (

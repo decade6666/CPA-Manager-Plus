@@ -942,6 +942,39 @@ describe('account quota snapshots', () => {
     expect(merged.map((definition) => definition.providerWindowId)).toEqual(['five-hour']);
   });
 
+  it('keeps the live workspace credits definition when a scoped residue snapshot exists', () => {
+    const creditsDefinition = makeDefinition({
+      key: 'workspace-credits',
+      providerWindowId: 'workspace-credits',
+      label: 'Workspace credits',
+      kind: 'billing',
+      windowMode: 'non_window',
+      usedPercent: null,
+      remainingPercent: null,
+    });
+
+    const merged = mergeAccountQuotaSnapshotWindows(
+      [makeDefinition(), creditsDefinition],
+      [
+        makeSnapshot({
+          provider_window_id: 'workspace-credits',
+          window_kind: 'billing',
+          window_mode: 'non_window',
+          model_scope_kind: 'feature',
+          model_scope_key: 'workspace_credits',
+          observed_at_ms: 9_000,
+        }),
+      ],
+      { provider: 'codex' }
+    );
+
+    const keys = merged.map((definition) => definition.providerWindowId);
+    expect(keys).toEqual(['five-hour', 'workspace-credits']);
+    expect(merged.find((definition) => definition.providerWindowId === 'workspace-credits')?.label).toBe(
+      'Workspace credits'
+    );
+  });
+
   it('does not persist old quota progress under a newer snapshot observation', () => {
     const row = makeSnapshotRow();
     const [entry] = buildAccountQuotaSnapshotWriteEntries(

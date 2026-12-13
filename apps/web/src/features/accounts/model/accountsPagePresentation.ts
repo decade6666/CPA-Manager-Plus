@@ -582,7 +582,12 @@ const selectXaiQuotaListFallbackWindows = (
 
 const isCodexQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
   !isModelScopedAccountQuotaWindow(window) &&
-  (window.kind === 'five_hour' || window.kind === 'weekly' || window.kind === 'monthly');
+  (window.kind === 'five_hour' ||
+    window.kind === 'weekly' ||
+    window.kind === 'monthly' ||
+    // Workspace / purchased credits have no window; surface them after the
+    // timed limits so the paid balance stays visible on the list card.
+    (window.kind === 'billing' && window.source === 'codex' && Boolean(window.amountLabel)));
 
 const selectCodexQuotaListWindows = (
   quotaWindows: AccountQuotaDisplayWindow[]
@@ -817,6 +822,11 @@ export const getMainListQuotaWindowLimit = (
       : 2;
   }
   if (!isListablePluginQuotaRow(row)) {
+    // Codex spends one extra slot on the workspace/purchased credit balance so
+    // the card keeps showing the timed windows alongside the paid balance.
+    if (row.provider === 'codex' && row.quota.creditsBalance) {
+      return layoutMode === 'table' ? 5 : 3;
+    }
     return layoutMode === 'table' ? 4 : 2;
   }
   return layoutMode === 'table'

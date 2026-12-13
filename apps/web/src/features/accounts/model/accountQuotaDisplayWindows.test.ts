@@ -402,6 +402,74 @@ describe('accountQuotaDisplayWindows', () => {
     expect(getQuotaWindowShortLabel(windows[0])).toBe('5H');
   });
 
+  it('appends a workspace credits item when the credential reports a paid balance', () => {
+    const quota: CodexQuotaState = {
+      status: 'success',
+      fetchedAtMs: 5_000,
+      creditsBalance: '2347.1998200000',
+      creditsBalanceObservedAtMs: 6_000,
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5H',
+          usedPercent: 56,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          limitWindowSeconds: 18_000,
+        },
+      ],
+    };
+    const row = buildRow({ name: 'team.codex.json', type: 'codex', authIndex: '1' });
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      getDisplayCodexQuota: () => quota,
+      translateQuotaWindowLabel,
+      t,
+    });
+
+    expect(windows).toHaveLength(2);
+    expect(windows[1]).toMatchObject({
+      key: 'workspace-credits',
+      kind: 'billing',
+      windowMode: 'non_window',
+      source: 'codex',
+      amountLabel: '2,347.2',
+      observedAtMs: 6_000,
+    });
+    expect(getAccountQuotaSemanticGroup(windows[1])).toBe('other');
+  });
+
+  it('omits the workspace credits item when no balance was observed', () => {
+    const quota: CodexQuotaState = {
+      status: 'success',
+      fetchedAtMs: 5_000,
+      creditsBalance: null,
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5H',
+          usedPercent: 56,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          limitWindowSeconds: 18_000,
+        },
+      ],
+    };
+    const row = buildRow({ name: 'team.codex.json', type: 'codex', authIndex: '1' });
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      getDisplayCodexQuota: () => quota,
+      translateQuotaWindowLabel,
+      t,
+    });
+
+    expect(windows.map((window) => window.key)).toEqual(['five-hour']);
+  });
+
   it('maps Claude quota windows through translated labels', () => {
     const stores = {
       ...emptyStores(),

@@ -884,6 +884,64 @@ describe('account quota snapshots', () => {
     });
   });
 
+  it('never persists the live-only workspace credits window', () => {
+    const row = makeSnapshotRow();
+    const observedAtMs = 5_000;
+    const creditsDefinition = makeDefinition({
+      key: 'workspace-credits',
+      providerWindowId: 'workspace-credits',
+      label: 'Workspace credits',
+      kind: 'billing',
+      windowMode: 'non_window',
+      usedPercent: null,
+      remainingPercent: null,
+      display: buildAccountQuotaDisplayWindow({
+        key: 'workspace-credits',
+        label: 'Workspace credits',
+        kind: 'billing',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        amountLabel: '2,347.2',
+        source: 'codex',
+        observedAtMs,
+        windowMode: 'non_window',
+      }),
+    });
+
+    const [entry] = buildAccountQuotaSnapshotWriteEntries(
+      [row],
+      new Map([[row.selectionKey, [makeDefinition(), creditsDefinition]]]),
+      {
+        getObservation: () => ({
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'codex:rate-limits',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+
+    expect(entry.windows.map((window) => window.provider_window_id)).toEqual(['five-hour']);
+  });
+
+  it('drops legacy workspace credits snapshot residue instead of rendering a bare key', () => {
+    const merged = mergeAccountQuotaSnapshotWindows(
+      [makeDefinition()],
+      [
+        makeSnapshot({
+          provider_window_id: 'workspace-credits',
+          window_kind: 'billing',
+          window_mode: 'non_window',
+          observed_at_ms: 9_000,
+        }),
+      ],
+      { provider: 'codex' }
+    );
+
+    expect(merged.map((definition) => definition.providerWindowId)).toEqual(['five-hour']);
+  });
+
   it('does not persist old quota progress under a newer snapshot observation', () => {
     const row = makeSnapshotRow();
     const [entry] = buildAccountQuotaSnapshotWriteEntries(

@@ -137,6 +137,12 @@ export const clampDisplayPercent = (value: number) => Math.max(0, Math.min(100, 
 // this key; display-only channels read it straight from the live state.
 export const CODEX_WORKSPACE_CREDITS_WINDOW_KEY = 'workspace-credits';
 
+// Live-only predicate for quota snapshot write/read. Header fallback windows
+// (`*-observed`) are deliberately persisted as partial observations, so only
+// the workspace credit balance is excluded here.
+export const isCodexLiveOnlyQuotaWindowId = (providerWindowId: string): boolean =>
+  providerWindowId.trim().toLowerCase() === CODEX_WORKSPACE_CREDITS_WINDOW_KEY;
+
 export const remainingPercentFromUsed = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) ? clampDisplayPercent(100 - value) : null;
 

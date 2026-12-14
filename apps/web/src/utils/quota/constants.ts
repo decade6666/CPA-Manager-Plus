@@ -144,6 +144,18 @@ export const buildCodexRemainingBalanceUrl = (accountId: string): string =>
 export const CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL =
   'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
 
+// ChatGPT account-level feature flag written by the web UI. `can_consume_personal_credits_chatpass`
+// decides whether apps authorized through the ChatGPT plan (the chatpass path, Codex included) may
+// keep serving by spending the credit balance once the included plan allowance is exhausted.
+// `GET` on this path answers 405 — the write response is the only readable value.
+export const CODEX_PERSONAL_CREDITS_CONSUMPTION_FEATURE =
+  'can_consume_personal_credits_chatpass';
+
+export const buildCodexAccountUserSettingUrl = (feature: string, value: boolean): string =>
+  `https://chatgpt.com/backend-api/settings/account_user_setting?feature=${encodeURIComponent(
+    feature
+  )}&value=${value ? 'true' : 'false'}`;
+
 export const CODEX_REQUEST_HEADERS = {
   Authorization: 'Bearer $TOKEN$',
   'Content-Type': 'application/json',

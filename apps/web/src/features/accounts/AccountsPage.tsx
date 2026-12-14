@@ -241,6 +241,11 @@ import {
   buildOverviewRecentStatus,
 } from '@/features/accounts/model/accountDetailViewModel';
 import { ClaudeQuotaReset } from '@/features/accounts/components/ClaudeQuotaReset';
+import { CodexCreditConsumptionSetting } from '@/features/accounts/components/accountDetail/CodexCreditConsumptionSetting';
+import {
+  createCodexCreditConsumptionStore,
+  type CodexCreditConsumptionRecord,
+} from '@/utils/quota/codexCreditConsumption';
 import { hasClaudeResetPending } from '@/services/api/claudeQuotaReset';
 import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
@@ -1582,6 +1587,24 @@ export function AccountsPage() {
   });
   const inspectionSnapshotRef = useRef(inspectionSnapshot);
   inspectionSnapshotRef.current = inspectionSnapshot;
+  const codexCreditConsumptionStore = useMemo(() => createCodexCreditConsumptionStore(), []);
+  // Bumped after a confirmed write so the drawer re-renders the new value.
+  const [, setCodexCreditConsumptionRevision] = useState(0);
+  // The flag is account-level and has no read endpoint, so the panel keys it by ChatGPT account
+  // id (falling back to the credential key when the id is unavailable).
+  const getCodexCreditConsumptionRecord = (row: AccountRow): CodexCreditConsumptionRecord | null =>
+    codexCreditConsumptionStore.get(
+      resolveCodexChatgptAccountId(row.raw) || getQuotaCredentialStoreKey(row.raw)
+    );
+  const recordCodexCreditConsumption = (
+    row: AccountRow,
+    record: CodexCreditConsumptionRecord
+  ): void => {
+    const accountKey =
+      resolveCodexChatgptAccountId(row.raw) || getQuotaCredentialStoreKey(row.raw);
+    codexCreditConsumptionStore.set(accountKey, record);
+    setCodexCreditConsumptionRevision((current) => current + 1);
+  };
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
   const [manualQuotaRefreshingKeys, setManualQuotaRefreshingKeys] = useState<ReadonlySet<string>>(
     () => new Set()
@@ -11868,6 +11891,19 @@ export function AccountsPage() {
     );
   };
 
+  const renderCodexCreditConsumption = (row: AccountRow) =>
+    row.provider === 'codex' ? (
+      <CodexCreditConsumptionSetting
+        key={`${connectionFingerprint}:${getQuotaCredentialStoreKey(row.raw)}`}
+        file={row.raw}
+        displayName={getDisplayAccount(row)}
+        requestScope={authFilesRequestScope}
+        disabled={disableControls || configurationSaving || row.runtimeOnly}
+        confirmed={getCodexCreditConsumptionRecord(row)}
+        onConfirmed={(record) => recordCodexCreditConsumption(row, record)}
+      />
+    ) : null;
+
   const renderClaudeQuotaReset = (
     row: AccountRow,
     resetCount: number | null,
@@ -13730,6 +13766,7 @@ export function AccountsPage() {
               selectedClaudeResetPending
             )}
             claudeResetStatus={selectedClaudeResetStatus}
+            codexCreditConsumptionControl={renderCodexCreditConsumption(selectedRow)}
             onRefreshHistory={() => void refreshAccountHistory(selectedRow)}
             onResetQuota={(preferredCreditId) => resetCodexQuotaForRow(selectedRow, preferredCreditId)}
             resetQuotaDisabled={

@@ -2,8 +2,10 @@ import type { AxiosRequestConfig } from 'axios';
 import type { TFunction } from 'i18next';
 import type { AuthFileItem, CodexResetConsumeOutcome, CodexUsagePayload } from '@/types';
 import {
+  CODEX_PERSONAL_CREDITS_CONSUMPTION_FEATURE,
   CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL,
   CODEX_USAGE_URL,
+  buildCodexAccountUserSettingUrl,
 } from '@/utils/quota/constants';
 import { buildCodexUsageRequestHeaders } from '@/utils/quota/codexRequestHeaders';
 import {
@@ -55,6 +57,84 @@ export interface ConsumeCodexResetCreditResult {
   rawBody?: unknown;
   result?: ApiCallResult;
 }
+
+export const CODEX_CREDIT_SETTING_TIMEOUT_MS = 15_000;
+
+export type SetCodexCreditConsumptionAllowedParams = {
+  file: AuthFileItem;
+  allowed: boolean;
+  requestScope?: ApiClientRequestScope;
+  timeoutMs?: number;
+};
+
+export type SetCodexCreditConsumptionAllowedResult = {
+  /** Confirmed value, or null when the write was rejected and nothing was confirmed. */
+  allowed: boolean | null;
+  statusCode: number | null;
+  error: string | null;
+};
+
+/**
+ * Writes the ChatGPT account flag that decides whether Codex may keep serving from the paid
+ * credit balance after the plan allowance runs out.
+ *
+ * The endpoint has no read counterpart (`GET` answers 405), so the value can only come from the
+ * write response. A rejected write returns `allowed: null` — never the requested value — so the
+ * caller cannot mistake an error for a confirmation.
+ */
+export const setCodexCreditConsumptionAllowed = async ({
+  file,
+  allowed,
+  requestScope,
+  timeoutMs,
+}: SetCodexCreditConsumptionAllowedParams): Promise<SetCodexCreditConsumptionAllowedResult> => {
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
+  if (!authIndex) {
+    throw new Error('Auth file missing auth_index');
+  }
+
+  const accountId = resolveCodexChatgptAccountId(file);
+  const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+  const effectiveTimeoutMs =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : CODEX_CREDIT_SETTING_TIMEOUT_MS;
+
+  const result = await apiCallApi.request(
+    {
+      authIndex,
+      method: 'PATCH',
+      url: buildCodexAccountUserSettingUrl(
+        CODEX_PERSONAL_CREDITS_CONSUMPTION_FEATURE,
+        allowed
+      ),
+      header: buildCodexUsageRequestHeaders(accountId),
+    },
+    { ...requestConfig, timeout: effectiveTimeoutMs }
+  );
+
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    return {
+      allowed: null,
+      statusCode: result.statusCode,
+      error: getApiCallErrorMessage(result),
+    };
+  }
+
+  // The response echoes the stored value; an omitted echo still means the write succeeded.
+  const echo =
+    result.body &&
+    typeof result.body === 'object' &&
+    !Array.isArray(result.body)
+      ? (result.body as Record<string, unknown>)[CODEX_PERSONAL_CREDITS_CONSUMPTION_FEATURE]
+      : undefined;
+
+  return {
+    allowed: typeof echo === 'boolean' ? echo : allowed,
+    statusCode: result.statusCode,
+    error: null,
+  };
+};
 
 export { buildCodexUsageRequestHeaders };
 

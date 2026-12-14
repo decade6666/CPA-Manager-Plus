@@ -7,6 +7,7 @@ import {
   createCodexRedeemRequestId,
   requestCodexUsagePayload,
   requestCodexUsageRaw,
+  setCodexCreditConsumptionAllowed,
 } from './codexQuota';
 
 const { apiCallRequestMock } = vi.hoisted(() => ({
@@ -479,5 +480,84 @@ describe('codexQuota API service', () => {
       redeemRequestId: 'upstream-non-uuid-id-456',
     });
     expect(unavailable.outcome).toBe('outcome_unknown');
+  });
+});
+
+describe('Codex personal-credit consumption setting', () => {
+  beforeEach(() => {
+    apiCallRequestMock.mockReset();
+  });
+
+  it('writes the setting with a PATCH and reads the confirmed value back', async () => {
+    apiCallRequestMock.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '{"can_consume_personal_credits_chatpass":true}',
+      body: { can_consume_personal_credits_chatpass: true },
+    });
+
+    const result = await setCodexCreditConsumptionAllowed({
+      file: baseCodexFile,
+      allowed: true,
+    });
+
+    expect(result).toEqual({ allowed: true, statusCode: 200, error: null });
+    expect(apiCallRequestMock).toHaveBeenCalledTimes(1);
+    expect(apiCallRequestMock).toHaveBeenCalledWith(
+      {
+        authIndex: 'auth-1',
+        method: 'PATCH',
+        url: 'https://chatgpt.com/backend-api/settings/account_user_setting?feature=can_consume_personal_credits_chatpass&value=true',
+        header: buildCodexUsageRequestHeaders('acct-1'),
+      },
+      expect.objectContaining({ timeout: expect.any(Number) })
+    );
+  });
+
+  it('reports the written value when the response omits the echo', async () => {
+    apiCallRequestMock.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: null,
+    });
+
+    const result = await setCodexCreditConsumptionAllowed({
+      file: baseCodexFile,
+      allowed: false,
+    });
+
+    expect(result).toEqual({ allowed: false, statusCode: 200, error: null });
+  });
+
+  it('surfaces a rejection without claiming the value changed', async () => {
+    apiCallRequestMock.mockResolvedValueOnce({
+      statusCode: 403,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '{"detail":"rejected_by_access_enforcement"}',
+      body: { detail: 'rejected_by_access_enforcement' },
+    });
+
+    const result = await setCodexCreditConsumptionAllowed({
+      file: baseCodexFile,
+      allowed: true,
+    });
+
+    expect(result.statusCode).toBe(403);
+    expect(result.allowed).toBeNull();
+    expect(result.error).toContain('403');
+  });
+
+  it('refuses a credential without an auth index', async () => {
+    await expect(
+      setCodexCreditConsumptionAllowed({
+        file: { name: 'codex.json', type: 'codex', account_id: 'acct-1' },
+        allowed: true,
+      })
+    ).rejects.toThrow();
+    expect(apiCallRequestMock).not.toHaveBeenCalled();
   });
 });

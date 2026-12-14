@@ -197,6 +197,7 @@ interface AccountQuotaTabProps {
   };
   claudeResetControl?: ReactNode;
   claudeResetStatus?: ClaudeResetStatus | null;
+  codexCreditConsumptionControl?: ReactNode;
 }
 
 export function AccountQuotaTab({
@@ -212,6 +213,7 @@ export function AccountQuotaTab({
   clearCooldown,
   claudeResetControl,
   claudeResetStatus,
+  codexCreditConsumptionControl,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
@@ -531,6 +533,8 @@ export function AccountQuotaTab({
           </div>
         </DrawerSectionCard>
       ) : null}
+
+      {codexCreditConsumptionControl}
 
       {shouldShowCooldownSection ? (
         <DrawerSectionCard

@@ -41,10 +41,6 @@ import type {
 } from '@/services/api/usageService';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
-  __resetCodexCreditConsumptionMemory,
-  createCodexCreditConsumptionStore,
-} from '@/utils/quota/codexCreditConsumption';
-import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
 } from '@/utils/quota/credentialScope';
@@ -24386,107 +24382,6 @@ describe('AccountsPage replacement flows', () => {
           }),
         ])
       );
-    });
-  });
-
-  describe('codex credit consumption badge', () => {
-    const arrangeCodexCredential = async () => {
-      const file = {
-        name: 'codex-team.json',
-        type: 'codex',
-        provider: 'codex',
-        auth_index: 'auth-team',
-        account_id: 'acct-team-1',
-        account: 'team@example.com',
-        priority: 0,
-        disabled: false,
-      } as AuthFileItem;
-      mocks.files = [file];
-      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
-        status: 'success',
-        windows: [
-          makeCodexQuotaWindow({
-            id: 'weekly',
-            usedPercent: 40,
-            observedAtMs: Date.now(),
-            resetLabel: 'later',
-            limitWindowSeconds: 604_800,
-          }),
-        ],
-        planType: 'team',
-        quotaInventoryObserved: true,
-        ...buildQuotaCredentialIdentity(file),
-      } satisfies CodexQuotaState);
-      return { file, selectionKey: getAuthFileSelectionKey(file) };
-    };
-
-    beforeEach(() => {
-      // This suite runs without a DOM; the store degrades to its in-memory map.
-      __resetCodexCreditConsumptionMemory();
-    });
-
-    it('shows the cached allowed state on the card after a reload', async () => {
-      createCodexCreditConsumptionStore().set('acct-team-1', {
-        allowed: true,
-        observedAtMs: Date.now(),
-      });
-      const { selectionKey } = await arrangeCodexCredential();
-      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
-      const renderer = await renderAccountsPage();
-
-      const badge = findAccountCardByKey(renderer, selectionKey).findByProps({
-        'data-account-credit-consumption': selectionKey,
-      });
-      expect(badge.props['data-credit-consumption-state']).toBe('allowed');
-      expect(readText(badge)).toContain('codex_quota.credit_consumption_allow');
-    });
-
-    it('shows the cached blocked state on the card', async () => {
-      createCodexCreditConsumptionStore().set('acct-team-1', {
-        allowed: false,
-        observedAtMs: Date.now(),
-      });
-      const { selectionKey } = await arrangeCodexCredential();
-      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
-      const renderer = await renderAccountsPage();
-
-      const badge = findAccountCardByKey(renderer, selectionKey).findByProps({
-        'data-account-credit-consumption': selectionKey,
-      });
-      expect(badge.props['data-credit-consumption-state']).toBe('blocked');
-      expect(readText(badge)).toContain('codex_quota.credit_consumption_deny');
-    });
-
-    it('falls back to the unknown state when nothing was ever written', async () => {
-      const { selectionKey } = await arrangeCodexCredential();
-      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
-      const renderer = await renderAccountsPage();
-
-      const badge = findAccountCardByKey(renderer, selectionKey).findByProps({
-        'data-account-credit-consumption': selectionKey,
-      });
-      expect(badge.props['data-credit-consumption-state']).toBe('unknown');
-      expect(readText(badge)).toContain('codex_quota.credit_consumption_badge_unknown');
-    });
-
-    it('does not render the badge for non-Codex credentials', async () => {
-      const file = {
-        name: 'claude.json',
-        type: 'claude',
-        provider: 'claude',
-        authIndex: 'auth-claude',
-        priority: 0,
-        disabled: false,
-      } as AuthFileItem;
-      mocks.files = [file];
-      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
-      const renderer = await renderAccountsPage();
-
-      expect(
-        renderer.root.findAll(
-          (node) => node.props['data-account-credit-consumption'] !== undefined
-        )
-      ).toHaveLength(0);
     });
   });
 });

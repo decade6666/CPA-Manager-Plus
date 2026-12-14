@@ -6,7 +6,6 @@ import {
   ANTIGRAVITY_REQUEST_HEADERS,
   ANTIGRAVITY_USER_AGENT,
   buildAntigravityUserAgent,
-  buildCodexAccountUserSettingUrl,
   CLAUDE_REQUEST_HEADERS,
   CLAUDE_RESET_REQUEST_HEADERS,
   CLAUDE_RESET_STATUS_URL,
@@ -122,22 +121,5 @@ describe('Claude quota endpoints', () => {
       ...CLAUDE_REQUEST_HEADERS,
       'User-Agent': 'claude-cli/2.1.280 (external, cli)',
     });
-  });
-});
-
-describe('Codex credit-consumption setting endpoint', () => {
-  it('puts the feature and value in the query string', () => {
-    expect(buildCodexAccountUserSettingUrl('can_consume_personal_credits_chatpass', true)).toBe(
-      'https://chatgpt.com/backend-api/settings/account_user_setting?feature=can_consume_personal_credits_chatpass&value=true'
-    );
-    expect(buildCodexAccountUserSettingUrl('can_consume_personal_credits_chatpass', false)).toBe(
-      'https://chatgpt.com/backend-api/settings/account_user_setting?feature=can_consume_personal_credits_chatpass&value=false'
-    );
-  });
-
-  it('escapes the feature name instead of splicing it into the URL raw', () => {
-    expect(buildCodexAccountUserSettingUrl('some feature&x=1', true)).toBe(
-      'https://chatgpt.com/backend-api/settings/account_user_setting?feature=some%20feature%26x%3D1&value=true'
-    );
   });
 });

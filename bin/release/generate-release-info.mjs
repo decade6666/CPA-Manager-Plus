@@ -20,6 +20,8 @@ import {
   v2LegacyMinimumCPAVersions,
   v2SupportedModes,
   v2Platforms,
+  v2NativePlatforms,
+  resolveV2NativePlatformSet,
   v2ImageRegistries,
   v2ImageRepositoryName,
   v2ImageRoles,
@@ -54,6 +56,7 @@ const REQUIRED_SLOT_FILE_MODES = Object.freeze({
   'share/cpamp/runtime/seed-lineage.json': '0444',
   'share/cpamp/runtime/cpa-artifact.json': '0444',
   'share/cpamp/release/base-abi.json': '0444',
+  'share/licenses/cpamp/LICENSE': '0444',
 });
 
 const SHA256_PREFIXED_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -406,7 +409,7 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     if (
       !Number.isSafeInteger(entryMeta.size) ||
       entryMeta.size < 0 ||
-      (relPath.startsWith('bin/') && entryMeta.size === 0)
+      ((relPath.startsWith('bin/') || relPath === 'share/licenses/cpamp/LICENSE') && entryMeta.size === 0)
     ) {
       throw new Error(`Slot archive ${archivePath} manifest.files[${relPath}] has invalid size`);
     }
@@ -567,24 +570,65 @@ const normalizeSlotDistributionInput = (tag, options = {}) => {
   };
 };
 
+const v2NativeArchiveFilenamePattern =
+  /^cpamp-native-v2_(.+)_(darwin|linux|windows)_(amd64|arm64)\.(tar\.gz|zip)$/;
+
 const normalizeNativeDistributionInput = (tag, options = {}) => {
-  const expectedNames = v2NativeArchiveNames(tag, v2Platforms);
   const archivePaths = [
     ...(options.nativeArchive ? [options.nativeArchive] : []),
     ...(Array.isArray(options.nativeArchives) ? options.nativeArchives : []),
   ];
-  if (archivePaths.length === 0) {
-    return expectedNames;
-  }
-  const seenNames = new Set();
   for (const archivePath of archivePaths) {
     if (!existsSync(archivePath) || !statSync(archivePath).isFile()) {
       throw new Error(`Native archive not found: ${archivePath}`);
     }
     const bytes = readFileSync(archivePath);
-    if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+    const actualName = path.basename(archivePath);
+    if (actualName.endsWith('.zip')) {
+      if (
+        bytes.length < 4 ||
+        bytes[0] !== 0x50 ||
+        bytes[1] !== 0x4b ||
+        bytes[2] !== 0x03 ||
+        bytes[3] !== 0x04
+      ) {
+        throw new Error(`Native archive ${archivePath} must be a non-empty zip archive`);
+      }
+    } else if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
       throw new Error(`Native archive ${archivePath} must be a non-empty gzip tarball`);
     }
+  }
+  let nativePlatforms;
+  if (options.nativePlatforms !== undefined) {
+    nativePlatforms = resolveV2NativePlatformSet(options.nativePlatforms, {
+      allowLegacySingleArch: false,
+      errorMessage: 'Unsupported v2 native platform set',
+    });
+  } else if (archivePaths.length > 0) {
+    const inferred = [];
+    for (const archivePath of archivePaths) {
+      const actualName = path.basename(archivePath);
+      const match = v2NativeArchiveFilenamePattern.exec(actualName);
+      if (!match || match[1] !== tag) {
+        throw new Error(`Unexpected native archive filename ${actualName} for ${tag}`);
+      }
+      const platform = `${match[2]}/${match[3]}`;
+      if (!inferred.includes(platform)) inferred.push(platform);
+    }
+    const canonical = v2NativePlatforms.filter((p) => inferred.includes(p));
+    nativePlatforms = resolveV2NativePlatformSet(canonical, {
+      allowLegacySingleArch: false,
+      errorMessage: `Missing required native archive(s) for ${tag}: linux/amd64 and linux/arm64 are required`,
+    });
+  } else {
+    nativePlatforms = [...v2Platforms];
+  }
+  const expectedNames = v2NativeArchiveNames(tag, nativePlatforms);
+  if (archivePaths.length === 0) {
+    return { nativeAssetNames: expectedNames, nativePlatforms };
+  }
+  const seenNames = new Set();
+  for (const archivePath of archivePaths) {
     const actualName = path.basename(archivePath);
     if (!expectedNames.includes(actualName)) {
       throw new Error(
@@ -600,7 +644,7 @@ const normalizeNativeDistributionInput = (tag, options = {}) => {
   if (missingNames.length > 0) {
     throw new Error(`Missing required native archive(s) for ${tag}: ${missingNames.join(', ')}`);
   }
-  return expectedNames;
+  return { nativeAssetNames: expectedNames, nativePlatforms };
 };
 
 const buildV2ReleaseInfo = (
@@ -609,9 +653,12 @@ const buildV2ReleaseInfo = (
   metadata,
   pairingInput,
   nativeAssetNames,
-  slotDistribution
+  slotDistribution,
+  nativePlatforms = v2Platforms,
+  options = {}
 ) => {
   const pairing = validateV2Pairing(pairingInput, { tag, sourceCommit: sha });
+  const version = parseVersion(tag);
   const versionTag = v2DockerVersionTag(tag);
   const images = v2ImageRegistries.flatMap((registry) =>
     v2ImageRoles.map((role) => ({
@@ -633,7 +680,7 @@ const buildV2ReleaseInfo = (
   return validateInfo(
     {
       schema_version: 2,
-      release: { version: tag, stage: 'beta', source_commit: sha },
+      release: { version: tag, stage: version.stage, source_commit: sha },
       content: contentFor(tag, metadata, repository, v2ReleaseLanguages),
       update: {
         breaking: metadata.update.breaking,
@@ -644,7 +691,7 @@ const buildV2ReleaseInfo = (
       distribution,
       compatibility: { minimum_cpa_version: v2MinimumCPAVersion },
       supported_modes: [...v2SupportedModes],
-      supported_platforms: { docker: [...v2Platforms], native: [...v2Platforms] },
+      supported_platforms: { docker: [...v2Platforms], native: [...nativePlatforms] },
       pairing: {
         filename: v2PairingFilename,
         source_commit: pairing.source_commit,
@@ -654,7 +701,12 @@ const buildV2ReleaseInfo = (
       },
     },
     tag,
-    { allowV2Beta: true, requireDualArch: true }
+    {
+      allowV2Beta: true,
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun: assertBooleanOption(options, 'dryRun'),
+      requireDualArch: true,
+    }
   );
 };
 
@@ -665,7 +717,7 @@ export function generateReleaseInfo(tag, sha, chineseNotes, options = {}) {
     throw new Error('--allow-ephemeral-slot-key requires dryRun === true');
   }
   if (parseVersion(tag).core[0] === '2') {
-    const nativeAssetNames = normalizeNativeDistributionInput(tag, options);
+    const { nativeAssetNames, nativePlatforms } = normalizeNativeDistributionInput(tag, options);
     const slotDistribution = normalizeSlotDistributionInput(tag, options);
     return buildV2ReleaseInfo(
       tag,
@@ -673,7 +725,9 @@ export function generateReleaseInfo(tag, sha, chineseNotes, options = {}) {
       metadata,
       options.pairing,
       nativeAssetNames,
-      slotDistribution
+      slotDistribution,
+      nativePlatforms,
+      options
     );
   }
   return validateInfo(
@@ -696,6 +750,7 @@ const parseCliArguments = (argumentsList) => {
   const options = {
     dryRun: process.env.DRY_RUN === 'true',
     explicitDryRun: false,
+    allowV2ChannelDryRun: false,
     allowEphemeralSlotKey: false,
     nativeArchives: [],
     slotArchives: [],
@@ -714,6 +769,7 @@ const parseCliArguments = (argumentsList) => {
         options.dryRun = options.explicitDryRun = true;
       }
     } else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
     else if (argument === '--allow-ephemeral-slot-key') {
       const next = argumentsList[index + 1];
       if (next === 'true' || next === 'false') {
@@ -738,6 +794,13 @@ const parseCliArguments = (argumentsList) => {
       const value = argumentsList[++index];
       if (!value) throw new Error('--native-archive requires a path');
       options.nativeArchives.push(value);
+    } else if (argument === '--native-platforms') {
+      const value = argumentsList[++index];
+      if (!value) throw new Error('--native-platforms requires a comma-separated platform list');
+      options.nativePlatforms = value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
     } else if (argument === '--slot-info') {
       const value = argumentsList[++index];
       if (!value) throw new Error('--slot-info requires a path');
@@ -757,6 +820,9 @@ const parseCliArguments = (argumentsList) => {
   if (options.allowEphemeralSlotKey && !options.explicitDryRun) {
     throw new Error('--allow-ephemeral-slot-key requires --dry-run');
   }
+  if (options.allowV2ChannelDryRun && !options.explicitDryRun) {
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
+  }
   if (options.slotPublicKey !== undefined) {
     options.slotPublicKeyHex = resolveSlotPublicKeyHex(options.slotPublicKey);
   }
@@ -775,6 +841,7 @@ const runCli = () => {
   const infoOptions = {
     dryRun: options.dryRun,
     allowV2Beta: options.allowV2Beta,
+    allowV2ChannelDryRun: options.allowV2ChannelDryRun,
     allowEphemeralSlotKey: options.allowEphemeralSlotKey,
     ...(options.slotPublicKeyHex !== undefined
       ? { slotPublicKeyHex: options.slotPublicKeyHex }
@@ -789,6 +856,9 @@ const runCli = () => {
     }
     if (options.nativeArchives.length > 0) {
       infoOptions.nativeArchives = options.nativeArchives;
+    }
+    if (options.nativePlatforms !== undefined) {
+      infoOptions.nativePlatforms = options.nativePlatforms;
     }
     if (options.slotInfoPath) {
       infoOptions.slot = JSON.parse(readFileSync(options.slotInfoPath, 'utf8'));

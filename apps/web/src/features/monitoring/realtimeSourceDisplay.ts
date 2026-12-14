@@ -6,6 +6,7 @@ import {
   isKeyDisambiguatedLabel,
   isRedundantMonitoringLabel,
 } from '@/features/monitoring/model/sourceDisplay';
+import { isOpaqueUsageSourceId } from '@/utils/usage';
 
 const hasReadableRealtimeValue = (value: string | null | undefined) => {
   const trimmed = String(value || '').trim();
@@ -35,38 +36,51 @@ export const buildRealtimeSourceDisplay = (
   const provider = hasReadableRealtimeValue(row.provider) ? row.provider.trim() : '';
   const host = hasReadableRealtimeValue(row.channelHost) ? row.channelHost.trim() : '';
   const fullAccount = firstReadable(row.account, row.authLabel, row.accountMasked);
-  const maskedAccount = firstReadable(row.accountMasked, row.authLabel, row.account);
+  const maskedAccount = firstReadable(row.accountMasked);
   const account = accountDisplayMode === 'full' ? fullAccount : maskedAccount;
   const fullSource = firstReadable(row.source, row.account, row.authLabel, row.sourceMasked);
-  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked, row.authLabel, row.source);
+  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked);
   const source = accountDisplayMode === 'full' ? fullSource : maskedSource;
   const nonGenericChannel =
     channel && !isGenericMonitoringProviderLabel(channel) ? channel : '';
   const nonGenericSource = source && !isGenericMonitoringProviderLabel(source) ? source : '';
+  const readableNonGenericSource =
+    nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
+  const readableSource = source && !isOpaqueUsageSourceId(source) ? source : '';
+  const readableAccount = account && !isOpaqueUsageSourceId(account) ? account : '';
   const keyDisambiguatedSource =
-    nonGenericSource &&
-    (isKeyDisambiguatedLabel(nonGenericSource, channel) ||
-      isKeyDisambiguatedLabel(nonGenericSource, host) ||
-      isKeyDisambiguatedLabel(nonGenericSource, account))
-      ? nonGenericSource
+    readableNonGenericSource &&
+    (isKeyDisambiguatedLabel(readableNonGenericSource, channel) ||
+      isKeyDisambiguatedLabel(readableNonGenericSource, host) ||
+      isKeyDisambiguatedLabel(readableNonGenericSource, readableAccount))
+      ? readableNonGenericSource
       : '';
+  const opaqueSource = isOpaqueUsageSourceId(source)
+    ? source
+    : accountDisplayMode === 'full' && isOpaqueUsageSourceId(row.source)
+      ? row.source
+      : isOpaqueUsageSourceId(account)
+        ? account
+        : '';
   const primary =
     firstReadable(
       keyDisambiguatedSource,
       nonGenericChannel,
       host,
-      nonGenericSource,
+      readableNonGenericSource,
+      readableAccount,
       provider && !isGenericMonitoringProviderLabel(provider) ? provider : '',
-      account || '',
       channel,
-      provider
+      provider,
+      opaqueSource
     ) || '-';
   const metaCandidate = provider
     ? { value: provider, label: t('monitoring.filter_provider') }
     : [
         { value: host, label: t('monitoring.column_host') },
-        { value: account, label: '' },
-        { value: source, label: t('monitoring.source') },
+        { value: readableAccount, label: '' },
+        { value: readableSource, label: t('monitoring.source') },
+        { value: opaqueSource, label: t('monitoring.source') },
       ].find(
         (candidate) =>
           candidate.value && !isRedundantMonitoringLabel(candidate.value, primary)
@@ -98,10 +112,8 @@ export const buildRealtimeSourceDisplay = (
       [
         primary,
         meta,
-        fullSource,
-        maskedSource,
-        fullAccount,
-        maskedAccount,
+        source,
+        account,
         host,
         provider,
         ...requestMetadata,

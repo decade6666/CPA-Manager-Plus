@@ -18,7 +18,7 @@ describe('accountsWorkspaceUrlState', () => {
       search: 'team*',
       providerFilter: 'codex',
       statusFilter: 'weekly_limited',
-      planFilter: 'pro',
+      planFilter: ['pro'],
       quotaBandFilter: 'lt20',
       operationalFilter: 'reauth',
       accountSort: { key: 'name', direction: 'asc' },
@@ -29,6 +29,32 @@ describe('accountsWorkspaceUrlState', () => {
       editor: 'alias',
       editorProvider: 'codex',
     });
+  });
+
+  it('parses and round-trips multi-select plan filters while preserving legacy single-value links', () => {
+    const fromComma = readAccountsWorkspaceUrlState(
+      '?plan=pro,plus,pro',
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+    expect(fromComma.planFilter).toEqual(['pro', 'plus']);
+
+    const fromRepeated = readAccountsWorkspaceUrlState(
+      '?plan=pro&plan=plus',
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+    expect(fromRepeated.planFilter).toEqual(['pro', 'plus']);
+
+    const written = writeAccountsWorkspaceUrlSearch('', fromComma, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE);
+    expect(readAccountsWorkspaceUrlState(written, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE).planFilter).toEqual([
+      'pro',
+      'plus',
+    ]);
+
+    const resetFromFallback = readAccountsWorkspaceUrlState('?plan=all', {
+      ...DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE,
+      planFilter: ['pro'],
+    });
+    expect(resetFromFallback.planFilter).toEqual([]);
   });
 
   it('writes only non-default workspace state and preserves unrelated query params', () => {
@@ -135,6 +161,27 @@ describe('accountsWorkspaceUrlState', () => {
 
     expect(search).toBe('?sort=name&direction=desc');
     expect(state.accountSort).toEqual({ key: 'name', direction: 'desc' });
+  });
+
+  it('round-trips remaining-time sort from the accounts URL', () => {
+    const search = writeAccountsWorkspaceUrlSearch(
+      '',
+      {
+        ...DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE,
+        view: 'accounts',
+        healthMode: 'local',
+        account: null,
+        detailTab: 'overview',
+        editor: null,
+        editorProvider: '',
+        accountSort: { key: 'remaining', direction: 'asc' },
+      },
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+    const state = readAccountsWorkspaceUrlState(search, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE);
+
+    expect(search).toBe('?sort=remaining&direction=asc');
+    expect(state.accountSort).toEqual({ key: 'remaining', direction: 'asc' });
   });
 
   it('round-trips precise Codex status filters', () => {

@@ -77,4 +77,33 @@ describe('accountsWorkspaceUiState', () => {
       })
     ).toEqual(DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE);
   });
+
+  it('persists and normalizes remaining-time sort preferences', () => {
+    const state = {
+      ...DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE,
+      accountSort: { key: 'remaining' as const, direction: 'asc' as const },
+    };
+    writeAccountsWorkspaceUiState(state);
+    expect(readAccountsWorkspaceUiState().accountSort).toEqual({
+      key: 'remaining',
+      direction: 'asc',
+    });
+    expect(
+      normalizeAccountsWorkspaceUiState({
+        accountSort: { key: 'remaining', direction: 'desc' },
+      }).accountSort
+    ).toEqual({ key: 'remaining', direction: 'desc' });
+  });
+
+  it('normalizes legacy single-value and multi-value plan filters', () => {
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'pro' }).planFilter).toEqual(['pro']);
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'all' }).planFilter).toEqual([]);
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'pro, plus , pro' }).planFilter).toEqual([
+      'pro',
+      'plus',
+    ]);
+    expect(
+      normalizeAccountsWorkspaceUiState({ planFilter: ['pro', 'all', 'plus', 'pro', ''] }).planFilter
+    ).toEqual(['pro', 'plus']);
+  });
 });

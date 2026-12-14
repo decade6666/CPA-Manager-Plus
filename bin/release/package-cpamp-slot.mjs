@@ -30,7 +30,7 @@ import {
   sortKeysDeep,
   verifySlotManifestBytes,
 } from './cpamp-slot-sign.mjs';
-import { parseVersion } from './update-contract.mjs';
+import { parseVersion, v2SlotPlatforms } from './update-contract.mjs';
 
 export const REQUIRED_SLOT_BINARIES = Object.freeze([
   'bin/cpamp-launcher',
@@ -159,6 +159,12 @@ function detectRootPrefix(rootDir) {
 function collectLicenseFiles(rootDir, prefix) {
   const licensesRel = `${prefix}share/licenses`;
   const licensesAbs = assertNoSymlinkPath(rootDir, licensesRel);
+  const licenseRel = `${licensesRel}/cpamp/LICENSE`;
+  const licenseAbs = assertNoSymlinkPath(rootDir, licenseRel);
+  const licenseStat = lstatSync(licenseAbs);
+  if (!licenseStat.isFile() || licenseStat.size <= 0) {
+    throw new Error(`Required slot MIT license must be a non-empty regular file: ${licenseRel}`);
+  }
   if (!lstatSync(licensesAbs).isDirectory()) {
     throw new Error(`Expected directory at ${licensesRel}`);
   }

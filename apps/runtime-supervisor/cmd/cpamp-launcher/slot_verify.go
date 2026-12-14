@@ -24,10 +24,6 @@ import (
 )
 
 var (
-	// Version is the build-time launcher version injected via -ldflags "-X main.Version=...".
-	Version = "dev"
-	// SourceCommit is the build-time git commit SHA injected via -ldflags "-X main.SourceCommit=...".
-	SourceCommit = "unknown"
 	// ExtraTrustedSlotPublicKey is an optional "<key_id>:<64-lowercase-hex-ed25519-pubkey>"
 	// entry injectable ONLY at link time via -ldflags for offline unit/E2E testing.
 	// Public keys are NEVER read from environment variables or filesystem files.
@@ -72,6 +68,8 @@ var requiredSlotShareFiles = []string{
 	"share/cpamp/runtime/cpa-artifact.json",
 	"share/cpamp/release/base-abi.json",
 }
+
+const requiredSlotLicenseFile = "share/licenses/cpamp/LICENSE"
 
 // SlotError carries a machine-readable contract error code and HTTP status.
 type SlotError struct {
@@ -655,6 +653,11 @@ func VerifySlotManifestBytes(
 		if entry.Mode != "0444" {
 			return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot metadata file %s must declare mode 0444", reqShare), nil)
 		}
+	}
+	if entry, ok := manifest.Files[requiredSlotLicenseFile]; !ok {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot manifest missing required MIT license %s", requiredSlotLicenseFile), nil)
+	} else if entry.Mode != "0444" || entry.Size <= 0 {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot MIT license %s must declare mode 0444 and non-zero size", requiredSlotLicenseFile), nil)
 	}
 
 	return &manifest, nil

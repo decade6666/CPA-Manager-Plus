@@ -59,6 +59,16 @@ export const v2MinimumCPAVersion = 'v8.1.12';
 export const v2LegacyMinimumCPAVersions = Object.freeze(['v8.0.55']);
 export const v2LegacyPlatforms = ['linux/amd64'];
 export const v2Platforms = ['linux/amd64', 'linux/arm64'];
+export const v2DockerPlatforms = v2Platforms;
+export const v2SlotPlatforms = v2Platforms;
+export const v2NativePlatforms = [
+  'linux/amd64',
+  'linux/arm64',
+  'darwin/amd64',
+  'darwin/arm64',
+  'windows/amd64',
+  'windows/arm64',
+];
 export const v2SupportedModes = ['docker', 'native', 'panel-only'];
 export const v2UpdateIndexFilename = 'update-index-v2.json';
 export const v2ImageRepositoryName = 'cpamp';
@@ -75,6 +85,29 @@ const resolveV2PlatformSet = (
   if (JSON.stringify(platforms) === JSON.stringify(v2Platforms)) return v2Platforms;
   if (allowLegacySingleArch && JSON.stringify(platforms) === JSON.stringify(v2LegacyPlatforms))
     return v2LegacyPlatforms;
+  throw new Error(errorMessage);
+};
+export const resolveV2NativePlatformSet = (
+  platforms,
+  { allowLegacySingleArch = true, errorMessage = 'Unsupported v2 native platform set' } = {}
+) => {
+  if (!Array.isArray(platforms) || platforms.length === 0) throw new Error(errorMessage);
+  if (platforms.some((p) => typeof p !== 'string')) throw new Error(errorMessage);
+  if (new Set(platforms).size !== platforms.length) throw new Error(errorMessage);
+  if (allowLegacySingleArch && JSON.stringify(platforms) === JSON.stringify(v2LegacyPlatforms))
+    return v2LegacyPlatforms;
+  if (
+    platforms.length === v2Platforms.length &&
+    v2Platforms.every((p) => platforms.includes(p))
+  ) {
+    return [...platforms];
+  }
+  if (
+    platforms.length === v2NativePlatforms.length &&
+    v2NativePlatforms.every((p) => platforms.includes(p))
+  ) {
+    return [...platforms];
+  }
   throw new Error(errorMessage);
 };
 export function v2DockerVersionTag(tag) {
@@ -95,16 +128,34 @@ export function v2ReleaseInfoPath(tag) {
 }
 // #1129 deliberately renames the v2 Native package so it can never collide with
 // a 1.x schema-1 asset; the 1.x `cpa-manager-plus_v*` namespace is forbidden.
-export const v2NativeArchiveName = (tag, arch = 'amd64') => {
-  if (!['amd64', 'arm64'].includes(arch)) {
-    throw new Error(`Unsupported v2 native architecture: ${arch}`);
+export const v2NativeArchiveName = (tag, osOrPlatform = 'amd64', maybeArch) => {
+  let os;
+  let arch;
+  if (maybeArch !== undefined) {
+    os = osOrPlatform;
+    arch = maybeArch;
+  } else if (typeof osOrPlatform === 'string' && osOrPlatform.includes('/')) {
+    const parts = osOrPlatform.split('/');
+    if (parts.length !== 2) {
+      throw new Error(`Unsupported v2 native platform: ${osOrPlatform}`);
+    }
+    [os, arch] = parts;
+  } else {
+    os = 'linux';
+    arch = osOrPlatform;
+    if (!['amd64', 'arm64'].includes(arch)) {
+      throw new Error(`Unsupported v2 native architecture: ${arch}`);
+    }
   }
-  return `cpamp-native-v2_${tag}_linux_${arch}.tar.gz`;
+  const platform = `${os}/${arch}`;
+  if (!v2NativePlatforms.includes(platform)) {
+    throw new Error(`Unsupported v2 native platform: ${platform}`);
+  }
+  const ext = os === 'windows' ? '.zip' : '.tar.gz';
+  return `cpamp-native-v2_${tag}_${os}_${arch}${ext}`;
 };
 export const v2NativeArchiveNames = (tag, platforms = v2Platforms) =>
-  resolveV2PlatformSet(platforms).map((platform) =>
-    v2NativeArchiveName(tag, platform.split('/')[1])
-  );
+  resolveV2NativePlatformSet(platforms).map((platform) => v2NativeArchiveName(tag, platform));
 export const v2SlotArchiveName = (tag, arch = 'amd64') => {
   if (!['amd64', 'arm64'].includes(arch)) {
     throw new Error(`Unsupported v2 slot architecture: ${arch}`);
@@ -148,18 +199,24 @@ export const assertBooleanOption = (options, name, fallback = false) => {
 // ephemeral slot keys strictly require dryRun === true.
 export function assertV2BetaPublishAllowed(raw, options = {}) {
   const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
   const dryRun = assertBooleanOption(options, 'dryRun');
   const allowEphemeralSlotKey = assertBooleanOption(options, 'allowEphemeralSlotKey');
   if (allowEphemeralSlotKey && !dryRun) {
     throw new Error('--allow-ephemeral-slot-key requires dryRun === true');
   }
+  if (allowV2ChannelDryRun && !dryRun) {
+    throw new Error(
+      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+    );
+  }
   if (!isV2Version(raw)) return;
-  if (!allowV2Beta) {
+  if (!allowV2Beta && !allowV2ChannelDryRun) {
     throw new Error(
       'Unqualified v2 Embedded release: v2 release contract is fail-closed (Gate M3); explicit allowV2Beta === true is required'
     );
   }
-  assertSupportedVersion(raw, { allowV2Beta });
+  assertSupportedVersion(raw, { allowV2Beta, allowV2ChannelDryRun, dryRun });
 }
 
 export function assertV2Rehearsal(raw, options = {}) {
@@ -170,14 +227,31 @@ export function assertV2Rehearsal(raw, options = {}) {
  * Version gate shared by every producer/verifier.
  *
  * 1.x is unchanged. Any v2 tag stays fail-closed (Gate M3) unless the caller
- * explicitly opts in AND the tag is a beta prerelease: `v2.x.y` stable can never
- * pass, with or without the opt-in, so GitHub `releases/latest` stays 1.x.
+ * explicitly opts in: `v2.x.y-beta.N` requires `allowV2Beta === true`, while
+ * `v2.x.y-rc.N` and `v2.x.y` remain strictly fail-closed for live publishing
+ * and are only accepted for dry-run rehearsal when BOTH `allowV2ChannelDryRun === true`
+ * and `dryRun === true`.
  */
 export function assertSupportedVersion(raw, options = {}) {
   const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
+  const dryRun = assertBooleanOption(options, 'dryRun');
+  if (allowV2ChannelDryRun && !dryRun) {
+    throw new Error(
+      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+    );
+  }
   const v = parseVersion(raw);
   if (v.core[0] === '1') return v;
-  if (v.core[0] === '2' && v.stage === 'beta' && allowV2Beta) return v;
+  if (v.core[0] === '2' && v.stage === 'beta' && (allowV2Beta || (allowV2ChannelDryRun && dryRun)))
+    return v;
+  if (
+    v.core[0] === '2' &&
+    (v.stage === 'rc' || v.stage === 'stable') &&
+    allowV2ChannelDryRun &&
+    dryRun
+  )
+    return v;
   throw new Error(
     `Unqualified v2 Embedded release: v${v.core[0]}.x release contract is fail-closed (Gate M3) for ${raw}` +
       (v.core[0] === '2' && v.stage === 'beta'
@@ -187,21 +261,28 @@ export function assertSupportedVersion(raw, options = {}) {
 }
 
 export const expectedV2AssetNames = (tag, options = {}) => {
-  assertSupportedVersion(tag, { allowV2Beta: true });
-  if (!isV2Version(tag)) throw new Error('v2 asset set requires a v2.x.y-beta.N release');
-  const platforms = resolveV2PlatformSet(options.platforms ?? v2Platforms, {
-    allowLegacySingleArch: true,
-  });
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
+  const dryRun = assertBooleanOption(options, 'dryRun');
+  assertSupportedVersion(tag, { allowV2Beta: true, allowV2ChannelDryRun, dryRun });
+  if (!isV2Version(tag)) throw new Error('v2 asset set requires a v2 release');
+  const slotPlatforms = resolveV2PlatformSet(
+    options.slotPlatforms ?? options.platforms ?? v2SlotPlatforms,
+    { allowLegacySingleArch: true }
+  );
+  const nativePlatforms = resolveV2NativePlatformSet(
+    options.nativePlatforms ?? options.platforms ?? v2Platforms,
+    { allowLegacySingleArch: true }
+  );
   const assets = [
     'checksums.txt',
     'release-info.json',
     v2EmbeddedComposeFilename,
     v2PairingFilename,
     'management.html',
-    ...v2NativeArchiveNames(tag, platforms),
+    ...v2NativeArchiveNames(tag, nativePlatforms),
   ];
   if (v2SlotRequiresAsset(tag)) {
-    assets.push(...v2SlotArchiveNames(tag, platforms));
+    assets.push(...v2SlotArchiveNames(tag, slotPlatforms));
   }
   return assets.sort();
 };
@@ -210,17 +291,19 @@ export const v2ExpectedAssetNames = expectedV2AssetNames;
 /**
  * Assert the exact v2 release asset set and the Lite/1.x continuity invariants:
  * no `stable-version.txt`, no 1.x-style `cpa-manager-plus_v*` package, and no
- * v2 Native/slot package outside the expected Linux target architectures.
+ * v2 Native/slot package outside the expected target platforms.
  */
 export function assertV2AssetSet(names, tag, options = {}) {
   if (!Array.isArray(names) || names.some((name) => typeof name !== 'string'))
     throw new Error('Invalid v2 release asset list');
-  const platforms = resolveV2PlatformSet(options.platforms ?? v2Platforms, {
-    allowLegacySingleArch: true,
-  });
-  const allowedArches = platforms.map((platform) => platform.split('/')[1]);
+  const slotPlatforms = resolveV2PlatformSet(
+    options.slotPlatforms ?? options.platforms ?? v2SlotPlatforms,
+    { allowLegacySingleArch: true }
+  );
+  const allowedSlotArches = slotPlatforms.map((platform) => platform.split('/')[1]);
   const list = [...names].sort();
   if (new Set(list).size !== list.length) throw new Error('Duplicate v2 release asset');
+  const inferredNativePlatforms = [];
   for (const name of list) {
     if (name === 'stable-version.txt')
       throw new Error('v2 release must not publish stable-version.txt');
@@ -229,22 +312,59 @@ export function assertV2AssetSet(names, tag, options = {}) {
     const native = v2NativePattern.exec(name);
     if (native) {
       if (native[1] !== tag) throw new Error(`v2 native asset version mismatch: ${name}`);
-      if (native[2] !== 'linux' || !allowedArches.includes(native[3]))
+      const platform = `${native[2]}/${native[3]}`;
+      const expectedExt = native[2] === 'windows' ? '.zip' : '.tar.gz';
+      if (!v2NativePlatforms.includes(platform) || !name.endsWith(expectedExt))
         throw new Error(`Unsupported v2 native platform: ${name}`);
+      if (!inferredNativePlatforms.includes(platform)) inferredNativePlatforms.push(platform);
     }
     const slot = v2SlotPattern.exec(name);
     if (slot) {
       if (slot[1] !== tag) throw new Error(`v2 slot asset version mismatch: ${name}`);
-      if (!allowedArches.includes(slot[2]))
+      if (!allowedSlotArches.includes(slot[2]))
         throw new Error(`Unsupported v2 slot platform: ${name}`);
     }
   }
-  const expected = expectedV2AssetNames(tag, { platforms });
+  let nativePlatforms;
+  if (options.nativePlatforms !== undefined) {
+    nativePlatforms = resolveV2NativePlatformSet(options.nativePlatforms, {
+      allowLegacySingleArch: true,
+    });
+  } else if (options.platforms !== undefined) {
+    nativePlatforms = resolveV2NativePlatformSet(options.platforms, {
+      allowLegacySingleArch: true,
+    });
+  } else if (inferredNativePlatforms.length > 0) {
+    const orderedInferred = v2NativePlatforms.filter((p) => inferredNativePlatforms.includes(p));
+    if (
+      orderedInferred.every((p) => v2Platforms.includes(p)) &&
+      orderedInferred.length < v2Platforms.length
+    ) {
+      nativePlatforms = v2Platforms;
+    } else {
+      nativePlatforms = resolveV2NativePlatformSet(orderedInferred, {
+        allowLegacySingleArch: false,
+      });
+    }
+  } else {
+    nativePlatforms = v2Platforms;
+  }
+  for (const platform of inferredNativePlatforms) {
+    if (!nativePlatforms.includes(platform)) {
+      throw new Error(`Unsupported v2 native platform: ${v2NativeArchiveName(tag, platform)}`);
+    }
+  }
+  const expected = expectedV2AssetNames(tag, {
+    nativePlatforms,
+    slotPlatforms,
+    allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+    dryRun: assertBooleanOption(options, 'dryRun'),
+  });
   const matchesExact = (candidate) =>
     list.length === candidate.length && list.every((name, index) => name === candidate[index]);
   if (matchesExact(expected)) return list;
   if (!v2SlotRequiresAsset(tag)) {
-    const withOptionalSlot = [...expected, ...v2SlotArchiveNames(tag, platforms)].sort();
+    const withOptionalSlot = [...expected, ...v2SlotArchiveNames(tag, slotPlatforms)].sort();
     if (matchesExact(withOptionalSlot)) return list;
   }
   throw new Error(
@@ -491,14 +611,21 @@ export function validateV2SlotDistribution(slot, tag, options = {}) {
 
 export function validateV2Info(info, tag, options = {}) {
   const requireDualArch = assertBooleanOption(options, 'requireDualArch');
-  const v = assertSupportedVersion(tag, { allowV2Beta: true });
-  if (v.core[0] !== '2' || v.stage !== 'beta' || !/^v/.test(tag) || tag.includes('+'))
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
+  const dryRun = assertBooleanOption(options, 'dryRun');
+  const v = assertSupportedVersion(tag, { allowV2Beta: true, allowV2ChannelDryRun, dryRun });
+  if (
+    v.core[0] !== '2' ||
+    !['beta', 'rc', 'stable'].includes(v.stage) ||
+    !/^v/.test(tag) ||
+    tag.includes('+')
+  )
     throw new Error('Invalid v2 release identity');
   if (!info || typeof info !== 'object') throw new Error('Invalid v2 release info');
   if (info.schema_version !== 2) throw new Error('v2 release info requires schema_version 2');
   if (
     info.release?.version !== tag ||
-    info.release?.stage !== 'beta' ||
+    info.release?.stage !== v.stage ||
     !sourceCommitPattern.test(info.release?.source_commit || '')
   )
     throw new Error('Invalid v2 release identity');
@@ -532,16 +659,18 @@ export function validateV2Info(info, tag, options = {}) {
     throw new Error('Unsupported v2 mode set');
   const dockerPlatforms = info.supported_platforms?.docker;
   const nativePlatforms = info.supported_platforms?.native;
-  if (
-    !Array.isArray(dockerPlatforms) ||
-    !Array.isArray(nativePlatforms) ||
-    JSON.stringify(dockerPlatforms) !== JSON.stringify(nativePlatforms)
-  )
+  if (!Array.isArray(dockerPlatforms) || !Array.isArray(nativePlatforms))
     throw new Error('Unsupported v2 platform set');
   const declaredPlatforms = resolveV2PlatformSet(dockerPlatforms, {
     allowLegacySingleArch: !requireDualArch,
     errorMessage: 'Unsupported v2 platform set',
   });
+  const declaredNativePlatforms = resolveV2NativePlatformSet(nativePlatforms, {
+    allowLegacySingleArch: !requireDualArch,
+    errorMessage: 'Unsupported v2 platform set',
+  });
+  if (!declaredPlatforms.every((platform) => declaredNativePlatforms.includes(platform)))
+    throw new Error('Unsupported v2 platform set');
 
   const expectedVersionTag = v2DockerVersionTag(tag);
   if (info.distribution?.docker?.version_tag !== expectedVersionTag)
@@ -580,7 +709,7 @@ export function validateV2Info(info, tag, options = {}) {
     throw new Error('v2 role manifest digests must be distinct');
   if (
     JSON.stringify(info.distribution?.native?.assets) !==
-    JSON.stringify(v2NativeArchiveNames(tag, declaredPlatforms))
+    JSON.stringify(v2NativeArchiveNames(tag, declaredNativePlatforms))
   )
     throw new Error('Invalid v2 native distribution');
   const isLegacySingleArch =
@@ -782,7 +911,14 @@ export function validateIndex(index, options = {}) {
  */
 export function validateV2Index(index, options = {}) {
   const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
+  const dryRun = assertBooleanOption(options, 'dryRun');
   const requireReleaseInfoSha256 = assertBooleanOption(options, 'requireReleaseInfoSha256');
+  if (allowV2ChannelDryRun && !dryRun) {
+    throw new Error(
+      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+    );
+  }
   if (
     !index ||
     typeof index !== 'object' ||
@@ -820,9 +956,17 @@ export function validateV2Index(index, options = {}) {
       !stageAllowed(channel, v.stage)
     )
       throw new Error('Invalid v2 update index target');
-    if (channel !== 'beta') throw new Error('v2 release may only target the beta channel');
-    assertSupportedVersion(target.version, { allowV2Beta: true });
-    if (v.stage !== 'beta') throw new Error('v2 beta channel target must be a beta prerelease');
+    if (!allowV2ChannelDryRun) {
+      if (channel !== 'beta') throw new Error('v2 release may only target the beta channel');
+      assertSupportedVersion(target.version, { allowV2Beta: true });
+      if (v.stage !== 'beta') throw new Error('v2 beta channel target must be a beta prerelease');
+    } else {
+      assertSupportedVersion(target.version, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      });
+    }
     if (target.schema_version !== 2)
       throw new Error('v2 beta index target requires schema_version 2');
     if (target.release_info_path !== v2ReleaseInfoPath(target.version))
@@ -835,7 +979,7 @@ export function validateV2Index(index, options = {}) {
     ) {
       throw new Error('Invalid v2 index target release_info_sha256');
     }
-    if (!allowV2Beta)
+    if (!allowV2Beta && !allowV2ChannelDryRun)
       throw new Error(
         'Unqualified v2 Embedded release: v2 beta index target requires an explicit dry-run opt-in'
       );
@@ -863,14 +1007,25 @@ export function resolveChannels(infos, withdrawn = [], options = {}) {
 }
 
 export function resolveV2Channels(infos, withdrawn = [], options = {}) {
-  assertBooleanOption(options, 'allowV2Beta');
+  const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
+  const allowV2ChannelDryRun = assertBooleanOption(options, 'allowV2ChannelDryRun');
+  const dryRun = assertBooleanOption(options, 'dryRun');
+  if (allowV2ChannelDryRun && !dryRun) {
+    throw new Error(
+      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+    );
+  }
+  if (!allowV2Beta && !allowV2ChannelDryRun)
+    throw new Error(
+      'Unqualified v2 Embedded release: v2 update index generation is fail-closed; explicit v2 beta opt-in is required'
+    );
   const digests = options.releaseInfoDigests;
   const lookupDigest = (tag) =>
     digests instanceof Map ? digests.get(tag) : digests?.[tag];
   const channels = { stable: null, rc: null, beta: null };
   for (const info of infos) {
     const tag = info.release.version;
-    validateInfo(info, tag, options);
+    validateInfo(info, tag, { ...options, allowV2Beta: allowV2Beta || allowV2ChannelDryRun, allowV2ChannelDryRun, dryRun });
     if (parseVersion(tag).core[0] !== '2') continue;
     if (withdrawn.includes(tag)) continue;
     const sha256 = lookupDigest(tag);

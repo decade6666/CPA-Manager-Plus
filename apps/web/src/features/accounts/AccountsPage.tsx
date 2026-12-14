@@ -1588,21 +1588,26 @@ export function AccountsPage() {
   const inspectionSnapshotRef = useRef(inspectionSnapshot);
   inspectionSnapshotRef.current = inspectionSnapshot;
   const codexCreditConsumptionStore = useMemo(() => createCodexCreditConsumptionStore(), []);
-  // Bumped after a confirmed write so the drawer re-renders the new value.
-  const [, setCodexCreditConsumptionRevision] = useState(0);
+  // Bumped after a confirmed write so the drawer and card badges re-render the new value.
+  const [codexCreditConsumptionRevision, setCodexCreditConsumptionRevision] = useState(0);
+  // Hydrated on every mount/revision so cached values survive a page reload and appear on cards.
+  const codexCreditConsumptionRecords = useMemo(
+    () => codexCreditConsumptionStore.getAll(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [codexCreditConsumptionStore, codexCreditConsumptionRevision]
+  );
   // The flag is account-level and has no read endpoint, so the panel keys it by ChatGPT account
   // id (falling back to the credential key when the id is unavailable).
+  const getCodexCreditConsumptionKey = (row: AccountRow): string =>
+    resolveCodexChatgptAccountId(row.raw) || getQuotaCredentialStoreKey(row.raw);
   const getCodexCreditConsumptionRecord = (row: AccountRow): CodexCreditConsumptionRecord | null =>
-    codexCreditConsumptionStore.get(
-      resolveCodexChatgptAccountId(row.raw) || getQuotaCredentialStoreKey(row.raw)
-    );
+    codexCreditConsumptionRecords[getCodexCreditConsumptionKey(row)] ??
+    codexCreditConsumptionStore.get(getCodexCreditConsumptionKey(row));
   const recordCodexCreditConsumption = (
     row: AccountRow,
     record: CodexCreditConsumptionRecord
   ): void => {
-    const accountKey =
-      resolveCodexChatgptAccountId(row.raw) || getQuotaCredentialStoreKey(row.raw);
-    codexCreditConsumptionStore.set(accountKey, record);
+    codexCreditConsumptionStore.set(getCodexCreditConsumptionKey(row), record);
     setCodexCreditConsumptionRevision((current) => current + 1);
   };
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
@@ -12930,6 +12935,65 @@ export function AccountsPage() {
                             })}
                           </span>
                         </span>
+                      ) : null}
+                      {row.provider === 'codex' ? (
+                        (() => {
+                          const creditRecord = getCodexCreditConsumptionRecord(row);
+                          const creditStateLabel =
+                            creditRecord === null
+                              ? t('codex_quota.credit_consumption_badge_unknown')
+                              : creditRecord.allowed
+                                ? t('codex_quota.credit_consumption_allow')
+                                : t('codex_quota.credit_consumption_deny');
+                          const creditConfirmedLabel =
+                            creditRecord === null
+                              ? t('codex_quota.credit_consumption_unknown')
+                              : t('codex_quota.credit_consumption_confirmed', {
+                                  value: creditStateLabel,
+                                  time: new Intl.DateTimeFormat(i18n.language, {
+                                    month: '2-digit',
+                                    day: '2-digit',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  }).format(creditRecord.observedAtMs),
+                                });
+                          return (
+                            <button
+                              type="button"
+                              className={`${styles.accountCreditConsumptionBadge} ${
+                                creditRecord?.allowed
+                                  ? styles.accountCreditConsumptionOn
+                                  : creditRecord
+                                    ? styles.accountCreditConsumptionOff
+                                    : ''
+                              }`}
+                              data-account-credit-consumption={row.selectionKey}
+                              data-credit-consumption-state={
+                                creditRecord === null
+                                  ? 'unknown'
+                                  : creditRecord.allowed
+                                    ? 'allowed'
+                                    : 'blocked'
+                              }
+                              title={creditConfirmedLabel}
+                              aria-label={`${t('codex_quota.credit_consumption_badge_label')}: ${creditStateLabel}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openAccountDetail(row, 'quota');
+                              }}
+                            >
+                              <span
+                                className={styles.accountCreditConsumptionLabel}
+                                aria-hidden="true"
+                              >
+                                {t('codex_quota.credit_consumption_badge_label')}
+                              </span>
+                              <strong className={styles.accountCreditConsumptionState}>
+                                {creditStateLabel}
+                              </strong>
+                            </button>
+                          );
+                        })()
                       ) : null}
                       {ctx.siwcStatus ? (
                         <SiwcStatusBadge

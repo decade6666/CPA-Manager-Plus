@@ -80,3 +80,54 @@ describe('codexCreditConsumption store', () => {
     expect(store.get('acct-1')).toEqual({ allowed: true, observedAtMs: 9 });
   });
 });
+
+describe('codexCreditConsumption store: hydrate across reloads', () => {
+  beforeEach(() => {
+    __resetCodexCreditConsumptionMemory();
+  });
+
+  it('reads every persisted account back on a fresh process', () => {
+    const storage = createMemoryStorage();
+    const writer = createCodexCreditConsumptionStore(storage);
+    writer.set('acct-1', { allowed: true, observedAtMs: 11 });
+    writer.set('acct-2', { allowed: false, observedAtMs: 22 });
+
+    // Simulate a page reload: memory is cleared, storage survives.
+    __resetCodexCreditConsumptionMemory();
+    const reader = createCodexCreditConsumptionStore(storage);
+
+    expect(reader.getAll()).toEqual({
+      'acct-1': { allowed: true, observedAtMs: 11 },
+      'acct-2': { allowed: false, observedAtMs: 22 },
+    });
+  });
+
+  it('keeps a single account readable after reload', () => {
+    const storage = createMemoryStorage();
+    createCodexCreditConsumptionStore(storage).set('acct-1', {
+      allowed: false,
+      observedAtMs: 33,
+    });
+    __resetCodexCreditConsumptionMemory();
+
+    expect(createCodexCreditConsumptionStore(storage).get('acct-1')).toEqual({
+      allowed: false,
+      observedAtMs: 33,
+    });
+  });
+
+  it('skips foreign and corrupted entries when listing', () => {
+    const storage = createMemoryStorage();
+    storage.setItem('unrelated-key', '{"allowed":true,"observedAtMs":1}');
+    storage.setItem('cpamp:codex-credit-consumption:v1:bad', '{"allowed":"nope"}');
+    createCodexCreditConsumptionStore(storage).set('good', {
+      allowed: true,
+      observedAtMs: 44,
+    });
+    __resetCodexCreditConsumptionMemory();
+
+    expect(createCodexCreditConsumptionStore(storage).getAll()).toEqual({
+      good: { allowed: true, observedAtMs: 44 },
+    });
+  });
+});

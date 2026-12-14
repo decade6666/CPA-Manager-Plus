@@ -2943,6 +2943,8 @@
     "credit_consumption_confirmed": "Last written by this panel: {{value}} · {{time}}",
     "credit_consumption_select_hint": "Choose one option, then save.",
     "credit_consumption_saved": "Credit usage setting saved for {{name}}",
+    "credit_consumption_badge_label": "Credits after limit",
+    "credit_consumption_badge_unknown": "Unknown",
     "credit_consumption_failed": "Failed to save the credit usage setting",
     "workspace_credits_label": "Workspace credits",
     "workspace_credits_desc": "Drawn from the shared credit pool after plan limits",

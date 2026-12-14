@@ -2943,6 +2943,8 @@
     "credit_consumption_confirmed": "本面板上次写入：{{value}} · {{time}}",
     "credit_consumption_select_hint": "先选择一个选项，再保存。",
     "credit_consumption_saved": "已保存 {{name}} 的 Credits 使用设置",
+    "credit_consumption_badge_label": "额度用尽后使用 Credit",
+    "credit_consumption_badge_unknown": "未知",
     "credit_consumption_failed": "保存 Credits 使用设置失败",
     "workspace_credits_label": "Workspace credits",
     "workspace_credits_desc": "超出套餐额度后从共享额度池扣减",

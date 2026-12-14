@@ -20,6 +20,8 @@ export interface CodexCreditConsumptionRecord {
 export type CodexCreditConsumptionStore = {
   get: (accountKey: string) => CodexCreditConsumptionRecord | null;
   set: (accountKey: string, record: CodexCreditConsumptionRecord) => void;
+  /** Every recorded entry, for list/card surfaces that render many accounts at once. */
+  getAll: () => Record<string, CodexCreditConsumptionRecord>;
 };
 
 const memoryRecords = new Map<string, CodexCreditConsumptionRecord>();
@@ -71,6 +73,24 @@ export const createCodexCreditConsumptionStore = (
       } catch {
         // Quota or security errors only cost persistence, never the write itself.
       }
+    },
+    getAll: () => {
+      const entries: Record<string, CodexCreditConsumptionRecord> = {};
+      for (const [key, record] of memoryRecords) entries[key] = record;
+      if (!storage) return entries;
+      try {
+        for (let index = 0; index < storage.length; index += 1) {
+          const rawKey = storage.key(index);
+          if (!rawKey || !rawKey.startsWith(STORAGE_PREFIX)) continue;
+          const accountKey = rawKey.slice(STORAGE_PREFIX.length);
+          if (entries[accountKey]) continue;
+          const parsed = parseRecord(storage.getItem(rawKey));
+          if (parsed) entries[accountKey] = parsed;
+        }
+      } catch {
+        // Fall back to whatever memory already holds.
+      }
+      return entries;
     },
   };
 };

@@ -24,6 +24,7 @@ const noChecks = {
   docker: false,
   docker_all_images: false,
   release_content: false,
+  arm64_linux: false,
 };
 
 describe('PR check classifier', () => {
@@ -153,6 +154,7 @@ describe('PR check classifier', () => {
       native_control: true,
       docker: true,
       release_content: true,
+      arm64_linux: true,
     });
   });
 
@@ -272,6 +274,7 @@ describe('PR check classifier', () => {
       windows_preflight: true,
       bundle_boundary: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -285,6 +288,7 @@ describe('PR check classifier', () => {
       ...noChecks,
       manager_server: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -299,6 +303,19 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
+    });
+  });
+
+  it('runs Windows preflight checks for offline CPA management key export changes', () => {
+    expect(
+      classifyChangedFiles(['apps/manager-server/internal/command/cpaexport/output_windows.go'])
+    ).toEqual({
+      ...noChecks,
+      manager_server: true,
+      windows_preflight: true,
+      docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -306,6 +323,7 @@ describe('PR check classifier', () => {
     expect(classifyChangedFiles(['bin/native/cpampctl.ps1'])).toEqual({
       ...noChecks,
       native_control: true,
+      arm64_linux: true,
     });
   });
 
@@ -320,6 +338,7 @@ describe('PR check classifier', () => {
         runtime_lifecycle: true,
         docker_all_images: true,
         docker: true,
+        arm64_linux: true,
       });
     }
     // The module manifest also declares the Go toolchain baseline, whose
@@ -331,6 +350,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -348,6 +368,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -369,6 +390,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -385,6 +407,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -396,6 +419,7 @@ describe('PR check classifier', () => {
         runtime_lifecycle: true,
         docker_all_images: true,
         docker: true,
+        arm64_linux: true,
       });
     }
     // Dockerfile also carries the Go/Node image bases asserted by
@@ -408,6 +432,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -431,6 +456,7 @@ describe('PR check classifier', () => {
       manager_server: true,
       windows_preflight: true,
       native_control: true,
+      arm64_linux: true,
     });
   });
 
@@ -579,6 +605,7 @@ describe('PR check classifier', () => {
         native_control: true,
         docker: true,
         release_content: true,
+        arm64_linux: true,
       });
     }
   });
@@ -602,6 +629,7 @@ describe('PR check classifier', () => {
         native_control: true,
         docker: true,
         release_content: true,
+        arm64_linux: true,
       });
     }
   });
@@ -635,6 +663,7 @@ describe('PR check classifier', () => {
       runtime_lifecycle: true,
       docker_all_images: true,
       docker: true,
+      arm64_linux: true,
     });
   });
 
@@ -674,5 +703,42 @@ describe('PR check classifier', () => {
     expect(scanChangedTextFiles(['../../outside.txt'])).toEqual([
       '../../outside.txt resolves outside the repository',
     ]);
+  });
+
+  it('runs Manager Runtime and Fresh adoption gates for CPA v8 pins and Fresh qualification files', () => {
+    expect(classifyChangedFiles(['bin/release/cpa-v8-pins.json'])).toEqual({
+      ...noChecks,
+      frontend: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      native_control: true,
+      docker_all_images: true,
+      release_content: true,
+    });
+    for (const filePath of [
+      'apps/manager-server/internal/service/freshstrategy/production.go',
+      'apps/manager-server/internal/service/cpa/legacy_adoption.go',
+    ]) {
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        manager_server: true,
+        manager_runtime: true,
+        runtime_lifecycle: true,
+        docker: true,
+        docker_all_images: true,
+        arm64_linux: true,
+      });
+    }
+    expect(
+      classifyChangedFiles(['apps/runtime-supervisor/internal/privateconfig/authority.go'])
+    ).toEqual({
+      ...noChecks,
+      runtime_supervisor: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      docker: true,
+      docker_all_images: true,
+      arm64_linux: true,
+    });
   });
 });

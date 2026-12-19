@@ -398,6 +398,7 @@ func TestUpgradeManagedCPAUpdateAuthorityIdentityLifecycleAndRecovery(t *testing
 		}); err != nil {
 			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
 		}
+		serverApp.AppContext().CPAUpdateService.WithClock(func() time.Time { return checkedAt })
 		canonicalOwner := desiredStore.(upgradeDesiredStateStore).owner
 		adapter := upgradeRuntimeClientAdapter{owner: canonicalOwner}
 
@@ -977,6 +978,7 @@ func TestUpgradeExternalCPAUpdateReadOnlyFencedCredentialsAndEmbeddedEnvIsolatio
 	}); err != nil {
 		t.Fatalf("attachCompletedUpgradeRouting: %v", err)
 	}
+	serverApp.AppContext().CPAUpdateService.WithClock(func() time.Time { return checkedAt })
 	canonicalOwner := desiredStore.(upgradeDesiredStateStore).owner
 	if canonicalOwner.runtime != nil {
 		t.Fatal("External Upgrade retained non-nil Embedded runtime client")
@@ -1748,12 +1750,32 @@ func TestUpgradeCompletedUsageServiceConfigCollectorFencingAndOversizedPatch(t *
 		w.Header().Set("X-CPA-Version", "v8.0.55")
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/v8/management/config":
+			_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":["sk-ext-1"]},"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}}}`))
+		case "/v0/management/config":
+			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60,"access":{"api-keys":["sk-ext-1"]}}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			if r.Method == http.MethodPut {
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`true`))
 		case "/v0/management/usage-statistics-enabled":
+			if r.Method == http.MethodPut {
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case "/v0/management/v8/config":
-			_, _ = w.Write([]byte(`{"config-version":8,"usage-statistics-enabled":true,"access":{"api-keys":["sk-ext-1"]}}`))
+		case "/v8/management/config/access/api-keys":
+			_, _ = w.Write([]byte(`["sk-ext-1"]`))
+		case "/v0/management/api-keys":
+			_, _ = w.Write([]byte(`{"api-keys":["sk-ext-1"]}`))
+		case "/v8/management/observability/usage/queue":
+			_, _ = w.Write([]byte(`[]`))
+		case "/v0/management/usage-queue":
+			_, _ = w.Write([]byte(`[]`))
 		default:
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			http.NotFound(w, r)
 		}
 	}))
 	defer extCPAServer.Close()
@@ -2095,7 +2117,7 @@ func TestUpgradeCompletedReconcileCollectorH7aGateUnconfirmedAndSerialization(t 
 	rebindRelease := make(chan struct{})
 
 	extCPAServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer "+rotatedKey {
+		if (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") && r.Header.Get("Authorization") == "Bearer "+rotatedKey {
 			if rebindProbeEntered.CompareAndSwap(false, true) {
 				close(rebindGate)
 				<-rebindRelease
@@ -2108,19 +2130,42 @@ func TestUpgradeCompletedReconcileCollectorH7aGateUnconfirmedAndSerialization(t 
 		w.Header().Set("X-CPA-Version", "v8.0.55")
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/v0/management/usage-statistics-enabled":
+		case r.Method == http.MethodPut && (r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" || r.URL.Path == "/v0/management/usage-statistics-enabled"):
 			statsEnabled.Store(true)
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case r.URL.Path == "/v0/management/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
 			if statsEnabled.Load() {
 				_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
 			} else {
 				_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
 			}
-		case r.URL.Path == "/v0/management/v8/config":
-			_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":["sk-ext-1"]}}`))
+		case r.URL.Path == "/v8/management/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"config-version": 8,
+				"access":         map[string]any{"api-keys": []string{"sk-ext-1"}},
+				"observability": map[string]any{"usage": map[string]any{
+					"usage-statistics-enabled":            statsEnabled.Load(),
+					"redis-usage-queue-retention-seconds": 60,
+				}},
+			})
+		case r.URL.Path == "/v0/management/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"usage-statistics-enabled":            statsEnabled.Load(),
+				"redis-usage-queue-retention-seconds": 60,
+				"access":                              map[string]any{"api-keys": []string{"sk-ext-1"}},
+			})
+		case r.URL.Path == "/v8/management/config/access/api-keys":
+			_, _ = w.Write([]byte(`["sk-ext-1"]`))
+		case r.URL.Path == "/v0/management/api-keys":
+			_, _ = w.Write([]byte(`{"api-keys":["sk-ext-1"]}`))
+		case r.URL.Path == "/v8/management/observability/usage/queue":
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/v0/management/usage-queue":
+			_, _ = w.Write([]byte(`[]`))
 		default:
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			http.NotFound(w, r)
 		}
 	}))
 	defer extCPAServer.Close()
@@ -2352,14 +2397,47 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
-			case "/v0/management/usage-statistics-enabled":
-				if statsEnabled.Load() {
-					_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-				} else {
-					_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
+			case "/v8/management/config", "/v0/management/config":
+				enabled := statsEnabled.Load()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"config-version": 8,
+					"observability": map[string]any{
+						"usage": map[string]any{
+							"usage-statistics-enabled":            enabled,
+							"redis-usage-queue-retention-seconds": 60,
+						},
+					},
+					"usage-statistics-enabled":            enabled,
+					"redis-usage-queue-retention-seconds": 60,
+				})
+			case "/v8/management/config/observability/usage/usage-statistics-enabled":
+				if r.Method == http.MethodPut {
+					var enabled bool
+					if err := json.NewDecoder(r.Body).Decode(&enabled); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					statsEnabled.Store(enabled)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
 				}
+				_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+			case "/v0/management/usage-statistics-enabled":
+				if r.Method == http.MethodPut {
+					var payload struct {
+						Value bool `json:"value"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					statsEnabled.Store(payload.Value)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"usage-statistics-enabled": statsEnabled.Load()})
 			default:
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				http.NotFound(w, r)
 			}
 		}))
 		defer extCPA.Close()
@@ -2487,8 +2565,28 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			w.Header().Set("X-CPA-Version", ver)
 			w.Header().Set("Content-Type", "application/json")
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+			case r.Method == http.MethodGet && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config"):
 				configGetCalls.Add(1)
+				_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"redis-usage-queue-retention-seconds":60}}}`))
+				return
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+				statsGetCalls.Add(1)
+				hookMu.Lock()
+				fn := onStatsRead
+				hookMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+				return
+			case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+				statsPutCalls.Add(1)
+				var enabled bool
+				if err := json.NewDecoder(r.Body).Decode(&enabled); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				statsEnabled.Store(enabled)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
 				return
 			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
@@ -2507,7 +2605,7 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			http.NotFound(w, r)
 		}))
 		defer extCPA.Close()
 
@@ -2522,6 +2620,13 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			CanonicalOut: &canonical,
 		}); err != nil {
 			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+		}
+		// Warm the background plugin capability probe so its async /v8/management/config
+		// refresh does not race with the per-request CPA call assertions below.
+		if canonical.pluginCapability != nil {
+			_ = canonical.pluginCapability.capable(context.Background())
+			canonical.pluginCapability.wg.Wait()
+			configGetCalls.Store(0)
 		}
 
 		// 1. POST /external/usage when statistics start disabled performs 1 version GET, 1 PUT, and 2 statistics GETs (initial + read-back), with zero duplicate GETs in reconcile.
@@ -3262,21 +3367,40 @@ func TestUpgradeExternalHotReconcileInheritsSetupQueueAndPopSide(t *testing.T) {
 		w.Header().Set("X-CPA-Version", "v8.0.64")
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"config-version": 8,
+				"port":           8317,
+				"access":         map[string]any{"api-keys": []string{}},
+				"observability": map[string]any{"usage": map[string]any{
+					"usage-statistics-enabled":            statsEnabled.Load(),
+					"redis-usage-queue-retention-seconds": 60,
+				}},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"port":                                8317,
 				"usage-statistics-enabled":            statsEnabled.Load(),
 				"redis-usage-queue-retention-seconds": 60,
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
-			_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":[]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+		case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			statsEnabled.Store(true)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
 			_ = json.NewEncoder(w).Encode(map[string]any{"usage-statistics-enabled": statsEnabled.Load()})
 		case r.Method == http.MethodPut && r.URL.Path == "/v0/management/usage-statistics-enabled":
 			statsEnabled.Store(true)
 			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/access/api-keys":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/api-keys":
+			_, _ = w.Write([]byte(`{"api-keys":[]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage":
 			_, _ = w.Write([]byte(`{"usage":{}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/observability/usage/queue":
+			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-queue":
 			_, _ = w.Write([]byte(`[]`))
 		default:

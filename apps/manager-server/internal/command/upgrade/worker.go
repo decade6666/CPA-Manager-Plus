@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -70,6 +71,14 @@ func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		artifactClient = runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 	}
 
+	managerIdentity, err := upgradeworker.ResolveManagerIdentityFromEnv()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	restartSignal, err := upgradeworker.ResolveRestartSignalFromEnv()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
 	options := upgradeworker.Options{
 		Config:        cfg,
 		TargetRoot:    target,
@@ -78,11 +87,13 @@ func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		CPAAuthRoot:   strings.TrimSpace(os.Getenv(upgradeworker.CPAAuthEnvironment)),
 		CPAVersion:    strings.TrimSpace(os.Getenv(upgradeworker.CPAVersionEnvironment)),
 		PublicOrigin:  strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN")),
+		BundleDir:     strings.TrimSpace(os.Getenv(upgradeworker.BundleDirEnvironment)),
+		ManagerOwner:  &managerIdentity,
 		ImportRuntime: importRuntime,
 		VerifyRuntime: runtimeClient,
 	}
 	if *restart {
-		parentRestart, bindErr := upgradeworker.BindLauncherParentRestart(workerParentRestartDelay)
+		parentRestart, bindErr := upgradeworker.BindLauncherParentRestartWithSignal(workerParentRestartDelay, restartSignal)
 		if bindErr != nil {
 			return bindErr
 		}
@@ -94,22 +105,33 @@ func runWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
-	worker.SetHandler(&upgradewizard.Handler{
+	worker.SetHandler(newWorkerWizardHandler(worker, cfg, source, options, runtimeClient, artifactClient))
+	err = upgradeworker.ServeWithIdentity(ctx, socket, worker, managerIdentity)
+	cancel()
+	worker.Wait()
+	return err
+}
+
+// newWorkerWizardHandler is the production wizard composition the upgrade
+// worker serves. It exists as one function so the wiring itself is testable: a
+// missing binding here (notably ExecutionDetail, which only the worker knows)
+// silently empties GET /installation/upgrade/status' failure detail in every
+// deployed container while the unit tests that wire the field by hand still
+// pass.
+func newWorkerWizardHandler(worker *upgradeworker.Service, cfg config.Config, source string, options upgradeworker.Options, runtimeClient upgradeservice.VerifyRuntime, artifactClient upgradewizard.ArtifactRuntime) http.Handler {
+	return &upgradewizard.Handler{
 		LegacyRoot:                  func() string { return source },
 		Database:                    func() string { return cfg.DBPath },
 		DataKey:                     func() string { return cfg.DataKeyPath },
 		PublicOrigin:                options.PublicOrigin,
 		Authenticate:                worker.Authenticate,
 		Execution:                   worker.Execution,
+		ExecutionDetail:             worker.ExecutionDetail,
 		ReconciliationState:         worker.ReconciliationState,
 		ReconciliationDays:          worker.ReconciliationDays,
 		ReconciliationHasParityGaps: worker.ReconciliationHasParityGaps,
 		Runtime:                     runtimeClient,
 		Artifact:                    artifactClient,
 		PreserveManagerStore:        true,
-	})
-	err = upgradeworker.Serve(ctx, socket, worker)
-	cancel()
-	worker.Wait()
-	return err
+	}
 }

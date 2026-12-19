@@ -4,16 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	accountactionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accountaction"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
@@ -35,6 +30,12 @@ import (
 	updatechecksvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 type AutomationRuntimeService interface {
@@ -42,12 +43,14 @@ type AutomationRuntimeService interface {
 }
 
 type QuotaCooldownRecoveryService interface {
-	RecoverOwnedCooldown(ctx context.Context, authFileName string, authIndex string, provider string, cooldownID int64, updatedAtMS int64) (bool, error)
+	RecoverOwnedCooldown(ctx context.Context, authFileName string, authIndex string, provider string, expected *model.QuotaCooldownRecoveryExpectation) (bool, error)
 }
 
 type DatabaseMaintenanceStatusProvider interface {
 	Snapshot() sqliterepo.WALMaintenanceSnapshot
 }
+
+var defaultPreActivateFenceTimeout = 15 * time.Second
 
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
@@ -173,18 +176,28 @@ func fromExisting(
 	authFileMutationCoordinator := cpaauthfiles.NewMutationCoordinator()
 	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
 	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
+	preActivateFenceTimeout := defaultPreActivateFenceTimeout
 	updateCheckService.SetPreActivateFence(func(ctx context.Context) (func(), error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		middleware.EngageProcessTrialHold()
 		release := func() {
 			middleware.ReleaseProcessTrialHold()
 		}
+		fenceCtx := ctx
+		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			fenceCtx, cancel = context.WithTimeout(fenceCtx, preActivateFenceTimeout)
+			defer cancel()
+		}
 		if collectorManager != nil {
-			if err := collectorManager.QuiesceForTrialHold(ctx); err != nil {
+			if err := collectorManager.QuiesceForTrialHold(fenceCtx); err != nil {
 				release()
 				return nil, err
 			}
 		}
-		if err := middleware.WaitOtherInflightMutations(ctx); err != nil {
+		if err := middleware.WaitOtherInflightMutations(fenceCtx); err != nil {
 			release()
 			return nil, err
 		}
@@ -226,6 +239,11 @@ func fromExisting(
 		}
 		return snapshotDir, sqliterepo.CurrentSchemaGeneration, nil
 	})
+	proxyService := proxysvc.NewWithMutationCoordinator(
+		managerConfigService,
+		authFileMutationCoordinator,
+		st,
+	)
 	return &Context{
 		UpdateCheckService:   updateCheckService,
 		Config:               cfg,
@@ -255,13 +273,9 @@ func fromExisting(
 		),
 		AccountProcessingPolicyService: accountProcessingPolicyService,
 		AuthFileMutationCoordinator:    authFileMutationCoordinator,
-		ProxyService: proxysvc.NewWithMutationCoordinator(
-			managerConfigService,
-			authFileMutationCoordinator,
-			st,
-		),
-		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
-		AutomationRuntimeService: runtimeService,
+		ProxyService:                   proxyService,
+		PanelService:                   panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
+		AutomationRuntimeService:       runtimeService,
 	}
 }
 

@@ -2,6 +2,7 @@ package freshkeyapply
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"slices"
@@ -72,13 +73,18 @@ type Service struct {
 	// the committed address. It is injected like the probe, so a test can decide
 	// what the user's CPA answers without a second fake server.
 	externalRebindVerifier ExternalRebindVerifier
-	endpoint               string
-	profile                string
-	keyOperations          bool
-	startedAtMS            int64
-	selectFor              func(bootstrap.FreshOperation) *Service
-	loadOp                 func() (bootstrap.FreshOperation, bool)
-	authCache              authProofCache
+	// externalCommitFence runs inside the adopted-registration SQLite
+	// transaction, after the inserts hold the write lock and before commit, to
+	// re-verify the durable External target. It is injected by each host so the
+	// service stays storage-agnostic.
+	externalCommitFence func(ctx context.Context, tx *sql.Tx, expected ExternalInstall) error
+	endpoint            string
+	profile             string
+	keyOperations       bool
+	startedAtMS         int64
+	selectFor           func(bootstrap.FreshOperation) *Service
+	loadOp              func() (bootstrap.FreshOperation, bool)
+	authCache           authProofCache
 }
 
 // NewStrategySelector delegates installation-authority calls to the profile
@@ -191,7 +197,7 @@ func (s *Service) target(ctx context.Context, p Permit) (model.RuntimeObservedSt
 	if string(v.Identity) != cpa.PrivateKeyRuntime || strconv.FormatUint(uint64(v.Generation), 10) != p.Generation {
 		return v, ErrGeneration
 	}
-	if v.State != model.RuntimeStateReady || v.ActiveGatewayArtifact == nil || string(v.ActiveGatewayArtifact.ArtifactID) != cpa.PrivateKeyArtifact || v.ActiveGatewayArtifact.Version != "8.0.55" {
+	if v.State != model.RuntimeStateReady || v.ActiveGatewayArtifact == nil || cpa.PrivateKeyArtifact == "" || string(v.ActiveGatewayArtifact.ArtifactID) != cpa.PrivateKeyArtifact || v.ActiveGatewayArtifact.Version != "8.1.29" {
 		return v, ErrUnavailable
 	}
 	return v, nil
@@ -258,6 +264,16 @@ func (s *Service) Apply(ctx context.Context, id string, generation uint64) (Stat
 	}
 	err = s.keys.WithStagedSecret(ctx, id, func(secret string) error {
 		result.ManagerStaged = true
+		if s.profile == ProfileManaged {
+			if !model.ValidManagedClientKey(secret) {
+				return cpa.ErrProofUnavailable
+			}
+		} else if !model.ValidWorkspaceClientKey(secret) {
+			return cpa.ErrProofUnavailable
+		}
+		if v, ok := s.wire.(interface{ ValidKeySet([]string) bool }); ok && !v.ValidKeySet([]string{secret}) {
+			return cpa.ErrProofUnavailable
+		}
 		if err := s.repo.ClaimInitialInstall(ctx, repo.InitialInstall{KeyID: id, RunID: p.RunID, Generation: p.Generation, AttemptedAtMS: time.Now().UnixMilli(), ProviderSeedSHA256: p.S2B.Binding()}); err != nil {
 			return err
 		}

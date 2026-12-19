@@ -11,17 +11,70 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
+const (
+	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per RESP string/bulk entry
+	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per RESP POP reply
+	DefaultMaxArrayElements int   = 1024     // max elements in generic RESP array/subscription frame
+	DefaultMaxArrayDepth    int   = 8        // max nesting depth in generic RESP array frames
+)
+
 type Client struct {
-	conn       net.Conn
-	reader     *bufio.Reader
-	timeout    time.Duration
-	subscribed bool
+	conn             net.Conn
+	reader           *bufio.Reader
+	timeout          time.Duration
+	subscribed       bool
+	poisoned         atomic.Bool
+	partialFrame     atomic.Bool
+	MaxEntryBytes    int64
+	MaxResponseBytes int64
+	MaxArrayElements int
+	MaxArrayDepth    int
+}
+
+// AtIdleBoundary reports whether the stream is not poisoned, did not stop
+// mid-frame, and has no unread buffered bytes awaiting framing. Callers must
+// invoke it from the single reader goroutine (not concurrently with Read*).
+func (c *Client) AtIdleBoundary() bool {
+	if c == nil || c.poisoned.Load() || c.partialFrame.Load() {
+		return false
+	}
+	return c.reader == nil || c.reader.Buffered() == 0
+}
+
+func (c *Client) maxEntryBytes() int64 {
+	if c != nil && c.MaxEntryBytes > 0 {
+		return c.MaxEntryBytes
+	}
+	return DefaultMaxEntryBytes
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c != nil && c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
+}
+
+func (c *Client) maxArrayElements() int {
+	if c != nil && c.MaxArrayElements > 0 {
+		return c.MaxArrayElements
+	}
+	return DefaultMaxArrayElements
+}
+
+func (c *Client) maxArrayDepth() int {
+	if c != nil && c.MaxArrayDepth > 0 {
+		return c.MaxArrayDepth
+	}
+	return DefaultMaxArrayDepth
 }
 
 var ErrUnsupportedSubscribe = errors.New("RESP server does not support SUBSCRIBE")
+var ErrNonRESPProtocol = errors.New("non-RESP protocol response")
 
 // ErrUncertainPop marks a RESP Pop failure after the LPOP/RPOP command started
 // writing to the socket without a clean protocol error frame.
@@ -30,6 +83,34 @@ var ErrUncertainPop = errors.New("RESP pop outcome is uncertain")
 func IsUncertainPop(err error) bool {
 	return errors.Is(err, ErrUncertainPop)
 }
+
+// ErrStreamPoisoned marks a RESP client whose wire stream is desynchronized
+// after a framing/budget/depth/count error or a mid-frame read failure/timeout.
+var ErrStreamPoisoned = errors.New("RESP stream is poisoned")
+
+func IsStreamPoisoned(err error) bool {
+	return errors.Is(err, ErrStreamPoisoned)
+}
+
+func (c *Client) Poisoned() bool {
+	return c != nil && c.poisoned.Load()
+}
+
+func (c *Client) poison() {
+	if c == nil {
+		return
+	}
+	c.poisoned.Store(true)
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // ErrorReply is a Redis error frame: the server answered and refused. It is
 // typed rather than formatted so a caller can tell "this credential was not
 // accepted" from "the connection broke", which is the difference between a
@@ -96,15 +177,21 @@ func (c *Client) Auth(key string) error {
 	if text, ok := value.(string); ok && strings.EqualFold(text, "OK") {
 		return nil
 	}
-	return nil
+	return fmt.Errorf("unexpected RESP AUTH reply: %v", value)
 }
 
 func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 	if c == nil || c.conn == nil {
 		return nil, errors.New("RESP client is closed")
 	}
+	if c.poisoned.Load() {
+		return nil, ErrStreamPoisoned
+	}
 	if c.subscribed {
 		return nil, errors.New("RESP client is in subscribe mode")
+	}
+	if count <= 0 {
+		count = 1
 	}
 	command := "RPOP"
 	if strings.EqualFold(side, "left") || strings.EqualFold(side, "lpop") {
@@ -116,37 +203,161 @@ func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 	n, err := c.conn.Write(encodeCommand([]string{command, queue, strconv.Itoa(count)}))
 	if err != nil {
 		if n > 0 {
+			c.poison()
 			return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
 		}
 		return nil, err
 	}
-	value, err := c.readValue()
-	if err != nil {
-		var replyErr *ErrorReply
-		if errors.As(err, &replyErr) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+	return c.readPopReply(count)
+}
+
+// readPopReply preserves the verified prefix of a destructive POP. Unlike the
+// generic RESP reader it accepts only the flat string array (or scalar/null)
+// used by the queue. Never allocate an array from an untrusted length.
+func (c *Client) readPopReply(count int) ([]string, error) {
+	var items []string
+	if count <= 0 {
+		count = 1
 	}
-	if value == nil {
+	remaining := c.maxResponseBytes()
+	maxEntry := c.maxEntryBytes()
+	uncertain := func() ([]string, error) {
+		c.poison()
+		return items, fmt.Errorf("%w: incomplete or invalid RESP pop response", ErrUncertainPop)
+	}
+	prefix, err := c.reader.Peek(1)
+	if err != nil {
+		return uncertain()
+	}
+	if prefix[0] == '-' {
+		// A complete top-level error frame is a refusal, not a receipt.
+		_, _ = c.reader.ReadByte()
+		line, err := c.readPopHeader()
+		if err != nil {
+			return uncertain()
+		}
+		return nil, &ErrorReply{Message: line}
+	}
+	if prefix[0] != '*' {
+		value, present, err := c.readPopString(maxEntry, &remaining)
+		if err != nil {
+			return uncertain()
+		}
+		if present && value != "" {
+			items = append(items, value)
+		}
+		return items, nil
+	}
+	_, _ = c.reader.ReadByte()
+	line, err := c.readPopHeader()
+	if err != nil {
+		return uncertain()
+	}
+	length, err := strconv.Atoi(line)
+	if err != nil || length < -1 {
+		return uncertain()
+	}
+	if length == -1 {
 		return nil, nil
 	}
-	switch item := value.(type) {
-	case string:
-		if item == "" {
-			return nil, nil
+	for j := 0; j < length; j++ {
+		if count > 0 && j >= count {
+			return uncertain()
 		}
-		return []string{item}, nil
-	case []any:
-		result := make([]string, 0, len(item))
-		for _, entry := range item {
-			if text, ok := entry.(string); ok {
-				result = append(result, text)
+		value, present, err := c.readPopString(maxEntry, &remaining)
+		if err != nil {
+			return uncertain()
+		}
+		if present {
+			items = append(items, value)
+		}
+	}
+	return items, nil
+}
+
+// readPopHeader validates framing without allocating based on a declared size.
+func (c *Client) readPopHeader() (string, error) {
+	line, err := c.reader.ReadSlice('\n')
+	if err != nil {
+		return "", err
+	}
+	if len(line) < 2 || line[len(line)-2] != '\r' {
+		return "", errors.New("invalid RESP line terminator")
+	}
+	return string(line[:len(line)-2]), nil
+}
+
+func (c *Client) readBoundedLine(limit int64) (string, error) {
+	var buf strings.Builder
+	for {
+		chunk, err := c.reader.ReadSlice('\n')
+		if int64(buf.Len()+len(chunk)) > limit+2 {
+			return "", errors.New("RESP line exceeds byte budget")
+		}
+		buf.Write(chunk)
+		if err == nil {
+			s := buf.String()
+			if len(s) < 2 || s[len(s)-2] != '\r' {
+				return "", errors.New("invalid RESP line terminator")
 			}
+			return s[:len(s)-2], nil
 		}
-		return result, nil
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
+}
+
+func (c *Client) readPopString(maxEntry int64, remaining *int64) (string, bool, error) {
+	prefix, err := c.reader.ReadByte()
+	if err != nil {
+		return "", false, err
+	}
+	switch prefix {
+	case '+':
+		limit := maxEntry
+		if *remaining < limit {
+			limit = *remaining
+		}
+		line, err := c.readBoundedLine(limit)
+		if err != nil {
+			return "", false, err
+		}
+		*remaining -= int64(len(line))
+		return line, true, nil
+	case '_':
+		line, err := c.readPopHeader()
+		if err != nil || line != "" {
+			return "", false, errors.New("invalid RESP null")
+		}
+		return "", false, nil
+	case '$':
+		line, err := c.readPopHeader()
+		if err != nil {
+			return "", false, err
+		}
+		length, err := strconv.ParseInt(line, 10, 64)
+		if err != nil || length < -1 {
+			return "", false, errors.New("invalid RESP bulk length")
+		}
+		if length == -1 {
+			return "", false, nil
+		}
+		if length > maxEntry || length > *remaining {
+			return "", false, errors.New("RESP bulk payload exceeds byte budget")
+		}
+		var payload strings.Builder
+		if _, err := io.CopyN(&payload, c.reader, length); err != nil {
+			return "", false, err
+		}
+		var end [2]byte
+		if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
+			return "", false, errors.New("invalid RESP bulk terminator")
+		}
+		*remaining -= length
+		return payload.String(), true, nil
 	default:
-		return nil, fmt.Errorf("%w: unexpected RESP pop response %T", ErrUncertainPop, value)
+		return "", false, errors.New("unexpected RESP pop entry type")
 	}
 }
 
@@ -154,21 +365,30 @@ func (c *Client) Do(args ...string) (any, error) {
 	if c == nil || c.conn == nil {
 		return nil, errors.New("RESP client is closed")
 	}
+	if c.poisoned.Load() {
+		return nil, ErrStreamPoisoned
+	}
 	if c.subscribed {
 		return nil, errors.New("RESP client is in subscribe mode")
 	}
 	if err := c.conn.SetDeadline(time.Now().Add(c.timeout)); err != nil {
 		return nil, err
 	}
-	if _, err := c.conn.Write(encodeCommand(args)); err != nil {
+	if n, err := c.conn.Write(encodeCommand(args)); err != nil {
+		if n > 0 {
+			c.poison()
+		}
 		return nil, err
 	}
-	return c.readValue()
+	return c.readValueMode(false)
 }
 
 func (c *Client) Subscribe(channel string) error {
 	if c == nil || c.conn == nil {
 		return errors.New("RESP client is closed")
+	}
+	if c.poisoned.Load() {
+		return ErrStreamPoisoned
 	}
 	if c.subscribed {
 		return errors.New("RESP client is already in subscribe mode")
@@ -176,14 +396,30 @@ func (c *Client) Subscribe(channel string) error {
 	if err := c.conn.SetDeadline(time.Now().Add(c.timeout)); err != nil {
 		return err
 	}
-	if _, err := c.conn.Write(encodeCommand([]string{"SUBSCRIBE", channel})); err != nil {
+	if n, err := c.conn.Write(encodeCommand([]string{"SUBSCRIBE", channel})); err != nil {
+		if n > 0 {
+			c.poison()
+		}
 		return err
 	}
-	value, err := c.readValue()
+	value, err := c.readValueMode(false)
 	if err != nil {
+		var replyErr *ErrorReply
+		if errors.As(err, &replyErr) {
+			lower := strings.ToLower(replyErr.Message)
+			if strings.Contains(lower, "unknown command") ||
+				strings.Contains(lower, "unsupported") ||
+				strings.Contains(lower, "disabled") ||
+				strings.Contains(lower, "not enabled") ||
+				strings.Contains(lower, "home mode") {
+				return fmt.Errorf("%w: %w", ErrUnsupportedSubscribe, err)
+			}
+		}
 		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "unknown command") || strings.Contains(lower, "unsupported") {
-			return ErrUnsupportedSubscribe
+		if strings.Contains(lower, "unknown command") ||
+			strings.Contains(lower, "unsupported") ||
+			strings.Contains(lower, "home mode") {
+			return fmt.Errorf("%w: %w", ErrUnsupportedSubscribe, err)
 		}
 		return err
 	}
@@ -201,16 +437,28 @@ func (c *Client) Subscribe(channel string) error {
 }
 
 func (c *Client) ReadMessage() (string, string, error) {
+	channel, payload, _, err := c.readMessage(false)
+	return channel, payload, err
+}
+
+func (c *Client) ReadMessageOrPong() (string, string, bool, error) {
+	return c.readMessage(true)
+}
+
+func (c *Client) readMessage(returnPong bool) (string, string, bool, error) {
 	if c == nil || c.conn == nil {
-		return "", "", errors.New("RESP client is closed")
+		return "", "", false, errors.New("RESP client is closed")
+	}
+	if c.poisoned.Load() {
+		return "", "", false, ErrStreamPoisoned
 	}
 	if !c.subscribed {
-		return "", "", errors.New("RESP client is not in subscribe mode")
+		return "", "", false, errors.New("RESP client is not in subscribe mode")
 	}
 	for {
-		value, err := c.readValue()
+		value, err := c.readValueMode(true)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		switch frame := value.(type) {
 		case []any:
@@ -221,23 +469,31 @@ func (c *Client) ReadMessage() (string, string, error) {
 			switch strings.ToLower(kind) {
 			case "message":
 				if len(frame) < 3 {
-					return "", "", fmt.Errorf("invalid message frame: %v", frame)
+					return "", "", false, fmt.Errorf("invalid message frame: %v", frame)
 				}
 				channel, _ := frame[1].(string)
 				payload, _ := frame[2].(string)
-				return channel, payload, nil
-			case "subscribe", "unsubscribe", "pong":
+				return channel, payload, false, nil
+			case "pong":
+				if returnPong {
+					return "", "", true, nil
+				}
+				continue
+			case "subscribe", "unsubscribe":
 				continue
 			default:
-				return "", "", fmt.Errorf("unsupported subscribe frame: %v", frame)
+				return "", "", false, fmt.Errorf("unsupported subscribe frame: %v", frame)
 			}
 		case string:
 			if strings.EqualFold(frame, "PONG") {
+				if returnPong {
+					return "", "", true, nil
+				}
 				continue
 			}
-			return "", "", fmt.Errorf("unexpected RESP value: %q", frame)
+			return "", "", false, fmt.Errorf("unexpected RESP value: %q", frame)
 		default:
-			return "", "", fmt.Errorf("unexpected RESP frame type: %T", frame)
+			return "", "", false, fmt.Errorf("unexpected RESP frame type: %T", frame)
 		}
 	}
 }
@@ -246,11 +502,17 @@ func (c *Client) SendSubscribePing() error {
 	if c == nil || c.conn == nil {
 		return errors.New("RESP client is closed")
 	}
+	if c.poisoned.Load() {
+		return ErrStreamPoisoned
+	}
 	if !c.subscribed {
 		return errors.New("RESP client is not in subscribe mode")
 	}
-	_, err := c.conn.Write(encodeCommand([]string{"PING"}))
-	return err
+	if _, err := c.conn.Write(encodeCommand([]string{"PING"})); err != nil {
+		c.poison()
+		return err
+	}
+	return nil
 }
 
 func (c *Client) SetReadDeadline(t time.Time) error {
@@ -276,80 +538,184 @@ func encodeCommand(args []string) []byte {
 }
 
 func (c *Client) readValue() (any, error) {
+	return c.readValueMode(true)
+}
+
+func (c *Client) readValueMode(allowIdleTimeout bool) (any, error) {
+	if c == nil || c.conn == nil {
+		return nil, errors.New("RESP client is closed")
+	}
+	if c.poisoned.Load() {
+		return nil, ErrStreamPoisoned
+	}
+	remaining := c.maxResponseBytes()
+	remainingElements := c.maxArrayElements()
+	consumed := false
+	value, err := c.readValueBounded(&remaining, &remainingElements, 0, &consumed)
+	if err == nil {
+		c.partialFrame.Store(false)
+		return value, nil
+	}
+	var replyErr *ErrorReply
+	if errors.As(err, &replyErr) {
+		c.partialFrame.Store(false)
+		return nil, err
+	}
+	idleBoundary := !consumed && (c.reader == nil || c.reader.Buffered() == 0)
+	closedErr := errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+	if allowIdleTimeout && idleBoundary && (isNetTimeout(err) || closedErr) {
+		c.partialFrame.Store(false)
+		return nil, err
+	}
+	if !idleBoundary {
+		c.partialFrame.Store(true)
+	}
+	c.poison()
+	if isNetTimeout(err) {
+		return nil, fmt.Errorf("%w: read timeout: %v", ErrStreamPoisoned, err)
+	}
+	if closedErr {
+		return nil, fmt.Errorf("%w: %v", ErrStreamPoisoned, err)
+	}
+	return nil, fmt.Errorf("%w: %w", ErrStreamPoisoned, err)
+}
+
+func (c *Client) readValueBounded(remaining *int64, remainingElements *int, depth int, consumed *bool) (any, error) {
+	if remaining != nil && *remaining < 1 {
+		return nil, errors.New("RESP response exceeds byte budget")
+	}
 	prefix, err := c.reader.ReadByte()
 	if err != nil {
 		return nil, err
 	}
+	if consumed != nil {
+		*consumed = true
+	}
+	if remaining != nil {
+		*remaining--
+	}
 	switch prefix {
 	case '+':
-		return c.readLine()
+		return c.readLineBounded(remaining)
 	case '-':
-		line, err := c.readLine()
+		line, err := c.readLineBounded(remaining)
 		if err != nil {
 			return nil, err
 		}
 		return nil, &ErrorReply{Message: line}
 	case ':':
-		line, err := c.readLine()
+		line, err := c.readLineBounded(remaining)
 		if err != nil {
 			return nil, err
 		}
 		return strconv.ParseInt(line, 10, 64)
 	case '$':
-		return c.readBulkString()
+		return c.readBulkStringBounded(remaining)
 	case '*':
-		return c.readArray()
+		return c.readArrayBounded(remaining, remainingElements, depth, consumed)
 	case '_':
-		_, err := c.readLine()
-		return nil, err
+		line, err := c.readLineBounded(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if line != "" {
+			return nil, errors.New("invalid RESP null")
+		}
+		return nil, nil
 	default:
+		if depth == 0 {
+			return nil, fmt.Errorf("%w: unsupported RESP prefix %q", ErrNonRESPProtocol, prefix)
+		}
 		return nil, fmt.Errorf("unsupported RESP prefix %q", prefix)
 	}
 }
 
-func (c *Client) readLine() (string, error) {
-	line, err := c.reader.ReadString('\n')
+func (c *Client) readLineBounded(remaining *int64) (string, error) {
+	limit := c.maxEntryBytes()
+	if remaining != nil {
+		if *remaining < 2 {
+			return "", errors.New("RESP line exceeds byte budget")
+		}
+		if *remaining-2 < limit {
+			limit = *remaining - 2
+		}
+	}
+	line, err := c.readBoundedLine(limit)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+	if remaining != nil {
+		*remaining -= int64(len(line) + 2)
+	}
+	return line, nil
 }
 
-func (c *Client) readBulkString() (any, error) {
-	line, err := c.readLine()
+func (c *Client) readBulkStringBounded(remaining *int64) (any, error) {
+	line, err := c.readLineBounded(remaining)
+	if err != nil {
+		return nil, err
+	}
+	length, err := strconv.ParseInt(line, 10, 64)
+	if err != nil || length < -1 {
+		return nil, errors.New("invalid RESP bulk length")
+	}
+	if length == -1 {
+		return nil, nil
+	}
+	if length > c.maxEntryBytes() {
+		return nil, errors.New("RESP bulk string exceeds byte budget")
+	}
+	if remaining != nil && (*remaining < 2 || length > *remaining-2) {
+		return nil, errors.New("RESP bulk string exceeds byte budget")
+	}
+	var payload strings.Builder
+	if _, err := io.CopyN(&payload, c.reader, length); err != nil {
+		return nil, err
+	}
+	var end [2]byte
+	if _, err := io.ReadFull(c.reader, end[:]); err != nil {
+		return nil, err
+	}
+	if end != [2]byte{'\r', '\n'} {
+		return nil, errors.New("invalid RESP bulk terminator")
+	}
+	if remaining != nil {
+		*remaining -= length + 2
+	}
+	return payload.String(), nil
+}
+
+func (c *Client) readArrayBounded(remaining *int64, remainingElements *int, depth int, consumed *bool) (any, error) {
+	if depth >= c.maxArrayDepth() {
+		return nil, errors.New("RESP array exceeds nesting depth budget")
+	}
+	line, err := c.readLineBounded(remaining)
 	if err != nil {
 		return nil, err
 	}
 	length, err := strconv.Atoi(line)
-	if err != nil {
-		return nil, err
+	if err != nil || length < -1 {
+		return nil, errors.New("invalid RESP array length")
 	}
-	if length < 0 {
+	if length == -1 {
 		return nil, nil
 	}
-	data := make([]byte, length+2)
-	if _, err := io.ReadFull(c.reader, data); err != nil {
-		return nil, err
+	if remainingElements != nil {
+		if length > *remainingElements {
+			return nil, errors.New("RESP array exceeds element budget")
+		}
+		*remainingElements -= length
+	} else if length > c.maxArrayElements() {
+		return nil, errors.New("RESP array exceeds element budget")
 	}
-	return string(data[:length]), nil
-}
-
-func (c *Client) readArray() (any, error) {
-	line, err := c.readLine()
-	if err != nil {
-		return nil, err
-	}
-	length, err := strconv.Atoi(line)
-	if err != nil {
-		return nil, err
-	}
-	if length < 0 {
-		return nil, nil
-	}
-	result := make([]any, 0, length)
-	for i := 0; i < length; i++ {
-		value, err := c.readValue()
+	result := make([]any, 0, min(length, 64))
+	for range length {
+		value, err := c.readValueBounded(remaining, remainingElements, depth+1, consumed)
 		if err != nil {
+			var replyErr *ErrorReply
+			if errors.As(err, &replyErr) {
+				return nil, fmt.Errorf("unexpected nested RESP error frame: %s", replyErr.Message)
+			}
 			return nil, err
 		}
 		result = append(result, value)

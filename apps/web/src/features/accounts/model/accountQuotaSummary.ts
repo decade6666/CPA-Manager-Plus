@@ -4,9 +4,8 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   CodexSpendControlLimit,
+  GenericQuotaState,
   KimiQuotaState,
-  PluginQuotaState,
-  PluginQuotaSummaryItem,
   QuotaResetAccuracy,
   XaiBillingSummary,
   XaiQuotaState,
@@ -29,11 +28,7 @@ import {
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import { isCodexMainQuotaModelScope, isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
 import { resolveAuthFilePlanType, resolveAntigravityPlanType } from '@/utils/plans';
-import {
-  QUOTA_PROVIDER_TYPES,
-  normalizeProviderKey,
-  type QuotaProviderType,
-} from '@/features/authFiles/constants';
+import { adjustQuotaResetAtMs, resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 
 export type AccountQuotaStatus =
   | 'unknown'
@@ -83,8 +78,8 @@ export interface AccountQuotaStores {
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
-  pluginQuota?: Record<string, PluginQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota?: Record<string, GenericQuotaState>;
 }
 
 export interface AccountQuotaOverrides {
@@ -1122,65 +1117,78 @@ export const resolveAccountQuota = (
     });
   }
 
-  // Plugin-served credentials fall back to the generic plugin quota store.
-  const pluginQuotaState = stores.pluginQuota
-    ? getCredentialScopedQuotaState(stores.pluginQuota, file)
+  const genericQuota = stores.genericQuota
+    ? getCredentialScopedQuotaState(stores.genericQuota, file)
     : undefined;
-  if (pluginQuotaState) {
-    const planType = pluginQuotaState.subscription?.plan ?? filePlanType;
-    if (pluginQuotaState.status === 'loading') return loadingQuota(planType);
-    if (pluginQuotaState.status === 'error')
+  if (genericQuota) {
+    const planType = resolveGenericQuotaPlanType(genericQuota.subscription) ?? filePlanType;
+    if (genericQuota.status === 'loading') return loadingQuota(planType);
+    if (genericQuota.status === 'error') {
       return quotaFromError(
-        pluginQuotaState.error,
+        genericQuota.error,
         planType,
-        pluginQuotaState.errorStatus,
-        pluginQuotaState.failedAtMs
+        genericQuota.errorStatus,
+        genericQuota.failedAtMs
       );
-    return quotaFromRemainingWindows(
-      pluginQuotaState.groups.flatMap((group) =>
-        group.buckets.map((bucket) => {
-          const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
-          return {
-            // Normalize to 0.1% precision to keep fraction scaling stable.
-            remainingPercent:
-              typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)
-                ? Math.round(bucket.remainingFraction * 1000) / 10
-                : null,
-            resetLabel: bucket.resetTime ?? '-',
-            resetAtMs: reset.resetAtMs,
-            resetAccuracy: reset.resetAccuracy,
-          };
-        })
-      ),
-      planType,
-      { fetchedAtMs: pluginQuotaState.fetchedAtMs }
+    }
+    const bucketWindows = genericQuota.groups.flatMap((group) =>
+      group.buckets.map((bucket) => {
+        const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+        const adjustedResetAtMs = adjustQuotaResetAtMs(
+          reset.resetAtMs,
+          genericQuota.serverTimeOffsetMs
+        );
+        return {
+          groupLabel: group.displayName || undefined,
+          remainingPercent:
+            typeof bucket.remainingFraction === 'number' &&
+            Number.isFinite(bucket.remainingFraction)
+              ? clampPercent(bucket.remainingFraction * 100)
+              : null,
+          resetLabel: bucket.resetTime,
+          resetAtMs: adjustedResetAtMs,
+          resetAccuracy: adjustedResetAtMs !== null ? reset.resetAccuracy : ('unknown' as const),
+        };
+      })
     );
+    if (bucketWindows.length > 0) {
+      const distinctNamedGroups = new Set(
+        bucketWindows
+          .map((item) => item.groupLabel?.trim())
+          .filter((label): label is string => Boolean(label))
+      );
+      if (distinctNamedGroups.size > 1) {
+        const availability = summarizeGroupedQuotaAvailability(bucketWindows);
+        if (availability) {
+          return {
+            status: getQuotaStatusFromRemaining(availability.remainingPercent),
+            remainingPercent: availability.remainingPercent,
+            usedPercent: clampPercent(100 - availability.remainingPercent),
+            resetLabel: availability.resetLabel,
+            resetAtMs: availability.resetAtMs,
+            resetAccuracy: availability.resetAccuracy,
+            groupedAvailabilityState: availability.state,
+            planType,
+            source: 'cache',
+            fetchedAtMs: genericQuota.fetchedAtMs,
+          };
+        }
+      }
+      return quotaFromRemainingWindows(bucketWindows, planType, {
+        fetchedAtMs: genericQuota.fetchedAtMs,
+      });
+    }
+    if (genericQuota.status === 'success') {
+      return {
+        ...emptyQuota(planType),
+        status: genericQuota.summary.length > 0 || planType ? 'ok' : 'unknown',
+        source: 'cache',
+        fetchedAtMs: genericQuota.fetchedAtMs,
+      };
+    }
   }
 
   return emptyQuota(filePlanType);
-};
-
-/**
- * Select the identity-scoped generic plugin quota summary facts for a
- * credential. Built-in providers keep their own adapters in priority, so
- * plugin store data must not leak into their rows. A transient refresh failure
- * retains the previous scoped snapshot, so its summary stays readable.
- */
-export const resolveAccountPluginQuotaSummaryItems = (
-  file: AuthFileItem,
-  stores: AccountQuotaStores
-): PluginQuotaSummaryItem[] => {
-  if (
-    QUOTA_PROVIDER_TYPES.has(
-      normalizeProviderKey(normalizeAccountProvider(file)) as QuotaProviderType
-    )
-  ) {
-    return [];
-  }
-  const pluginQuotaState = stores.pluginQuota
-    ? getCredentialScopedQuotaState(stores.pluginQuota, file)
-    : undefined;
-  return pluginQuotaState?.summary ?? [];
 };
 
 export const compareQuotaResetLabels = (

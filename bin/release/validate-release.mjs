@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateReleaseInfo, validateReleaseMetadata } from './generate-release-info.mjs';
-import { assertSupportedVersion, assertV2Rehearsal } from './update-contract.mjs';
+import { assertSupportedVersion, assertV2Rehearsal, compareVersions } from './update-contract.mjs';
+import { assertV2ReleaseSource, v2ReleaseLinePolicy } from './release-line-policy.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const repositoryUrl = 'https://github.com/cpamp-hq/cpamp';
@@ -12,6 +13,8 @@ const telegramGroupUrl = 'https://t.me/cpa_mp';
 const qqGroupUrl = 'https://qm.qq.com/q/p75iBd47Xc';
 const relativeNoteLinkPattern = /\]\(\.\/?[^)]*release-notes/;
 const maximumTelegramCharacters = 3500;
+const aboveFoldFeedbackMinTag = 'v2.0.0-beta.5';
+const maximumAboveFoldVisibleLines = 25;
 const prereleaseIdentifier = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 const releaseTagPattern = new RegExp(
   String.raw`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(${prereleaseIdentifier}(?:\.${prereleaseIdentifier})*))?$`
@@ -121,6 +124,29 @@ export const validateTelegramHtml = (body) => {
   return { characters: Array.from(body).length };
 };
 
+const extractAboveFoldVisibleHeader = (markdown) => {
+  const withoutComments = String(markdown || '').replace(/<!--[\s\S]*?-->/g, '');
+  const lines = withoutComments.replace(/\r\n?/g, '\n').split('\n');
+  const visible = [];
+  for (const line of lines) {
+    if (/<details\b/i.test(line) || /^\s*(?:```|~~~)/.test(line)) break;
+    visible.push(line);
+    if (visible.length >= maximumAboveFoldVisibleLines) break;
+  }
+  return visible.join('\n');
+};
+
+const assertAboveFoldFeedbackLinks = ({ languageLabel, markdown, requiredLinks }) => {
+  const header = extractAboveFoldVisibleHeader(markdown);
+  for (const { label, url } of requiredLinks) {
+    if (!header.includes(url)) {
+      fail(
+        `${languageLabel} release notes must place ${label} (${url}) within the first ${maximumAboveFoldVisibleLines} visible lines (before any <details> or code block) so GitHub Releases does not fold it`
+      );
+    }
+  }
+};
+
 export const validateReleaseNotes = ({
   tag,
   chinese,
@@ -190,6 +216,29 @@ export const validateReleaseNotes = ({
         fail('Japanese release notes must not include Chinese-only Telegram or QQ group links');
       }
     }
+    if (compareVersions(tag, aboveFoldFeedbackMinTag) >= 0) {
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'Chinese',
+        markdown: chinese,
+        requiredLinks: [
+          { label: 'GitHub Issues feedback link', url: githubIssuesUrl },
+          { label: 'Telegram group feedback link', url: telegramGroupUrl },
+          { label: 'QQ group feedback link', url: qqGroupUrl },
+        ],
+      });
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'English',
+        markdown: english,
+        requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+      });
+      if (hasJapanese) {
+        assertAboveFoldFeedbackLinks({
+          languageLabel: 'Japanese',
+          markdown: japanese,
+          requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+        });
+      }
+    }
   }
 
   return {
@@ -203,12 +252,13 @@ export const validateReleaseContent = ({
   tag,
   dryRun = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   allowEphemeralSlotKey = false,
   readFile = (filePath) => readFileSync(filePath, 'utf8'),
   fileExists = (filePath) => existsSync(filePath),
 }) => {
   parseReleaseTag(tag);
-  const options = { dryRun, allowV2Beta, allowEphemeralSlotKey };
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
   assertV2Rehearsal(tag, options);
   const version = assertSupportedVersion(tag, options);
   const isV2 = version.core[0] === '2';
@@ -257,7 +307,14 @@ export const releaseTagFromPath = (filePath) => {
   return null;
 };
 
-export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExists, dryRun = false, allowV2Beta = false }) => {
+export const validateChangedReleaseContent = ({
+  changedFiles,
+  readFile,
+  fileExists,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+}) => {
   const tags = [
     ...new Set(
       changedFiles
@@ -274,6 +331,7 @@ export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExis
         tag,
         dryRun,
         allowV2Beta,
+        allowV2ChannelDryRun,
         ...(readFile ? { readFile } : {}),
         ...(fileExists ? { fileExists } : {}),
       })
@@ -308,12 +366,13 @@ export const validateReleaseTopology = ({
   allowV2Ancestor = false,
   dryRun = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   allowEphemeralSlotKey = false,
   requireTagRef = true,
   git = runGit,
 }) => {
   parseReleaseTag(tag);
-  const options = { dryRun, allowV2Beta, allowEphemeralSlotKey };
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
   assertV2Rehearsal(tag, options);
   const version = assertSupportedVersion(tag, options);
   const candidateSha = sha || resolveCommit(git, 'HEAD');
@@ -321,7 +380,7 @@ export const validateReleaseTopology = ({
     if (!dryRun && requireTagRef && resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
       fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
     }
-    const sourceRef = v2Ref || 'origin/v2';
+    const sourceRef = assertV2ReleaseSource(tag, v2Ref || v2ReleaseLinePolicy(tag).sourceRef);
     const sourceSha = resolveCommit(git, sourceRef);
     if (allowV2Ancestor) {
       try {
@@ -399,12 +458,19 @@ export const validateReleaseTopology = ({
 };
 
 const parseArguments = (argv) => {
-  const options = { contentOnly: false, dryRun: false, changedContent: false, null: false };
+  const options = {
+    contentOnly: false,
+    dryRun: false,
+    allowV2ChannelDryRun: false,
+    changedContent: false,
+    null: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--content-only') options.contentOnly = true;
     else if (argument === '--dry-run') options.dryRun = true;
     else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
     else if (argument === '--allow-v2-ancestor') options.allowV2Ancestor = true;
     else if (argument === '--changed-content') options.changedContent = true;
     else if (argument === '--null') options.null = true;
@@ -412,6 +478,9 @@ const parseArguments = (argv) => {
       const key = argument.slice(2).replace(/-([a-z])/g, (_, character) => character.toUpperCase());
       options[key] = argv[++index];
     } else fail(`Unknown release validation argument: ${argument}`);
+  }
+  if (options.allowV2ChannelDryRun && !options.dryRun) {
+    fail('--allow-v2-channel-dry-run requires --dry-run');
   }
   return options;
 };
@@ -422,14 +491,24 @@ const runCli = () => {
     if (options.changedContent) {
       const input = readFileSync(0, 'utf8');
       const changedFiles = input.split(options.null ? '\0' : /\r?\n/).filter(Boolean);
-      const content = validateChangedReleaseContent({ changedFiles, dryRun: options.dryRun, allowV2Beta: options.allowV2Beta });
+      const content = validateChangedReleaseContent({
+        changedFiles,
+        dryRun: options.dryRun,
+        allowV2Beta: options.allowV2Beta,
+        allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+      });
       console.log(JSON.stringify({ ok: true, mode: 'changed-content', ...content }, null, 2));
       return;
     }
     if (options.null) fail('--null requires --changed-content');
     if (!options.tag) fail('--tag is required');
     if (options.mode && !['notes', 'full'].includes(options.mode)) fail('--mode must be notes or full');
-    const content = validateReleaseContent({ tag: options.tag, dryRun: options.dryRun, allowV2Beta: options.allowV2Beta });
+    const content = validateReleaseContent({
+      tag: options.tag,
+      dryRun: options.dryRun,
+      allowV2Beta: options.allowV2Beta,
+      allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+    });
     const topology = options.contentOnly || options.mode === 'notes'
       ? null
       : validateReleaseTopology({
@@ -441,6 +520,7 @@ const runCli = () => {
           allowV2Ancestor: options.allowV2Ancestor === true,
           dryRun: options.dryRun,
           allowV2Beta: options.allowV2Beta,
+          allowV2ChannelDryRun: options.allowV2ChannelDryRun,
           requireTagRef: !options.dryRun,
         });
     console.log(

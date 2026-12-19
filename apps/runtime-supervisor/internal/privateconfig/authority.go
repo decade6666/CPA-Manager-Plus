@@ -13,7 +13,25 @@ import (
 	"time"
 )
 
-const Artifact = "sha256:e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7"
+const (
+	ArtifactAMD64 = "sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+	ArtifactARM64 = "sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
+	Artifact      = ArtifactAMD64
+	Version       = "8.1.29"
+)
+
+// ExpectedArtifactForArch returns the pinned CPA v8.1.29 artifact ID for the
+// given Go architecture ("amd64" or "arm64"), failing closed otherwise.
+func ExpectedArtifactForArch(goarch string) (string, bool) {
+	switch goarch {
+	case "amd64":
+		return ArtifactAMD64, true
+	case "arm64":
+		return ArtifactARM64, true
+	default:
+		return "", false
+	}
+}
 const Path = "/v1/runtime/private-configuration"
 const GrantPath = "/run/cpamp-config/source.json"
 

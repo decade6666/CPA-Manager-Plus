@@ -7,25 +7,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 // FullWebHandler is the shared embed/static seam. Production has no verified
 // effective snapshot yet and must not manufacture one to activate this mount.
 func FullWebHandler(snapshot routing.RoutingSnapshot, api http.Handler) http.Handler {
+	return FullWebHandlerWithEdgeAuth(snapshot, api, config.EdgeAuthSameOriginCookiesFromEnv())
+}
+
+func FullWebHandlerWithEdgeAuth(snapshot routing.RoutingSnapshot, api http.Handler, edgeAuthSameOriginCookies bool) http.Handler {
 	dist, _ := fs.Sub(embeddedPanel, "web/fullweb")
-	return fullweb.Handler{Snapshot: snapshot, Dist: dist, API: api}
+	return fullweb.Handler{Snapshot: snapshot, Dist: dist, API: api, EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies}
 }
 
 func BootstrapWebHandler() http.Handler {
+	return BootstrapWebHandlerWithEdgeAuth(config.EdgeAuthSameOriginCookiesFromEnv())
+}
+
+func BootstrapWebHandlerWithEdgeAuth(edgeAuthSameOriginCookies bool) http.Handler {
 	dist, _ := fs.Sub(embeddedPanel, "web/fullweb")
-	return fullweb.BootstrapHandler{Dist: dist}
+	return fullweb.BootstrapHandler{Dist: dist, EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies}
 }
 
 func InitialFullWebHandler(target string, api http.Handler) http.Handler {
+	return InitialFullWebHandlerWithEdgeAuth(target, api, config.EdgeAuthSameOriginCookiesFromEnv())
+}
+
+func InitialFullWebHandlerWithEdgeAuth(target string, api http.Handler, edgeAuthSameOriginCookies bool) http.Handler {
 	dist, _ := fs.Sub(embeddedPanel, "web/fullweb")
-	return fullweb.InitialHandler{Target: target, Dist: dist, API: api}
+	return fullweb.InitialHandler{Target: target, Dist: dist, API: api, EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies}
 }
 
 // ProtectBrandResources also wraps the pre-ready listener: fixed immutable
@@ -36,6 +50,7 @@ func ProtectBrandResources(next http.Handler) http.Handler {
 
 func brandHandler(assets fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		middleware.SetNoIndexHeader(w)
 		w.Header().Set("Cache-Control", "no-cache")
 		if !routing.ExactBrandResource(r) || assets == nil {
 			http.NotFound(w, r)

@@ -1,7 +1,8 @@
-import axios from 'axios';
+import axios, { type AxiosRequestConfig } from 'axios';
 import type { UsagePayload } from '@/features/monitoring/hooks/useUsageData';
 import type { QuotaModelScope } from '@/types';
 import { normalizeApiBase } from '@/utils/connection';
+import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
 
@@ -63,6 +64,7 @@ export interface UsageServiceApiError extends Error {
   code?: string;
   details?: unknown;
   data?: unknown;
+  proxyRedirect?: boolean;
 }
 
 export interface UsageServiceInfo {
@@ -183,7 +185,10 @@ export interface QuotaCooldownInfo {
   updatedAtMs?: number;
   authFileName: string;
   authIndex?: string;
+  accountId?: string;
   accountSnapshot?: string;
+  identityConflict?: boolean;
+  earlyRecoveryBlocked?: boolean;
   provider?: string;
   owner?: string;
   reasonCode?: string;
@@ -198,13 +203,22 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export interface QuotaCooldownRecoveryRequest {
+export type QuotaCooldownRecoveryRequest = {
   cooldownId: number;
   updatedAtMs: number;
   authFileName: string;
   authIndex: string;
   provider: 'codex';
-}
+} & (
+  | {
+      mode?: never;
+    }
+  | {
+      mode: 'conditional';
+      expectedAccountId?: string;
+      expectedAccountSnapshot?: string;
+    }
+);
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;
@@ -281,6 +295,7 @@ export interface ManagerCodexInspectionConfig {
   xaiInferenceModel?: string;
   xaiInferencePrompt?: string;
   usedPercentThreshold?: number;
+  quotaWindowMode?: 'either' | 'five_hour' | 'long' | string;
   sampleSize?: number;
   autoActionMode?: ManagerCodexInspectionAutoActionMode | string;
   autoRecoverEnabled?: boolean;
@@ -304,6 +319,7 @@ export interface CPAUsageConfig {
 export interface ManagerConfigResponse {
   config: ManagerConfig;
   source?: 'env' | 'db' | '';
+  runtimeMode?: 'embedded' | 'external' | '';
   cpaUsage?: CPAUsageConfig;
 }
 export interface UsageArchivePreview {
@@ -951,6 +967,7 @@ export interface MonitoringAnalyticsInclude {
   hourly_distribution?: boolean;
   model_share?: boolean;
   channel_share?: boolean;
+  provider_stats?: boolean;
   model_stats?: boolean;
   failure_sources?: boolean;
   account_stats?: boolean;
@@ -1152,6 +1169,7 @@ export interface AccountQuotaSnapshotRemovedWindowInput {
 export interface AccountQuotaSnapshotWindowInput {
   provider_window_id: string;
   provider_window_aliases?: string[];
+  window_label?: string;
   window_kind: string;
   window_mode: AccountQuotaSnapshotWindowMode;
   model_scope_kind: MonitoringAccountWindowModelScope['kind'];
@@ -1393,6 +1411,28 @@ export interface MonitoringAnalyticsChannelShareRow {
   tokens: number;
   cost: number;
   average_latency_ms: number | null;
+}
+
+export interface MonitoringAnalyticsProviderStatRow {
+  provider: string;
+  calls: number;
+  success_calls: number;
+  failure_calls: number;
+  success_rate: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cache_hit_tokens?: number;
+  cache_hit_input_tokens?: number;
+  cache_hit_rate?: number;
+  total_tokens: number;
+  cost: number;
+  average_latency_ms: number | null;
+  latency_samples?: number;
+  last_seen_ms?: number;
+  models?: MonitoringAnalyticsAccountModelStatRow[];
 }
 
 export interface MonitoringAnalyticsFailureSourceRow {
@@ -1821,6 +1861,7 @@ export interface MonitoringAnalyticsEventRow {
   auth_account_id_snapshot?: string;
   auth_project_id_snapshot?: string;
   resolved_model?: string;
+  response_model?: string;
   reasoning_effort?: string;
   service_tier?: string;
   executor_type?: string;
@@ -1853,9 +1894,59 @@ export interface MonitoringAnalyticsEventsResponse {
   total_count?: number;
 }
 
+export interface MonitoringAnalyticsCoverageIncompleteDay {
+  day: string;
+  reason: string;
+}
+
+export interface MonitoringAnalyticsCoverageRange {
+  scope: 'rolling_30m' | 'drilldown_preview' | string;
+  from_ms: number;
+  to_ms: number;
+  raw_event_count?: number;
+  raw_deleted_event_count: number;
+  min_deleted_timestamp_ms?: number;
+  max_deleted_timestamp_ms?: number;
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+}
+
+export interface MonitoringAnalyticsCoverage {
+  scope: 'time_range' | string;
+  mode: 'raw' | 'mixed' | 'aggregate_only' | string;
+  raw_complete: boolean;
+  core_aggregate_used: boolean;
+  raw_event_count?: number;
+  raw_deleted_event_count: number;
+  min_deleted_timestamp_ms: number;
+  max_deleted_timestamp_ms: number;
+  comparison_raw_event_count?: number;
+  comparison_raw_deleted_event_count?: number;
+  comparison_min_deleted_timestamp_ms?: number;
+  comparison_max_deleted_timestamp_ms?: number;
+  comparison_incomplete?: boolean;
+  comparison_incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+  auxiliary_ranges?: MonitoringAnalyticsCoverageRange[];
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+  fidelity_limitations: string[];
+  pricing_unavailable?: boolean;
+  pricing_degraded_reason?: string;
+  pricing_degraded_detail?: string;
+  pricing_affected_from_ms?: number;
+  pricing_affected_to_ms?: number;
+  pricing_affected_models?: string[];
+  comparison_pricing_unavailable?: boolean;
+  comparison_degraded_reason?: string;
+  comparison_degraded_detail?: string;
+  comparison_affected_from_ms?: number;
+  comparison_affected_to_ms?: number;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
+  coverage?: MonitoringAnalyticsCoverage;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];
@@ -1865,6 +1956,7 @@ export interface MonitoringAnalyticsResponse {
   model_share?: MonitoringAnalyticsModelShareRow[];
   model_stats?: MonitoringAnalyticsModelStat[];
   channel_share?: MonitoringAnalyticsChannelShareRow[];
+  provider_stats?: MonitoringAnalyticsProviderStatRow[];
   failure_sources?: MonitoringAnalyticsFailureSourceRow[];
   account_stats?: MonitoringAnalyticsAccountStatRow[];
   credential_stats?: MonitoringAnalyticsCredentialStatRow[];
@@ -1955,9 +2047,23 @@ const normalizeApiKeyAliasesResponse = (raw: unknown): ApiKeyAliasesResponse => 
   };
 };
 
+const parseJsonRecord = (value: unknown): Record<string, unknown> | null => {
+  if (isRecord(value)) return value;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
 const readUsageServiceErrorCode = (value: unknown): string => {
-  if (!isRecord(value) || typeof value.code !== 'string') return '';
-  return USAGE_SERVICE_ERROR_CODES.has(value.code) ? value.code : '';
+  const record = parseJsonRecord(value);
+  if (!record || typeof record.code !== 'string') return '';
+  return USAGE_SERVICE_ERROR_CODES.has(record.code) ? record.code : '';
 };
 
 const fallbackUsageServiceCodeByStatus = (status?: number): string => {
@@ -1974,7 +2080,8 @@ const fallbackUsageServiceCodeByStatus = (status?: number): string => {
   }
 };
 
-export const getUsageServiceErrorCode = (error: unknown): string => {
+const extractUsageServiceErrorCode = (error: unknown, depth: number): string => {
+  if (depth > 2) return '';
   if (axios.isAxiosError(error)) {
     return (
       readUsageServiceErrorCode(error.response?.data) ||
@@ -1982,20 +2089,46 @@ export const getUsageServiceErrorCode = (error: unknown): string => {
     );
   }
 
-  if (!isRecord(error)) return '';
-  const code = typeof error.code === 'string' ? error.code : '';
-  if (USAGE_SERVICE_ERROR_CODES.has(code)) return code;
-  return (
-    readUsageServiceErrorCode(error.data) ||
-    readUsageServiceErrorCode(error.details) ||
-    fallbackUsageServiceCodeByStatus(typeof error.status === 'number' ? error.status : undefined)
-  );
+  const record = parseJsonRecord(error);
+  if (!record) return '';
+  const directCode = typeof record.code === 'string' ? record.code : '';
+  if (USAGE_SERVICE_ERROR_CODES.has(directCode)) return directCode;
+
+  const nestedPayloadCode =
+    readUsageServiceErrorCode(record.data) || readUsageServiceErrorCode(record.details);
+  if (nestedPayloadCode) return nestedPayloadCode;
+
+  if (isRecord(record.response)) {
+    const responseCode =
+      readUsageServiceErrorCode(record.response.data) ||
+      fallbackUsageServiceCodeByStatus(
+        typeof record.response.status === 'number' ? record.response.status : undefined
+      );
+    if (responseCode) return responseCode;
+  }
+
+  const topLevelStatus = typeof record.status === 'number' ? record.status : undefined;
+  if (record.name === 'UsageServiceApiError') {
+    const statusCode = fallbackUsageServiceCodeByStatus(topLevelStatus);
+    if (statusCode) return statusCode;
+  } else if (topLevelStatus === 428) {
+    return 'usage_service_not_configured';
+  }
+
+  if ('cause' in record && record.cause !== undefined) {
+    return extractUsageServiceErrorCode(record.cause, depth + 1);
+  }
+  return '';
 };
 
+export const getUsageServiceErrorCode = (error: unknown): string =>
+  extractUsageServiceErrorCode(error, 0);
+
 const readUsageServiceErrorMessage = (value: unknown): string => {
-  if (!isRecord(value)) return '';
-  if (typeof value.error === 'string') return value.error;
-  if (typeof value.message === 'string') return value.message;
+  const record = parseJsonRecord(value);
+  if (!record) return '';
+  if (typeof record.error === 'string') return record.error;
+  if (typeof record.message === 'string') return record.message;
   return '';
 };
 
@@ -2010,6 +2143,9 @@ const toUsageServiceApiError = (error: unknown): UsageServiceApiError => {
     apiError.code = getUsageServiceErrorCode(error) || error.code;
     apiError.details = data;
     apiError.data = data;
+    if (isProxyRedirectFailure(error)) {
+      apiError.proxyRedirect = true;
+    }
     return apiError;
   }
 
@@ -2057,10 +2193,23 @@ const parseContentDispositionFilename = (value: string): string => {
   return plainMatch?.[1]?.trim() || '';
 };
 
+const usageAxios = {
+  get: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
+    axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+  post: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
+    axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+  put: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
+    axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+  patch: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
+    axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+  delete: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
+    axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+};
+
 export const usageServiceApi = {
   getInfo: async (base: string, managementKey?: string): Promise<UsageServiceInfo> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageServiceInfo>(buildUrl(base, '/usage-service/info'), {
+      const response = await usageAxios.get<UsageServiceInfo>(buildUrl(base, '/usage-service/info'), {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
@@ -2074,7 +2223,7 @@ export const usageServiceApi = {
     adminKey?: string
   ): Promise<void> => {
     await withUsageServiceError(async () => {
-      await axios.post(buildUrl(base, '/setup'), payload, {
+      await usageAxios.post(buildUrl(base, '/setup'), payload, {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(adminKey),
       });
@@ -2086,7 +2235,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ManagerConfigResponse>(
+      const response = await usageAxios.get<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2103,7 +2252,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.put<ManagerConfigResponse>(
+      const response = await usageAxios.put<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         { config },
         {
@@ -2127,7 +2276,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.patch<ManagerConfigResponse>(
+      const response = await usageAxios.patch<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         { enabled },
         {
@@ -2147,7 +2296,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.patch<ManagerConfigResponse>(
+      const response = await usageAxios.patch<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         patch,
         {
@@ -2165,7 +2314,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageMaintenanceStatus> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageMaintenanceStatus>(
+      const response = await usageAxios.get<UsageMaintenanceStatus>(
         buildUrl(base, '/v0/management/usage/maintenance'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2184,7 +2333,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveList> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageArchiveList>(
+      const response = await usageAxios.get<UsageArchiveList>(
         buildUrl(base, '/v0/management/usage/archives'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2204,7 +2353,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchivePreview> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchivePreview>(
+      const response = await usageAxios.post<UsageArchivePreview>(
         buildUrl(base, '/v0/management/usage/archives/preview'),
         { cutoff_timestamp_ms: cutoffTimestampMs },
         {
@@ -2224,7 +2373,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatusSummary>(
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, '/v0/management/usage/archives'),
         { cutoff_timestamp_ms: cutoffTimestampMs },
         {
@@ -2244,7 +2393,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageArchiveStatusSummary>(
+      const response = await usageAxios.get<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2264,7 +2413,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatusSummary>(
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/verify`),
         undefined,
         {
@@ -2286,7 +2435,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatusSummary>(
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/delete`),
         undefined,
         {
@@ -2309,13 +2458,13 @@ export const usageServiceApi = {
     expectedStage?: 'archiving' | 'verifying' | 'deleting'
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatusSummary>(
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/resume`),
-        expectedStage ? { expected_stage: expectedStage } : undefined,
+        undefined,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
-          params: { wait },
+          params: { wait, ...(expectedStage ? { expected_stage: expectedStage } : {}) },
           signal,
         }
       );
@@ -2330,7 +2479,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageArchiveStatusSummary> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageArchiveStatusSummary>(
+      const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/cancel`),
         undefined,
         {
@@ -2349,7 +2498,7 @@ export const usageServiceApi = {
     limit = 20
   ): Promise<CodexInspectionRunsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<CodexInspectionRunsResponse>(
+      const response = await usageAxios.get<CodexInspectionRunsResponse>(
         buildUrl(base, '/v0/management/codex-inspection/runs'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2367,7 +2516,7 @@ export const usageServiceApi = {
     id: number
   ): Promise<CodexInspectionRunDetail> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<CodexInspectionRunDetail>(
+      const response = await usageAxios.get<CodexInspectionRunDetail>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${id}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2383,7 +2532,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<CodexInspectionRunDetail> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionRunDetail>(
+      const response = await usageAxios.post<CodexInspectionRunDetail>(
         buildUrl(base, '/v0/management/codex-inspection/run'),
         undefined,
         {
@@ -2401,7 +2550,7 @@ export const usageServiceApi = {
     runId: number
   ): Promise<CodexInspectionRunDetail> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionRunDetail>(
+      const response = await usageAxios.post<CodexInspectionRunDetail>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${runId}/cancel`),
         undefined,
         {
@@ -2421,7 +2570,7 @@ export const usageServiceApi = {
     actionOverrides: CodexInspectionActionOverride[] = []
   ): Promise<CodexInspectionActionsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<CodexInspectionActionsResponse>(
+      const response = await usageAxios.post<CodexInspectionActionsResponse>(
         buildUrl(base, `/v0/management/codex-inspection/runs/${runId}/actions`),
         { resultIds, actionOverrides },
         {
@@ -2441,7 +2590,7 @@ export const usageServiceApi = {
     return withUsageServiceError(async () => {
       const statusPath =
         scope === 'database-maintenance' ? '/status?scope=database-maintenance' : '/status';
-      const response = await axios.get<UsageServiceStatus>(buildUrl(base, statusPath), {
+      const response = await usageAxios.get<UsageServiceStatus>(buildUrl(base, statusPath), {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
@@ -2454,7 +2603,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<AccountProcessingPolicy> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<AccountProcessingPolicy>(
+      const response = await usageAxios.get<AccountProcessingPolicy>(
         buildUrl(base, '/usage-service/account-processing-policy'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2470,7 +2619,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<QuotaCooldownInfo[]> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<QuotaCooldownsResponse>(
+      const response = await usageAxios.get<QuotaCooldownsResponse>(
         buildUrl(base, '/usage-service/quota-cooldowns'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2487,7 +2636,7 @@ export const usageServiceApi = {
     request: QuotaCooldownRecoveryRequest
   ): Promise<QuotaCooldownRecoveryResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<QuotaCooldownRecoveryResponse>(
+      const response = await usageAxios.post<QuotaCooldownRecoveryResponse>(
         buildUrl(base, '/usage-service/quota-cooldowns/recover'),
         request,
         {
@@ -2505,7 +2654,7 @@ export const usageServiceApi = {
     patch: AccountProcessingPolicyPatch
   ): Promise<AccountProcessingPolicy> => {
     return withUsageServiceError(async () => {
-      const response = await axios.patch<AccountProcessingPolicy>(
+      const response = await usageAxios.patch<AccountProcessingPolicy>(
         buildUrl(base, '/usage-service/account-processing-policy'),
         patch,
         {
@@ -2519,7 +2668,7 @@ export const usageServiceApi = {
 
   getUsage: async (base: string, managementKey?: string): Promise<UsagePayload> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsagePayload>(buildUrl(base, '/v0/management/usage'), {
+      const response = await usageAxios.get<UsagePayload>(buildUrl(base, '/v0/management/usage'), {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
@@ -2529,7 +2678,7 @@ export const usageServiceApi = {
 
   getModelPrices: async (base: string, managementKey?: string): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ModelPricesResponse>(
+      const response = await usageAxios.get<ModelPricesResponse>(
         buildUrl(base, '/v0/management/model-prices'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2546,7 +2695,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<ModelPriceUsageSummaryResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ModelPriceUsageSummaryResponse>(
+      const response = await usageAxios.get<ModelPriceUsageSummaryResponse>(
         buildUrl(base, '/v0/management/model-prices/usage-summary'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2564,7 +2713,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<ModelPriceRuntimeModelsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ModelPriceRuntimeModelsResponse>(
+      const response = await usageAxios.get<ModelPriceRuntimeModelsResponse>(
         buildUrl(base, '/v0/management/model-prices/runtime-models'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2582,7 +2731,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.put<ModelPricesResponse>(
+      const response = await usageAxios.put<ModelPricesResponse>(
         buildUrl(base, '/v0/management/model-prices'),
         { prices },
         {
@@ -2599,7 +2748,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<ApiKeyAliasesResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<ApiKeyAliasesResponse>(
+      const response = await usageAxios.get<ApiKeyAliasesResponse>(
         buildUrl(base, '/v0/management/api-key-aliases'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2629,7 +2778,7 @@ export const usageServiceApi = {
       if (allowOrphanAliasCleanup) {
         body.allowOrphanAliasCleanup = true;
       }
-      const response = await axios.put<ApiKeyAliasesResponse>(
+      const response = await usageAxios.put<ApiKeyAliasesResponse>(
         buildUrl(base, '/v0/management/api-key-aliases'),
         body,
         {
@@ -2647,7 +2796,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<void> => {
     await withUsageServiceError(async () => {
-      await axios.delete(
+      await usageAxios.delete(
         buildUrl(base, `/v0/management/api-key-aliases/${encodeURIComponent(apiKeyHash)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2664,7 +2813,7 @@ export const usageServiceApi = {
     limit = 100
   ): Promise<AccountActionCandidatesResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<AccountActionCandidatesResponse>(
+      const response = await usageAxios.get<AccountActionCandidatesResponse>(
         buildUrl(base, '/v0/management/account-action-candidates'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2682,7 +2831,7 @@ export const usageServiceApi = {
     id: number
   ): Promise<AccountActionCandidateResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/ignore`
@@ -2703,7 +2852,7 @@ export const usageServiceApi = {
     id: number
   ): Promise<AccountActionCandidateResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/resolve`
@@ -2724,7 +2873,7 @@ export const usageServiceApi = {
     id: number
   ): Promise<AccountActionCandidateResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountActionCandidateResponse>(
+      const response = await usageAxios.post<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/enable`
@@ -2745,7 +2894,7 @@ export const usageServiceApi = {
     id: number
   ): Promise<AccountActionCandidateResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.delete<AccountActionCandidateResponse>(
+      const response = await usageAxios.delete<AccountActionCandidateResponse>(
         buildUrl(
           base,
           `/v0/management/account-action-candidates/${encodeURIComponent(String(id))}/auth-file`
@@ -2783,7 +2932,7 @@ export const usageServiceApi = {
         payload = { includeRuntimeModels: true };
       }
 
-      const response = await axios.post<ModelPriceSyncResponse>(
+      const response = await usageAxios.post<ModelPriceSyncResponse>(
         buildUrl(base, '/v0/management/model-prices/sync'),
         payload,
         {
@@ -2797,7 +2946,7 @@ export const usageServiceApi = {
 
   exportUsage: async (base: string, managementKey?: string): Promise<UsageExportResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<Blob>(buildUrl(base, '/v0/management/usage/export'), {
+      const response = await usageAxios.get<Blob>(buildUrl(base, '/v0/management/usage/export'), {
         timeout: USAGE_SERVICE_TRANSFER_TIMEOUT_MS,
         headers: authHeaders(managementKey),
         responseType: 'blob',
@@ -2816,7 +2965,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<UsageImportResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportResponse>(
+      const response = await usageAxios.post<UsageImportResponse>(
         buildUrl(base, '/v0/management/usage/import'),
         payload,
         {
@@ -2837,7 +2986,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportSession>(
+      const response = await usageAxios.post<UsageImportSession>(
         buildUrl(base, '/v0/management/usage/import-sessions'),
         {
           filename,
@@ -2861,7 +3010,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageImportSession>(
+      const response = await usageAxios.get<UsageImportSession>(
         buildUrl(base, `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2880,7 +3029,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageImportSessionList> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageImportSessionList>(
+      const response = await usageAxios.get<UsageImportSessionList>(
         buildUrl(base, '/v0/management/usage/import-sessions'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2906,7 +3055,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
     return withUsageServiceError(async () => {
-      const response = await axios.put<UsageImportSession>(
+      const response = await usageAxios.put<UsageImportSession>(
         buildUrl(
           base,
           `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}/chunk?offset=${offset}`
@@ -2932,7 +3081,7 @@ export const usageServiceApi = {
     signal?: AbortSignal
   ): Promise<UsageImportSession> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<UsageImportSession>(
+      const response = await usageAxios.post<UsageImportSession>(
         buildUrl(
           base,
           `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}/complete`
@@ -2954,7 +3103,7 @@ export const usageServiceApi = {
     managementKey?: string
   ): Promise<UsageImportSession> => {
     return withUsageServiceError(async () => {
-      const response = await axios.delete<UsageImportSession>(
+      const response = await usageAxios.delete<UsageImportSession>(
         buildUrl(base, `/v0/management/usage/import-sessions/${encodeURIComponent(sessionId)}`),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -2980,7 +3129,7 @@ export const dashboardApi = {
       if (params.topModels !== undefined) query.top_models = params.topModels;
       if (params.recentFailures !== undefined) query.recent_failures = params.recentFailures;
 
-      const response = await axios.get<DashboardSummaryResponse>(
+      const response = await usageAxios.get<DashboardSummaryResponse>(
         buildUrl(base, '/v0/management/dashboard/summary'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3001,7 +3150,7 @@ export const monitoringAnalyticsApi = {
     signal?: AbortSignal
   ): Promise<UsageHeaderSnapshotsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.get<UsageHeaderSnapshotsResponse>(
+      const response = await usageAxios.get<UsageHeaderSnapshotsResponse>(
         buildUrl(base, '/v0/management/monitoring/header-snapshots'),
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
@@ -3020,7 +3169,7 @@ export const monitoringAnalyticsApi = {
     signal?: AbortSignal
   ): Promise<MonitoringAccountHistoryResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAccountHistoryResponse>(
+      const response = await usageAxios.post<MonitoringAccountHistoryResponse>(
         buildUrl(base, '/v0/management/monitoring/account-history'),
         request,
         {
@@ -3039,7 +3188,7 @@ export const monitoringAnalyticsApi = {
     signal?: AbortSignal
   ): Promise<MonitoringAccountWindowUsageResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAccountWindowUsageResponse>(
+      const response = await usageAxios.post<MonitoringAccountWindowUsageResponse>(
         buildUrl(base, '/v0/management/monitoring/account-window-usage'),
         request,
         {
@@ -3058,7 +3207,7 @@ export const monitoringAnalyticsApi = {
     signal?: AbortSignal
   ): Promise<MonitoringAnalyticsResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<MonitoringAnalyticsResponse>(
+      const response = await usageAxios.post<MonitoringAnalyticsResponse>(
         buildUrl(base, '/v0/management/monitoring/analytics'),
         request,
         {
@@ -3080,7 +3229,7 @@ export const accountQuotaSnapshotApi = {
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotWriteResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountQuotaSnapshotWriteResponse>(
+      const response = await usageAxios.post<AccountQuotaSnapshotWriteResponse>(
         buildUrl(base, '/v0/management/quota-snapshots'),
         { entries },
         {
@@ -3100,7 +3249,7 @@ export const accountQuotaSnapshotApi = {
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
     return withUsageServiceError(async () => {
-      const response = await axios.post<AccountQuotaSnapshotQueryResponse>(
+      const response = await usageAxios.post<AccountQuotaSnapshotQueryResponse>(
         buildUrl(base, '/v0/management/quota-snapshots/query'),
         {
           accounts,

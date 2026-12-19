@@ -3,6 +3,7 @@ package collector
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -19,11 +20,18 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	identityusageports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityusage"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
+	usageeventrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
-	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -1114,6 +1122,378 @@ func TestManagerSkipsUsageControlPayloadsAndRefreshesSnapshots(t *testing.T) {
 	}
 }
 
+func TestManagerRetainsHTTPBatchAcrossSQLiteBusyAndReobserves(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	// An independent SQLite connection holds a real write lock. Keep it
+	// until the collector has observed a BUSY error, beyond busy_timeout.
+	lockDB, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	defer lockDB.Close()
+	lockConn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing connection: %v", err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing write lock: %v", err)
+	}
+	locked := true
+	release := func() {
+		if locked {
+			if _, err := lockConn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing write lock: %v", err)
+			}
+			locked = false
+		}
+	}
+	defer release()
+
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-busy","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}]`))
+			return
+		}
+		// Destructive POP: the first receipt is not replayed by the server.
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+
+	manager := NewManager(cfg, db)
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observations := make(chan observation, 1)
+	var disconnects atomic.Int64
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observations <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {
+		disconnects.Add(1)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer func() {
+		cancel()
+		release()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          upstream.URL,
+		ManagementKey:           "management-key",
+		CollectorMode:           "http",
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	})
+
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for manager.Status().PersistBusyRetries == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("collector did not observe SQLite write contention")
+		case <-ticker.C:
+		}
+	}
+	if n := pops.Load(); n != 1 {
+		t.Fatalf("POP count while original batch is uncommitted = %d, want 1", n)
+	}
+
+	select {
+	case observed := <-observations:
+		t.Fatalf("coverage observed before receipt was committed: %+v", observed)
+	default:
+	}
+
+	release()
+	deadline2 := time.NewTimer(10 * time.Second)
+	defer deadline2.Stop()
+	for manager.Status().TotalInserted != 1 || manager.Status().PendingItems != 0 {
+		select {
+		case <-deadline2.C:
+			t.Fatalf("original batch did not recover: %+v", manager.Status())
+		case <-ticker.C:
+		}
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 0 {
+		t.Fatalf("counts events=%d deadLetters=%d err=%v, want 1/0", events, deadLetters, err)
+	}
+	if manager.Status().LastPersistError != "" {
+		t.Fatal("persistence error did not clear after recovery")
+	}
+	select {
+	case observed := <-observations:
+		if observed.pops < 2 || !observed.event.InitialRunObserve || observed.event.ForceGapAdvance {
+			t.Fatalf("first observation must come from a fresh drain within the verified budget: %+v", observed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not establish fresh coverage after recovery")
+	}
+	if got := disconnects.Load(); got != 0 {
+		t.Fatalf("temporary local contention invented an unreplayed gap: %d", got)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-busy" {
+		t.Fatalf("unexpected recovered events: %#v, err=%v", rows, err)
+	}
+}
+
+func holdUsageWriter(t *testing.T, path string) func() {
+	t.Helper()
+	lockDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = lockDB.Close() })
+	conn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing writer: %v", err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing writer: %v", err)
+			}
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func waitPendingUsage(t *testing.T, manager *Manager, condition func(Status) bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition(manager.Status()) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pending usage condition timed out: %+v", manager.Status())
+}
+
+func TestManagerResumesPendingUsageBeforeRebindPOP(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+
+	var oldPops, newPops atomic.Int64
+	oldSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		if oldPops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"old-source","input_tokens":10},"not-json"]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer oldSource.Close()
+	newSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		newPops.Add(1)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer newSource.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer func() {
+		cancel()
+		release()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil && manager.Status().PendingItems == 0 {
+			t.Errorf("stop: %v", err)
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: oldSource.URL, ManagementKey: "old", CollectorMode: "http"})
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 2 && s.PersistBusyRetries > 0 })
+	// StopAndWait must not claim safe maintenance quiescence for an
+	// unresolved Manager-owned receipt even after the old run has exited.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	stopErr := manager.StopAndWait(stopCtx)
+	stopCancel()
+	if stopErr == nil || manager.Status().PendingItems != 2 {
+		t.Fatalf("stop falsely reported quiescence: %v, %+v", stopErr, manager.Status())
+	}
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: newSource.URL, ManagementKey: "new", CollectorMode: "http"})
+	time.Sleep(100 * time.Millisecond)
+	if got := newPops.Load(); got != 0 {
+		t.Fatalf("new source consumed with outstanding old receipt: %d", got)
+	}
+	if got := oldPops.Load(); got != 1 {
+		t.Fatalf("old source POP count=%d, want 1", got)
+	}
+	release()
+	waitPendingUsage(t, manager, func(s Status) bool {
+		return s.PendingItems == 0 && s.TotalInserted == 1 && s.DeadLetters == 1 && newPops.Load() > 0
+	})
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 1 {
+		t.Fatalf("counts=%d/%d err=%v, want 1/1", events, deadLetters, err)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "old-source" {
+		t.Fatalf("receipt source changed: %#v, %v", rows, err)
+	}
+}
+
+func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	done := make(chan struct{})
+	var processErr error
+	go func() {
+		defer close(done)
+		processErr = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		release()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistBusyRetries > 0 })
+	if got := manager.Status().DeadLetters; got != 0 {
+		t.Fatalf("dead letter counted before durable insert: %d", got)
+	}
+	release()
+	select {
+	case <-done:
+		if processErr != nil {
+			t.Fatal(processErr)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 0 || deadLetters != 1 || manager.Status().DeadLetters != 1 || manager.Status().PendingItems != 0 {
+		t.Fatalf("counts=%d/%d status=%+v err=%v", events, deadLetters, manager.Status(), err)
+	}
+}
+
+type uncertainDeadLetterWriter struct {
+	deadletterrepo.Repository
+	calls atomic.Int64
+}
+
+func (w *uncertainDeadLetterWriter) Insert(context.Context, string, string) error {
+	w.calls.Add(1)
+	return deadletterrepo.ErrCommitUncertain
+}
+
+func TestManagerDoesNotReplayUncertainDeadLetterCommit(t *testing.T) {
+	db := newTestStore(t)
+	writer := &uncertainDeadLetterWriter{Repository: db.DeadLetters}
+	db.DeadLetters = writer
+	manager := NewManager(testConfig(t, "http"), db)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistenceBlocked })
+	cancel()
+	<-done
+	if manager.Status().DeadLetters != 0 || writer.calls.Load() != 1 {
+		t.Fatalf("ambiguous commit falsely counted or retried: %+v", manager.Status())
+	}
+
+	replayCtx, replayCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer replayCancel()
+	if err := manager.resumePendingUsage(replayCtx); err == nil {
+		t.Fatal("ambiguous commit released without reconciliation")
+	}
+	if writer.calls.Load() != 1 || manager.Status().PendingItems != 1 {
+		t.Fatalf("ambiguous receipt was replayed or released: %+v", manager.Status())
+	}
+}
+
+func TestPersistenceStallUsesVerifiedBudgetAndSource(t *testing.T) {
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	ctx := context.Background()
+	var clock atomic.Int64
+	clock.Store(10_000)
+	manager.SetNowFunc(clock.Load)
+	cfg := RuntimeConfig{
+		RetentionBudgetMS:       1_000,
+		RetentionBudgetVerified: true,
+	}
+	obs := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.hadPollError || obs.unreplayedLoss || manager.Status().SourceContinuityRisk {
+		t.Fatalf("within verified budget falsely marked loss: %+v", obs)
+	}
+	clock.Store(11_000)
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+		t.Fatalf("over-budget stall did not latch risk: %+v", obs)
+	}
+
+	unknown := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, RuntimeConfig{}, unknown, 10_999)
+	if !unknown.unreplayedLoss {
+		t.Fatal("unverified retention was treated as proven continuity")
+	}
+	manager.mu.Lock()
+	manager.recoveredReceipt = receiptRecovery{sourceID: "old-source", transport: "http", receivedAtMS: 9_500}
+	manager.mu.Unlock()
+	old := manager.recoveredPollObservation(ctx, 0, cfg, "old-source")
+	other := manager.recoveredPollObservation(ctx, 0, cfg, "replacement-source")
+	if !old.hadPollError || !old.unreplayedLoss || other.hadPollError || other.unreplayedLoss {
+		t.Fatalf("source-specific recovery wrong: old=%+v other=%+v", old, other)
+	}
+}
+
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
@@ -1970,6 +2350,8 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 								}
 							case "PING":
 								_, _ = io.WriteString(conn, "+PONG\r\n")
+							case "LPOP", "RPOP":
+								_, _ = io.WriteString(conn, "*-1\r\n")
 							}
 						}
 					}
@@ -2022,8 +2404,8 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		mu.Lock()
 		first := observed[0]
 		mu.Unlock()
-		if first.Transport != "subscribe" || first.ObservedAtMS != 1_760_000_000_000 || first.RetainedQueue || !first.InitialRunObserve || first.ForceGapAdvance {
-			t.Fatalf("first subscribe observation = %+v, want subscribe/1760000000000/false/initial/no-gap", first)
+		if first.Transport != "subscribe" || first.ObservedAtMS != 1_760_000_000_000 || !first.RetainedQueue || !first.InitialRunObserve || first.ForceGapAdvance {
+			t.Fatalf("first subscribe observation = %+v, want subscribe/1760000000000/retained/initial/no-gap", first)
 		}
 
 		clockMS.Store(1_760_000_005_000)
@@ -2041,8 +2423,8 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		if disc != "subscribe" {
 			t.Fatalf("disconnect transport = %q, want subscribe", disc)
 		}
-		if second.Transport != "subscribe" || second.ObservedAtMS != 1_760_000_005_000 || second.RetainedQueue || !second.InitialRunObserve || !second.ForceGapAdvance {
-			t.Fatalf("reconnect subscribe observation = %+v, want subscribe/1760000005000/false/initial/force-gap", second)
+		if second.Transport != "subscribe" || second.ObservedAtMS != 1_760_000_005_000 || !second.RetainedQueue || !second.InitialRunObserve || !second.ForceGapAdvance {
+			t.Fatalf("reconnect subscribe observation = %+v, want subscribe/1760000005000/retained/initial/force-gap", second)
 		}
 	})
 
@@ -2296,15 +2678,15 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		}
 	})
 
-	t.Run("post-pop DB ingest failure emits unreplayed disconnect and ForceGapAdvance on next poll", func(t *testing.T) {
-		var poppedOnce atomic.Bool
+	t.Run("post-pop DB ingest failure retains receipt and blocks further POP", func(t *testing.T) {
+		var pops atomic.Int64
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/v0/management/usage-queue" {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if poppedOnce.CompareAndSwap(false, true) {
+			if pops.Add(1) == 1 {
 				_, _ = io.WriteString(w, `[{"timestamp":"2026-11-27T00:00:00Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"k","input_tokens":1,"output_tokens":1,"total_tokens":2}]`)
 				return
 			}
@@ -2316,55 +2698,77 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		cfg := testConfig(t, "http")
 		cfg.PollInterval = 15 * time.Millisecond
 		manager := NewManager(cfg, st)
+		manager.SetNowFunc(func() int64 { return 1_760_000_000_000 })
 
-		var clockMS atomic.Int64
-		clockMS.Store(1_760_000_000_000)
-		manager.SetNowFunc(clockMS.Load)
-
-		var mu sync.Mutex
-		var observed []ObservationEvent
-		var disconnects []string
+		var observations, disconnects atomic.Int64
 		manager.SetObservationCallbacks(
-			func(_ context.Context, ev ObservationEvent) error {
-				mu.Lock()
-				observed = append(observed, ev)
-				mu.Unlock()
+			func(_ context.Context, _ ObservationEvent) error {
+				observations.Add(1)
 				return nil
 			},
-			func(_ context.Context, _ uint64, transport string) {
-				mu.Lock()
-				disconnects = append(disconnects, transport)
-				mu.Unlock()
+			func(_ context.Context, _ uint64, _ string) {
+				disconnects.Add(1)
 			},
 		)
 
-		// Close underlying SQLite store so InsertEvents fails AFTER popping items from CPA.
+		// A closed SQLite store is a permanent failure for this Manager.
+		// Unlike the recoverable BUSY case, this receipt cannot be drained.
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		stopped := false
+		t.Cleanup(func() {
+			cancel()
+			if !stopped {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stopCancel()
+				_ = manager.StopAndWait(stopCtx)
+			}
+		})
 		manager.Start(ctx, RuntimeConfig{
-			CPAUpstreamURL: upstream.URL,
-			ManagementKey:  "management-key",
-			CollectorMode:  "http",
-			PollInterval:   15 * time.Millisecond,
+			CPAUpstreamURL:          upstream.URL,
+			ManagementKey:           "management-key",
+			CollectorMode:           "http",
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
 		})
-		t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
 
-		waitFor(t, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(disconnects) >= 1 && len(observed) >= 1
+		waitPendingUsage(t, manager, func(s Status) bool {
+			return s.PendingItems == 1 && s.PersistenceBlocked && s.LastPersistError != ""
 		})
-		mu.Lock()
-		disc := disconnects[0]
-		recovery := observed[len(observed)-1]
-		mu.Unlock()
-		if disc != "http" || !recovery.ForceGapAdvance {
-			t.Fatalf("post-pop DB ingest failure = disc:%q recovery:%+v, want http + ForceGapAdvance=true", disc, recovery)
+
+		assertRetained := func() {
+			t.Helper()
+			status := manager.Status()
+			if status.PendingItems != 1 || status.PendingBytes <= 0 || status.PendingSince == 0 ||
+				!status.PersistenceBlocked || status.LastPersistError == "" || status.TotalInserted != 0 {
+				t.Fatalf("unresolved receipt not retained: %+v", status)
+			}
+			if got := pops.Load(); got != 1 {
+				t.Fatalf("POP continued with an unresolved receipt: %d", got)
+			}
+			if got := observations.Load(); got != 0 {
+				t.Fatalf("coverage observed before persistence: %d", got)
+			}
+			if got := disconnects.Load(); got != 0 {
+				t.Fatalf("local persistence failure within verified budget reported an unreplayed gap: %d", got)
+			}
 		}
+		assertRetained()
+		// Observe several normal polling intervals without granting another POP.
+		time.Sleep(100 * time.Millisecond)
+		assertRetained()
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err == nil {
+			t.Fatal("stop falsely reported quiescence with an unresolved receipt")
+		}
+		stopped = true
+		assertRetained()
 	})
 }
 
@@ -2763,4 +3167,4728 @@ func TestVerifiedRetentionBudgetMSGuardsHugeRetentionOverflow(t *testing.T) {
 			t.Fatalf("VerifiedRetentionBudgetMS(%d) = %d, want %d", seconds, got, MaxRetainedQueueOutageMS)
 		}
 	}
+}
+
+func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5},{"model":`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runtime := RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key", CollectorMode: "http"}
+	runtime.RetentionBudgetMS = MaxRetainedQueueOutageMS
+	runtime.RetentionBudgetVerified = true
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observed := make(chan observation, 1)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observed <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {})
+	manager.Start(ctx, runtime)
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	select {
+	case got := <-observed:
+		if got.pops < 2 || !got.event.ForceGapAdvance || !got.event.HadPollError {
+			t.Fatalf("partial receipt must not prove coverage: %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("no recovery observation after partial receipt")
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}
+
+func TestManagerPersistsPartialRESPReceipt(t *testing.T) {
+	cfg := testConfig(t, "resp")
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	runtime := RuntimeConfig{CollectorMode: "resp"}
+	count := fmt.Sprint(manager.batchSize(runtime))
+	command := "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n" + fmt.Sprintf("$%d\r\n%s\r\n", len(count), count)
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-resp-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, len(command))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(buf) != command {
+			serverDone <- fmt.Errorf("unexpected POP command: %q", buf)
+			return
+		}
+		_, err = io.WriteString(conn, fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$10\r\npartial", len(payload), payload))
+		serverDone <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := resp.Dial("http://"+listener.Addr().String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	obs := &pollRunObservationState{}
+	err = manager.consumeRESP(ctx, runtime, client, "usage", "right", "test-source", 0, obs)
+	if !obs.unreplayedLoss {
+		t.Fatal("partial POP must not establish continuous coverage")
+	}
+	if !resp.IsUncertainPop(err) {
+		t.Fatalf("consume error=%v, want uncertain POP", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.RecentEvents(ctx, 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-resp-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}
+
+func TestPartialReceiptHandoffPreservesSourceUncertaintyWithinBudget(t *testing.T) {
+	for _, transport := range []string{"http", "resp"} {
+		t.Run(transport, func(t *testing.T) {
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, transport), db)
+			var clock atomic.Int64
+			clock.Store(10_000)
+			manager.SetNowFunc(clock.Load)
+			runtime := RuntimeConfig{RetentionBudgetMS: 1_000, RetentionBudgetVerified: true}
+			payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial-handoff","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := manager.processItemsForRunWithOutcome(ctx, runtime, []string{payload}, "old-source", transport, true, nil)
+			if !errors.Is(err, context.Canceled) || manager.Status().PendingItems != 1 {
+				t.Fatalf("receipt not retained on cancellation: err=%v status=%+v", err, manager.Status())
+			}
+			clock.Store(10_100)
+			resumeCtx, resumeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer resumeCancel()
+			if err := manager.resumePendingUsage(resumeCtx); err != nil {
+				t.Fatal(err)
+			}
+			other := manager.recoveredPollObservation(resumeCtx, 0, runtime, "replacement-source")
+			if other.hadPollError || other.unreplayedLoss {
+				t.Fatalf("unrelated source inherited uncertainty: %+v", other)
+			}
+			old := manager.recoveredPollObservation(resumeCtx, 0, runtime, "old-source")
+			if !old.hadPollError || !old.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+				t.Fatalf("partial receipt lost its uncertainty within verified budget: %+v", old)
+			}
+			rows, err := db.RecentEvents(resumeCtx, 10)
+			if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial-handoff" {
+				t.Fatalf("verified prefix not persisted exactly once: %#v err=%v", rows, err)
+			}
+		})
+	}
+}
+
+type scriptDeadLetterWriter struct {
+	deadletterrepo.Repository
+	mu              sync.Mutex
+	calls           int64
+	onCall          func(call int64, ctx context.Context, payload string, errText string) error
+	onExistsAfterID func(ctx context.Context, afterID int64, payload string, errText string) (bool, error)
+}
+
+func (w *scriptDeadLetterWriter) Insert(ctx context.Context, payload string, errText string) error {
+	w.mu.Lock()
+	w.calls++
+	call := w.calls
+	fn := w.onCall
+	w.mu.Unlock()
+	if fn != nil {
+		return fn(call, ctx, payload, errText)
+	}
+	return w.Repository.Insert(ctx, payload, errText)
+}
+
+func (w *scriptDeadLetterWriter) ExistsAfterID(ctx context.Context, afterID int64, payload string, errText string) (bool, error) {
+	w.mu.Lock()
+	fn := w.onExistsAfterID
+	w.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, afterID, payload, errText)
+	}
+	return w.Repository.ExistsAfterID(ctx, afterID, payload, errText)
+}
+
+func (w *scriptDeadLetterWriter) callCount() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.calls
+}
+
+func TestDeadLetterUncertainCommitReconcilesByIDWithoutFalseMatchAndSupportsExplicitReplay(t *testing.T) {
+	t.Run("same_ms_duplicate_does_not_false_match", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return baseRepo.Insert(ctx, payload, errText)
+				}
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		err := manager.processItems(ctx, RuntimeConfig{}, []string{"not-json", "not-json"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected second identical dead letter to stay blocked, got err=%v", err)
+		}
+		st := manager.Status()
+		if !st.PersistenceBlocked || st.DeadLetters != 1 || st.PendingItems != 2 || writer.callCount() != 2 {
+			t.Fatalf("second dead letter falsely matched earlier same-ms row: status=%+v calls=%d", st, writer.callCount())
+		}
+	})
+
+	t.Run("committed_behind_uncertain_error_reconciles_in_run", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if err := baseRepo.Insert(ctx, payload, errText); err != nil {
+					return err
+				}
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"}); err != nil {
+			t.Fatalf("expected committed dead letter to reconcile in-run, got err=%v", err)
+		}
+		st := manager.Status()
+		_, deadLetters, err := db.Counts(ctx)
+		if err != nil || deadLetters != 1 || st.DeadLetters != 1 || st.PendingItems != 0 || st.PersistenceBlocked || writer.callCount() != 1 {
+			t.Fatalf("unexpected reconciled state: db=%d status=%+v calls=%d err=%v", deadLetters, st, writer.callCount(), err)
+		}
+	})
+
+	t.Run("explicit_reconcile_recovers_rolled_back_item_non_destructively", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+		}()
+		waitFor(t, func() bool {
+			return manager.Status().PersistenceBlocked
+		})
+		probe, err := manager.ReconcileBlockedDeadLetter(ctx, false)
+		if err != nil || !probe.StillBlocked || probe.Reconciled || probe.Retried || writer.callCount() != 1 {
+			t.Fatalf("read-only probe should stay blocked without replay: probe=%+v calls=%d err=%v", probe, writer.callCount(), err)
+		}
+		retry, err := manager.ReconcileBlockedDeadLetter(ctx, true)
+		if err != nil || !retry.Retried || retry.StillBlocked {
+			t.Fatalf("explicit retry reconcile failed: retry=%+v err=%v", retry, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("processItems failed after explicit reconcile: %v", err)
+		}
+		st := manager.Status()
+		_, deadLetters, err := db.Counts(ctx)
+		if err != nil || deadLetters != 1 || st.DeadLetters != 1 || st.PendingItems != 0 || st.PersistenceBlocked || writer.callCount() != 2 {
+			t.Fatalf("unexpected state after explicit reconcile: db=%d status=%+v calls=%d err=%v", deadLetters, st, writer.callCount(), err)
+		}
+	})
+}
+
+func TestSubscribeQuiescesImmediatelyUnderTrialHoldWithoutStalling(t *testing.T) {
+	var connections atomic.Int64
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connections.Add(1)
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				for {
+					line, err := readRESPCommand(br)
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(line)
+					if len(parts) == 0 {
+						return
+					}
+					switch strings.ToUpper(parts[0]) {
+					case "AUTH":
+						_, _ = c.Write([]byte("+OK\r\n"))
+					case "SUBSCRIBE":
+						ch := "usage_queue"
+						if len(parts) > 1 {
+							ch = parts[1]
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+						// Keep connection idle until client closes on TrialHold / Stop.
+						buf := make([]byte, 16)
+						for {
+							if _, rerr := c.Read(buf); rerr != nil {
+								return
+							}
+						}
+					case "PING":
+						_, _ = c.Write([]byte("+PONG\r\n"))
+					case "LPOP", "RPOP":
+						_, _ = c.Write([]byte("*-1\r\n"))
+					default:
+						_, _ = c.Write([]byte("-ERR unknown command\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	cfg := testConfig(t, "subscribe")
+	cfg.PollInterval = 20 * time.Millisecond
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+
+	var obsMu sync.Mutex
+	var observed []ObservationEvent
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		obsMu.Lock()
+		observed = append(observed, ev)
+		obsMu.Unlock()
+		return nil
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL: "http://" + ln.Addr().String(),
+		ManagementKey:  "secret",
+		CollectorMode:  "subscribe",
+		Queue:          "usage_queue",
+		PollInterval:   20 * time.Millisecond,
+	})
+	defer func() {
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	waitFor(t, func() bool {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		return len(observed) >= 1
+	})
+
+	middleware.EngageProcessTrialHold()
+	defer middleware.ReleaseProcessTrialHold()
+
+	quiesceCtx, quiesceCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer quiesceCancel()
+	start := time.Now()
+	if err := manager.QuiesceForTrialHold(quiesceCtx); err != nil {
+		t.Fatalf("QuiesceForTrialHold stalled under idle subscribe: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("QuiesceForTrialHold took too long (%v) under subscribe", elapsed)
+	}
+
+	middleware.ReleaseProcessTrialHold()
+	waitFor(t, func() bool {
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		return len(observed) >= 2 && observed[len(observed)-1].ForceGapAdvance
+	})
+}
+
+func TestQuiesceForTrialHoldWaitsForPostPollObservationCallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 20 * time.Millisecond
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+
+	enteredObserve := make(chan struct{})
+	allowObserve := make(chan struct{})
+	var once sync.Once
+	manager.SetObservationCallbacks(func(_ context.Context, _ ObservationEvent) error {
+		once.Do(func() {
+			close(enteredObserve)
+			<-allowObserve
+		})
+		return nil
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL: srv.URL,
+		ManagementKey:  "secret",
+		CollectorMode:  "http",
+		BatchSize:      10,
+		PollInterval:   20 * time.Millisecond,
+	})
+	defer func() {
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	select {
+	case <-enteredObserve:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onObserved")
+	}
+
+	middleware.EngageProcessTrialHold()
+	defer middleware.ReleaseProcessTrialHold()
+
+	quiesced := make(chan error, 1)
+	go func() {
+		qctx, qcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer qcancel()
+		quiesced <- manager.QuiesceForTrialHold(qctx)
+	}()
+
+	select {
+	case err := <-quiesced:
+		t.Fatalf("QuiesceForTrialHold returned early while post-poll observation callback still running: %v", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(allowObserve)
+	select {
+	case err := <-quiesced:
+		if err != nil {
+			t.Fatalf("QuiesceForTrialHold failed after observation finished: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("QuiesceForTrialHold did not return after observation callback finished")
+	}
+}
+
+func TestZeroPrefixUncertainPopAndStopAndWaitFlushPreserveSameSourceUncertainty(t *testing.T) {
+	t.Run("zero_prefix_uncertain_pop_survives_restart_same_source_only", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer not hijackable")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		cfg := testConfig(t, "http")
+		cfg.PollInterval = 20 * time.Millisecond
+		db := newTestStore(t)
+		manager := NewManager(cfg, db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			PollInterval:            20 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, cfg.Queue)
+		client := httpqueue.New(srv.URL, "secret")
+		obs := &pollRunObservationState{}
+		err := manager.consumeHTTP(context.Background(), runtimeCfg, client, sourceID, 1, obs)
+		if !httpqueue.IsUncertainPop(err) {
+			t.Fatalf("expected uncertain POP error on dropped response, got %v", err)
+		}
+		other := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, "replacement-source")
+		if other.hadPollError || other.unreplayedLoss {
+			t.Fatalf("replacement source should not inherit zero-prefix uncertain POP: %+v", other)
+		}
+		same := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+		if !same.hadPollError || !same.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("same source lost zero-prefix uncertain POP across restart: obs=%+v status=%+v", same, manager.Status())
+		}
+	})
+
+	t.Run("stop_and_wait_flush_preserves_recovered_receipt_on_restart", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		cfg := testConfig(t, "http")
+		cfg.PollInterval = 20 * time.Millisecond
+		db := newTestStore(t)
+		manager := NewManager(cfg, db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			PollInterval:            20 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, cfg.Queue)
+		payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-stop-flush","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := manager.processItemsForRunWithOutcome(cancelledCtx, runtimeCfg, []string{payload}, sourceID, "http", true, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected retained receipt on canceled ctx, got %v", err)
+		}
+		if err := manager.StopAndWait(context.Background()); err != nil {
+			t.Fatalf("StopAndWait flush failed: %v", err)
+		}
+		if manager.Status().PendingItems != 0 {
+			t.Fatalf("expected pending items flushed by StopAndWait: %+v", manager.Status())
+		}
+
+		var obsMu sync.Mutex
+		var observed []ObservationEvent
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			obsMu.Lock()
+			observed = append(observed, ev)
+			obsMu.Unlock()
+			return nil
+		}, nil)
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		defer runCancel()
+		manager.Start(runCtx, runtimeCfg)
+		defer func() {
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		waitFor(t, func() bool {
+			obsMu.Lock()
+			defer obsMu.Unlock()
+			return len(observed) >= 1
+		})
+		obsMu.Lock()
+		first := observed[0]
+		obsMu.Unlock()
+		if !first.ForceGapAdvance {
+			t.Fatalf("restarted same-source run dropped recoveredReceipt flushed by StopAndWait: %+v", first)
+		}
+	})
+}
+
+func TestEnsureReceiptCapacityBlocksPopWhilePendingReceiptExists(t *testing.T) {
+	var pops atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pops.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(t, "http")
+	db := newTestStore(t)
+	writer := &scriptDeadLetterWriter{
+		Repository: db.DeadLetters,
+		onCall: func(int64, context.Context, string, string) error {
+			return deadletterrepo.ErrCommitUncertain
+		},
+	}
+	db.DeadLetters = writer
+	manager := NewManager(cfg, db)
+
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer seedCancel()
+	_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+	if !manager.hasPendingUsage() {
+		t.Fatalf("expected pending receipt retained")
+	}
+
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer pollCancel()
+	client := httpqueue.New(srv.URL, "secret")
+	err := manager.consumeHTTP(pollCtx, RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "secret", BatchSize: 10}, client, "src-cap", 1, &pollRunObservationState{})
+	if err == nil {
+		t.Fatal("expected consumeHTTP to fail closed while pending receipt is blocked")
+	}
+	if pops.Load() != 0 {
+		t.Fatalf("consuming POP executed despite occupied pending receipt capacity: pops=%d", pops.Load())
+	}
+}
+
+type collectorTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn collectorTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatchesAndStopFlush(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(10_000)
+
+	type pollStep struct {
+		nextNowMS int64 // clock value for the FOLLOWING poll's popStartedAtMS
+		dialErr   bool
+		body      string
+	}
+	eventJSON := func(id int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-05-06T00:00:%02dZ","model":"m-%d","endpoint":"POST /v1/chat/completions","input_tokens":1,"output_tokens":1}`, id, id)
+	}
+	// Note: consumeHTTP captures popStartedAtMS BEFORE client.Pop, so step i runs
+	// with the clock set by step i-1 (initial clock = 10_000).
+	steps := []pollStep{
+		{nextNowMS: 10_500, dialErr: true},                                       // 1 @ 10_000: pre-pop transient error -> sets HadPollError
+		{nextNowMS: 11_500, body: `[]`},                                          // 2 @ 10_500: recovery -> persists obs #0 (HadPollError=true, ForceGapAdvance=false)
+		{nextNowMS: 12_500, body: `[]`},                                          // 3 @ 11_500: < 11.25s heartbeat -> must NOT persist
+		{nextNowMS: 22_000, body: `[]`},                                          // 4 @ 12_500: < 11.25s heartbeat -> must NOT persist
+		{nextNowMS: 35_000, body: `[` + eventJSON(1) + `,` + eventJSON(2) + `]`}, // 5 @ 22_000: full batch (>= batchSize=2, >= 11.25s) -> persists heartbeat #1
+		{nextNowMS: 50_000, body: `[` + eventJSON(3) + `,` + eventJSON(4) + `]`}, // 6 @ 35_000: full batch -> persists heartbeat #2
+		{nextNowMS: 65_000, body: `[` + eventJSON(5) + `,` + eventJSON(6) + `]`}, // 7 @ 50_000: full batch -> persists heartbeat #3
+		{nextNowMS: 67_000, body: `[` + eventJSON(7) + `,` + eventJSON(8) + `]`}, // 8 @ 65_000: full batch (>54.5s total > 45s budget, no false gap!) -> persists heartbeat #4
+		{nextNowMS: 68_000, body: `[]`},                                          // 9 @ 67_000: < 11.25s after 65_000 -> advances lastHealthyPollMS=67_000 without persisting
+	}
+
+	var stepIdx atomic.Int32
+	finalPollServed := make(chan struct{})
+	var doneOnce sync.Once
+	httpClient := &http.Client{
+		Transport: collectorTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			idx := int(stepIdx.Add(1)) - 1
+			if idx >= len(steps) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			st := steps[idx]
+			clock.Store(st.nextNowMS)
+			if idx == len(steps)-1 {
+				doneOnce.Do(func() { close(finalPollServed) })
+			}
+			if st.dialErr {
+				return nil, errors.New("transient pre-pop dial error")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(st.body)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 250 * time.Millisecond
+	cfg.BatchSize = 2
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	manager.SetHTTPClient(httpClient)
+	manager.SetNowFunc(clock.Load)
+
+	var obsMu sync.Mutex
+	var observed []ObservationEvent
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		obsMu.Lock()
+		observed = append(observed, ev)
+		obsMu.Unlock()
+		return nil
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          "http://cpa.local",
+		ManagementKey:           "secret",
+		CollectorMode:           "http",
+		BatchSize:               2,
+		PollInterval:            250 * time.Millisecond,
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	})
+
+	select {
+	case <-finalPollServed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for poll steps to complete (reached %d/%d)", stepIdx.Load(), len(steps))
+	}
+	// Wait briefly for step 9's recordRetainedPollSuccess to finish and enter the 250ms idle ticker wait.
+	time.Sleep(50 * time.Millisecond)
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopCancel()
+	if err := manager.StopAndWait(stopCtx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+
+	obsMu.Lock()
+	got := append([]ObservationEvent(nil), observed...)
+	obsMu.Unlock()
+
+	// Expected persisted observations:
+	// 0: recovery at 10_500 (HadPollError=true, ForceGapAdvance=false)
+	// 1..4: full-batch heartbeats at 22_000, 35_000, 50_000, 65_000 (HadPollError=false, ForceGapAdvance=false)
+	// 5: flushRetainedStop at 67_000 (HadPollError=false, ForceGapAdvance=false)
+	// Crucially: steps 3 (11_500) and 4 (12_500) MUST NOT have persisted!
+	wantTimes := []int64{10_500, 22_000, 35_000, 50_000, 65_000, 67_000}
+	if len(got) != len(wantTimes) {
+		t.Fatalf("observed count = %d, want %d; events=%+v", len(got), len(wantTimes), got)
+	}
+	for i, wantMS := range wantTimes {
+		if got[i].ObservedAtMS != wantMS {
+			t.Fatalf("observed[%d].ObservedAtMS = %d, want %d (all=%+v)", i, got[i].ObservedAtMS, wantMS, got)
+		}
+		if got[i].ForceGapAdvance {
+			t.Fatalf("observed[%d] unexpectedly set ForceGapAdvance=true: %+v", i, got[i])
+		}
+		wantHadErr := i == 0
+		if got[i].HadPollError != wantHadErr {
+			t.Fatalf("observed[%d].HadPollError = %v, want %v", i, got[i].HadPollError, wantHadErr)
+		}
+	}
+}
+
+func TestRunRESPDialFailureRespectsTrialHoldAndFencesDisconnectCallback(t *testing.T) {
+	t.Run("trial_hold_active_skips_dial_and_error_callbacks", func(t *testing.T) {
+		middleware.ReleaseProcessTrialHold()
+		t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+		var dials atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				dials.Add(1)
+				_ = c.Close()
+			}
+		}()
+
+		middleware.EngageProcessTrialHold()
+		db := newTestStore(t)
+		cfg := testConfig(t, "resp")
+		manager := NewManager(cfg, db)
+		var firstPollErrs atomic.Int32
+		var disconnects atomic.Int32
+		manager.SetFirstPollErrorHandler(func(context.Context, uint64, string, error) {
+			firstPollErrs.Add(1)
+		})
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			disconnects.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          "http://" + ln.Addr().String(),
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			RetentionBudgetMS:       0,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			middleware.ReleaseProcessTrialHold()
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		time.Sleep(150 * time.Millisecond)
+		if dials.Load() != 0 || firstPollErrs.Load() != 0 || disconnects.Load() != 0 {
+			t.Fatalf("runRESP acted during trial hold: dials=%d firstPollErrs=%d disconnects=%d", dials.Load(), firstPollErrs.Load(), disconnects.Load())
+		}
+		qctx, qcancel := context.WithTimeout(context.Background(), time.Second)
+		defer qcancel()
+		if err := manager.QuiesceForTrialHold(qctx); err != nil {
+			t.Fatalf("QuiesceForTrialHold failed during trial hold: %v", err)
+		}
+
+		middleware.ReleaseProcessTrialHold()
+		waitFor(t, func() bool {
+			return dials.Load() >= 1 && firstPollErrs.Load() >= 1
+		})
+	})
+
+	t.Run("quiesce_waits_for_inflight_resp_dial_failure_disconnect_callback", func(t *testing.T) {
+		middleware.ReleaseProcessTrialHold()
+		t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+		// Grab and close a port so resp.DialContext fails immediately with connection refused.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		db := newTestStore(t)
+		cfg := testConfig(t, "resp")
+		manager := NewManager(cfg, db)
+		enteredDisconnect := make(chan struct{})
+		allowDisconnect := make(chan struct{})
+		var once sync.Once
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			once.Do(func() {
+				close(enteredDisconnect)
+				<-allowDisconnect
+			})
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          "http://" + closedAddr,
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			RetentionBudgetMS:       0,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			select {
+			case <-allowDisconnect:
+			default:
+				close(allowDisconnect)
+			}
+			middleware.ReleaseProcessTrialHold()
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		select {
+		case <-enteredDisconnect:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RESP dial failure disconnect callback")
+		}
+
+		middleware.EngageProcessTrialHold()
+		quiesced := make(chan error, 1)
+		go func() {
+			qctx, qcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer qcancel()
+			quiesced <- manager.QuiesceForTrialHold(qctx)
+		}()
+
+		select {
+		case err := <-quiesced:
+			t.Fatalf("QuiesceForTrialHold returned early while RESP dial-failure disconnect callback was running: %v", err)
+		case <-time.After(120 * time.Millisecond):
+		}
+
+		close(allowDisconnect)
+		select {
+		case err := <-quiesced:
+			if err != nil {
+				t.Fatalf("QuiesceForTrialHold failed after callback released: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("QuiesceForTrialHold did not finish after RESP disconnect callback released")
+		}
+	})
+}
+
+func TestReconcileBlockedDeadLetterWhileStoppedAndNonBlockedNoSpin(t *testing.T) {
+	t.Run("stopped_exists_true_clears_pending_and_unblocks_quiesce", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+		if !manager.hasPendingUsage() || !manager.Status().PersistenceBlocked {
+			t.Fatalf("expected stopped blocked pending receipt: hasPending=%v status=%+v", manager.hasPendingUsage(), manager.Status())
+		}
+		if err := manager.QuiesceForTrialHold(context.Background()); err == nil {
+			t.Fatal("expected QuiesceForTrialHold to fail while blocked pending receipt exists")
+		}
+
+		// Simulate the row having actually committed behind the uncertain error.
+		_, parseErr := usage.NormalizeRaw([]byte("not-json"))
+		if err := baseRepo.Insert(context.Background(), "not-json", parseErr.Error()); err != nil {
+			t.Fatalf("insert committed dead letter: %v", err)
+		}
+
+		outcome, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+		if err != nil || !outcome.Reconciled || outcome.StillBlocked || outcome.Retried {
+			t.Fatalf("stopped reconcile exists=true: outcome=%+v err=%v", outcome, err)
+		}
+		st := manager.Status()
+		if manager.hasPendingUsage() || st.PendingItems != 0 || st.PersistenceBlocked || st.DeadLetters != 1 {
+			t.Fatalf("expected cleared pending state after stopped reconcile: hasPending=%v status=%+v", manager.hasPendingUsage(), st)
+		}
+		if err := manager.QuiesceForTrialHold(context.Background()); err != nil {
+			t.Fatalf("QuiesceForTrialHold should unblock after stopped reconcile: %v", err)
+		}
+	})
+
+	t.Run("stopped_allow_replay_persists_dead_letter_and_reports_reblock_without_hanging", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call <= 2 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+
+		probe, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+		if err != nil || !probe.StillBlocked || probe.Reconciled || probe.Retried || writer.callCount() != 1 {
+			t.Fatalf("read-only probe while stopped: probe=%+v calls=%d err=%v", probe, writer.callCount(), err)
+		}
+
+		// First replay hits ErrCommitUncertain again: must return promptly with StillBlocked=true and error.
+		reblockCtx, reblockCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer reblockCancel()
+		reblock, err := manager.ReconcileBlockedDeadLetter(reblockCtx, true)
+		if !errors.Is(err, deadletterrepo.ErrCommitUncertain) || !reblock.Retried || !reblock.StillBlocked || writer.callCount() != 2 {
+			t.Fatalf("reblocked replay: outcome=%+v calls=%d err=%v", reblock, writer.callCount(), err)
+		}
+		if !manager.Status().PersistenceBlocked || !manager.hasPendingUsage() {
+			t.Fatalf("expected still blocked after reblocked replay: status=%+v hasPending=%v", manager.Status(), manager.hasPendingUsage())
+		}
+
+		// Second replay succeeds and persists the dead letter to SQLite.
+		retry, err := manager.ReconcileBlockedDeadLetter(context.Background(), true)
+		if err != nil || !retry.Retried || retry.StillBlocked || writer.callCount() != 3 {
+			t.Fatalf("successful replay while stopped: outcome=%+v calls=%d err=%v", retry, writer.callCount(), err)
+		}
+		st := manager.Status()
+		_, deadLetters, err := db.Counts(context.Background())
+		if err != nil || deadLetters != 1 || st.DeadLetters != 1 || st.PendingItems != 0 || st.PersistenceBlocked || manager.hasPendingUsage() {
+			t.Fatalf("unexpected state after stopped replay: db=%d status=%+v hasPending=%v err=%v", deadLetters, st, manager.hasPendingUsage(), err)
+		}
+	})
+
+	t.Run("non_blocked_persist_does_not_spin_until_ctx_expires", func(t *testing.T) {
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "http"), db)
+		manager.pendingMu.Lock()
+		defer manager.pendingMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		outcome, err := manager.ReconcileBlockedDeadLetter(ctx, false)
+		elapsed := time.Since(start)
+		if err != nil || outcome != (DeadLetterReconciliation{}) {
+			t.Fatalf("non-blocked reconcile = %+v err=%v, want empty outcome and nil error", outcome, err)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("ReconcileBlockedDeadLetter spun for %v on non-blocked pendingMu holder", elapsed)
+		}
+	})
+
+	t.Run("concurrent_stopped_reconcile_waits_for_pending_lock", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var probeCalls atomic.Int32
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+		if !manager.hasPendingUsage() || !manager.Status().PersistenceBlocked {
+			t.Fatalf("expected stopped blocked pending receipt: hasPending=%v status=%+v", manager.hasPendingUsage(), manager.Status())
+		}
+
+		writer.mu.Lock()
+		writer.onExistsAfterID = func(ctx context.Context, afterID int64, payload string, errText string) (bool, error) {
+			if probeCalls.Add(1) == 1 {
+				close(probeEntered)
+				select {
+				case <-releaseProbe:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			}
+			return baseRepo.ExistsAfterID(ctx, afterID, payload, errText)
+		}
+		writer.mu.Unlock()
+
+		type reconcileRes struct {
+			outcome DeadLetterReconciliation
+			err     error
+		}
+		callerARes := make(chan reconcileRes, 1)
+		go func() {
+			out, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+			callerARes <- reconcileRes{outcome: out, err: err}
+		}()
+		select {
+		case <-probeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for caller A to enter probeDeadLetterCommitted")
+		}
+
+		callerBRes := make(chan reconcileRes, 1)
+		go func() {
+			out, err := manager.ReconcileBlockedDeadLetter(context.Background(), true)
+			callerBRes <- reconcileRes{outcome: out, err: err}
+		}()
+		select {
+		case res := <-callerBRes:
+			close(releaseProbe)
+			t.Fatalf("caller B returned prematurely while caller A held pendingMu: outcome=%+v err=%v", res.outcome, res.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseProbe)
+		resA := <-callerARes
+		if resA.err != nil || !resA.outcome.StillBlocked || resA.outcome.Reconciled || resA.outcome.Retried {
+			t.Fatalf("caller A probe while stopped: outcome=%+v err=%v", resA.outcome, resA.err)
+		}
+		select {
+		case resB := <-callerBRes:
+			if resB.err != nil || !resB.outcome.Retried || resB.outcome.StillBlocked {
+				t.Fatalf("caller B replay after caller A released pendingMu: outcome=%+v err=%v", resB.outcome, resB.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for caller B to complete replay")
+		}
+		_, deadLetters, err := db.Counts(context.Background())
+		if err != nil || deadLetters != 1 || manager.hasPendingUsage() || manager.Status().PersistenceBlocked {
+			t.Fatalf("expected persisted dead letter and cleared state: db=%d hasPending=%v status=%+v err=%v", deadLetters, manager.hasPendingUsage(), manager.Status(), err)
+		}
+	})
+}
+
+func TestConsumeSubscribeMidFrameTimeoutPoisonsAndForcesReconnectWithoutPing(t *testing.T) {
+	var connections atomic.Int32
+	var pingOnFirstConn atomic.Bool
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"sub-reconnected","endpoint":"POST /v1/chat/completions","input_tokens":5,"output_tokens":3}`
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connNum := connections.Add(1)
+			go func(c net.Conn, num int32) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				for {
+					line, err := readRESPCommand(br)
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(line)
+					if len(parts) == 0 {
+						return
+					}
+					switch strings.ToUpper(parts[0]) {
+					case "AUTH":
+						_, _ = c.Write([]byte("+OK\r\n"))
+					case "SUBSCRIBE":
+						ch := "usage_queue"
+						if len(parts) > 1 {
+							ch = parts[1]
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+						if num == 1 {
+							// Write partial RESP frame and stall past the read window.
+							_, _ = c.Write([]byte("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$40\r\n{\"partial\""))
+							// Observe if client wrongly sends PING on the desynchronized stream.
+							buf := make([]byte, 64)
+							for {
+								n, rerr := c.Read(buf)
+								if n > 0 && strings.Contains(strings.ToUpper(string(buf[:n])), "PING") {
+									pingOnFirstConn.Store(true)
+								}
+								if rerr != nil {
+									return
+								}
+							}
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
+						buf := make([]byte, 16)
+						for {
+							if _, rerr := c.Read(buf); rerr != nil {
+								return
+							}
+						}
+					case "PING":
+						_, _ = c.Write([]byte("+PONG\r\n"))
+					case "LPOP", "RPOP":
+						_, _ = c.Write([]byte("*-1\r\n"))
+					default:
+						_, _ = c.Write([]byte("-ERR unknown command\r\n"))
+					}
+				}
+			}(conn, connNum)
+		}
+	}()
+
+	cfg := testConfig(t, "subscribe")
+	cfg.PollInterval = 40 * time.Millisecond
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	// Keep needsRunningProof true so consumeSubscribe uses PollInterval as its read window.
+	manager.SetRunningRunHandler(func(context.Context, uint64, RuntimeConfig) bool { return false })
+	var disconnects atomic.Int32
+	manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+		disconnects.Add(1)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL: "http://" + ln.Addr().String(),
+		ManagementKey:  "secret",
+		CollectorMode:  "subscribe",
+		Queue:          "usage_queue",
+		PollInterval:   40 * time.Millisecond,
+	})
+	defer func() {
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	waitFor(t, func() bool {
+		events, _, err := db.Counts(context.Background())
+		return err == nil && events == 1
+	})
+	if pingOnFirstConn.Load() {
+		t.Fatal("consumeSubscribe sent PING on a poisoned mid-frame timeout stream")
+	}
+	if connections.Load() < 2 || disconnects.Load() < 1 {
+		t.Fatalf("expected reconnect and disconnect notification after mid-frame timeout: conns=%d disconnects=%d", connections.Load(), disconnects.Load())
+	}
+}
+
+func TestPartialPrefixUncertainPopPreservesRecoveredReceiptAcrossRestart(t *testing.T) {
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial-restart","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+
+	t.Run("http", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[` + payload + `,{"model":"truncated`))
+		}))
+		defer srv.Close()
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "http"), db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, "")
+		client := httpqueue.New(srv.URL, "secret")
+		obs := &pollRunObservationState{}
+		err := manager.consumeHTTP(context.Background(), runtimeCfg, client, sourceID, 1, obs)
+		if !httpqueue.IsUncertainPop(err) {
+			t.Fatalf("expected uncertain POP error, got %v", err)
+		}
+		if manager.Status().PendingItems != 0 {
+			t.Fatalf("expected partial prefix persisted cleanly, status=%+v", manager.Status())
+		}
+		events, _, err := db.Counts(context.Background())
+		if err != nil || events != 1 {
+			t.Fatalf("expected 1 persisted prefix event, got %d err=%v", events, err)
+		}
+		other := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, "different-source")
+		if other.unreplayedLoss || other.hadPollError {
+			t.Fatalf("unrelated source inherited partial-prefix uncertainty: %+v", other)
+		}
+		same := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+		if !same.unreplayedLoss || !same.hadPollError || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("same source lost partial-prefix uncertainty across restart: obs=%+v status=%+v", same, manager.Status())
+		}
+	})
+
+	t.Run("resp", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			br := bufio.NewReader(conn)
+			_, _ = readRESPCommand(br)
+			_, _ = fmt.Fprintf(conn, "*2\r\n$%d\r\n%s\r\n$10\r\npartial", len(payload), payload)
+		}()
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "resp"), db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          "http://" + ln.Addr().String(),
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			BatchSize:               10,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("resp", runtimeCfg, "usage")
+		client, err := resp.Dial("http://"+ln.Addr().String(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		obs := &pollRunObservationState{}
+		err = manager.consumeRESP(context.Background(), runtimeCfg, client, "usage", "right", sourceID, 1, obs)
+		if !resp.IsUncertainPop(err) {
+			t.Fatalf("expected uncertain RESP POP error, got %v", err)
+		}
+		if manager.Status().PendingItems != 0 {
+			t.Fatalf("expected RESP partial prefix persisted cleanly, status=%+v", manager.Status())
+		}
+		same := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+		if !same.unreplayedLoss || !same.hadPollError || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("same RESP source lost partial-prefix uncertainty across restart: obs=%+v status=%+v", same, manager.Status())
+		}
+	})
+}
+
+func TestBlockedDeadLetterInvokesOnBusyAndPreservesPersistenceBlockedOnCancel(t *testing.T) {
+	t.Run("blocked_dead_letter_triggers_onBusy_and_fresh_drain_recovery", func(t *testing.T) {
+		var clock atomic.Int64
+		clock.Store(10_000)
+		var pops atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if pops.Add(1) == 1 {
+				_, _ = w.Write([]byte(`["not-json"]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+
+		cfg := testConfig(t, "http")
+		cfg.PollInterval = 15 * time.Millisecond
+		manager := NewManager(cfg, db)
+		manager.SetNowFunc(clock.Load)
+
+		var obsMu sync.Mutex
+		var observed []ObservationEvent
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			obsMu.Lock()
+			observed = append(observed, ev)
+			obsMu.Unlock()
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       1_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		waitFor(t, func() bool {
+			return manager.Status().PersistenceBlocked
+		})
+		// Advance clock past 1s budget while blocked, then reconcile with replay.
+		clock.Store(20_000)
+		retry, err := manager.ReconcileBlockedDeadLetter(ctx, true)
+		if err != nil || !retry.Retried || retry.StillBlocked {
+			t.Fatalf("ReconcileBlockedDeadLetter: %+v err=%v", retry, err)
+		}
+
+		waitFor(t, func() bool {
+			obsMu.Lock()
+			defer obsMu.Unlock()
+			return len(observed) >= 1
+		})
+		obsMu.Lock()
+		first := observed[0]
+		obsMu.Unlock()
+		if first.ObservedAtMS != 20_000 || !first.ForceGapAdvance || !first.HadPollError {
+			t.Fatalf("blocked dead letter recovery reused stale poll timestamp or missed onBusy recovery: %+v", first)
+		}
+	})
+
+	t.Run("cancelled_dead_letter_uncertain_keeps_persistence_blocked_true", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		ctx, cancel := context.WithCancel(context.Background())
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, _ context.Context, _ string, _ string) error {
+				cancel()
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+		err := manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+		if err == nil {
+			t.Fatal("expected cancellation error on dead-letter uncertain commit")
+		}
+		st := manager.Status()
+		if !st.PersistenceBlocked || !strings.Contains(st.LastPersistError, "reconciliation") {
+			t.Fatalf("expected PersistenceBlocked=true after cancellation during deadLetterUncertain: %+v", st)
+		}
+	})
+}
+
+func TestSupersededOrStoppedNotifyObservedDoesNotClearActiveRecoveredReceipt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	db := newTestStore(t)
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 15 * time.Millisecond
+	manager := NewManager(cfg, db)
+
+	runtimeCfg := RuntimeConfig{
+		CPAUpstreamURL:          srv.URL,
+		ManagementKey:           "secret",
+		CollectorMode:           "http",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	}
+	sourceID := ComputeSourceID("http", runtimeCfg, "")
+
+	enteredRun1Obs := make(chan struct{})
+	allowRun1Obs := make(chan struct{})
+	var run1Once sync.Once
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		if ev.RunID == 1 {
+			run1Once.Do(func() {
+				close(enteredRun1Obs)
+				<-allowRun1Obs
+			})
+		}
+		return nil
+	}, nil)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	manager.Start(ctx1, runtimeCfg)
+	defer func() {
+		select {
+		case <-allowRun1Obs:
+		default:
+			close(allowRun1Obs)
+		}
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	select {
+	case <-enteredRun1Obs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for run 1 onObserved")
+	}
+
+	// Supersede run 1 with a stopped state + recovered receipt, then release run 1's callback.
+	manager.Stop()
+	manager.recordUncertainPop(sourceID, "http", 10_000)
+	close(allowRun1Obs)
+
+	// Also simulate a late superseded run calling recordRetainedPollSuccess directly.
+	staleObs := &pollRunObservationState{}
+	manager.recordRetainedPollSuccess(ctx1, 1, "http", runtimeCfg, sourceID, staleObs, 11_000, 0, false)
+
+	// The recovered receipt must still be intact for the next active run!
+	recovered := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+	if !recovered.unreplayedLoss || !recovered.hadPollError {
+		t.Fatalf("superseded/stopped notifyObserved cleared recoveredReceipt: %+v", recovered)
+	}
+}
+
+type raceSafeUsageHandler struct {
+	mu     sync.Mutex
+	events []usage.Event
+}
+
+func (h *raceSafeUsageHandler) HandleUsageEvents(_ context.Context, _ RuntimeConfig, events []usage.Event) {
+	h.mu.Lock()
+	h.events = append(h.events, events...)
+	h.mu.Unlock()
+}
+
+func (h *raceSafeUsageHandler) Count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.events)
+}
+
+func (h *raceSafeUsageHandler) RequestIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ids := make([]string, 0, len(h.events))
+	for _, ev := range h.events {
+		ids = append(ids, ev.RequestID)
+	}
+	return ids
+}
+
+func TestSubscribeFirstSubscribesThenDrainsBacklogOnSecondConnBeforeNotifyObserved(t *testing.T) {
+	srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
+		ExpectedKey: "secret",
+	})
+	ev1 := `{"request_id":"sub-drain-1","timestamp":"2026-05-06T00:00:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":10,"output_tokens":5}`
+	ev2 := `{"request_id":"sub-drain-2","timestamp":"2026-05-06T00:00:02Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":20,"output_tokens":10}`
+	srv.Enqueue(ev1, ev2)
+
+	db := newTestStore(t)
+	usageHandler := &raceSafeUsageHandler{}
+	cfg := testConfig(t, "subscribe")
+	manager := NewManager(cfg, db)
+	manager.SetUsageEventHandler(usageHandler)
+
+	observedCh := make(chan ObservationEvent, 4)
+	var obsMu sync.Mutex
+	var observedAtPopLen int
+	var observedCmds []string
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		obsMu.Lock()
+		observedAtPopLen = len(srv.PopCalls())
+		observedCmds = srv.Commands()
+		obsMu.Unlock()
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	runtimeCfg := RuntimeConfig{
+		CPAUpstreamURL:          srv.URL(),
+		ManagementKey:           "secret",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            50 * time.Millisecond,
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, runtimeCfg)
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	var ev ObservationEvent
+	select {
+	case ev = <-observedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial subscribe observation")
+	}
+	if ev.Transport != "subscribe" || !ev.RetainedQueue || ev.ForceGapAdvance {
+		t.Fatalf("unexpected initial observation event: %+v", ev)
+	}
+	obsMu.Lock()
+	popLenBeforeObs := observedAtPopLen
+	cmdsBeforeObs := append([]string(nil), observedCmds...)
+	obsMu.Unlock()
+	if popLenBeforeObs == 0 {
+		t.Fatalf("expected conn2 LPOP drain BEFORE notifyObserved, cmds=%v", cmdsBeforeObs)
+	}
+	subCalls := srv.SubCalls()
+	popCalls := srv.PopCalls()
+	if len(subCalls) == 0 || len(popCalls) == 0 {
+		t.Fatalf("expected subCalls and popCalls, got sub=%v pop=%v", subCalls, popCalls)
+	}
+	if subCalls[0].ConnID == popCalls[0].ConnID {
+		t.Fatalf("drain MUST happen on separate conn2, got same ConnID=%d", subCalls[0].ConnID)
+	}
+	subIdx, popIdx := -1, -1
+	for i, c := range cmdsBeforeObs {
+		if c == "SUBSCRIBE" && subIdx == -1 {
+			subIdx = i
+		}
+		if (c == "LPOP" || c == "RPOP") && popIdx == -1 {
+			popIdx = i
+		}
+	}
+	if subIdx == -1 || popIdx == -1 || popIdx <= subIdx {
+		t.Fatalf("expected SUBSCRIBE before LPOP/RPOP before notifyObserved, cmds=%v", cmdsBeforeObs)
+	}
+	if srv.QueueLen() != 0 {
+		t.Fatalf("expected drained queue to be empty, remaining=%d", srv.QueueLen())
+	}
+	if got := usageHandler.Count(); got < 2 {
+		t.Fatalf("expected 2 drained usage events persisted, got %d", got)
+	}
+
+	// Live publish after subscription must also be persisted.
+	ev3 := `{"request_id":"sub-live-3","timestamp":"2026-05-06T00:00:03Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":30,"output_tokens":15}`
+	if n := srv.Publish("usage", ev3); n == 0 {
+		t.Fatal("expected at least 1 active subscriber for live publish")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if usageHandler.Count() >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := usageHandler.Count(); got < 3 {
+		t.Fatalf("expected live published event persisted (count=%d)", got)
+	}
+}
+
+func TestSubscribeTrialHoldContinuityVsFailClosedReconnect(t *testing.T) {
+	t.Run("clean_trial_hold_same_incarnation_clean_drain_within_budget_keeps_continuity", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) {
+			return "inc-1", true
+		})
+
+		observedCh := make(chan ObservationEvent, 8)
+		gapCh := make(chan string, 4)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			gapCh <- transport
+		})
+
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            25 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, runtimeCfg)
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		first := <-observedCh
+		if first.ForceGapAdvance {
+			t.Fatalf("initial event ForceGapAdvance=true: %+v", first)
+		}
+
+		// Engage TrialHold: clean disconnect must NOT trigger gap immediately.
+		middleware.EngageProcessTrialHold()
+		if err := manager.QuiesceForTrialHold(context.Background()); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		select {
+		case r := <-gapCh:
+			t.Fatalf("clean TrialHold disconnect unexpectedly fired onUnreplayedDisconnect (%q)", r)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Enqueue backlog item during hold, then release TrialHold.
+		srv.Enqueue(`{"request_id":"hold-backlog-1","timestamp":"2026-05-06T00:00:05Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":5,"output_tokens":2}`)
+		middleware.ReleaseProcessTrialHold()
+
+		var reconn ObservationEvent
+		select {
+		case reconn = <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for TrialHold reconnect observation")
+		}
+		if !reconn.RetainedQueue || reconn.ForceGapAdvance {
+			t.Fatalf("clean TrialHold reconnect should preserve continuity, got %+v", reconn)
+		}
+		select {
+		case r := <-gapCh:
+			t.Fatalf("unexpected gap on clean TrialHold reconnect: %q", r)
+		default:
+		}
+	})
+
+	t.Run("incarnation_change_across_trial_hold_forces_gap_advance", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		var inc atomic.Int32
+		inc.Store(1)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) {
+			return fmt.Sprintf("inc-%d", inc.Load()), true
+		})
+
+		observedCh := make(chan ObservationEvent, 8)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            25 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, runtimeCfg)
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		<-observedCh
+		middleware.EngageProcessTrialHold()
+		if err := manager.QuiesceForTrialHold(context.Background()); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		inc.Store(2)
+		middleware.ReleaseProcessTrialHold()
+
+		select {
+		case reconn := <-observedCh:
+			if !reconn.ForceGapAdvance {
+				t.Fatalf("incarnation change MUST fail closed with ForceGapAdvance, got %+v", reconn)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect after incarnation change")
+		}
+	})
+
+	t.Run("unexpected_disconnect_and_uncertain_conn2_drain_both_fail_closed", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) {
+			return "inc-1", true
+		})
+
+		observedCh := make(chan ObservationEvent, 8)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            25 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, runtimeCfg)
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		<-observedCh
+		// Unexpected subscriber EOF (not TrialHold): must force gap on reconnect.
+		srv.DropSubscribers()
+		select {
+		case reconn := <-observedCh:
+			if !reconn.ForceGapAdvance {
+				t.Fatalf("unexpected disconnect MUST set ForceGapAdvance=true, got %+v", reconn)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect after unexpected disconnect")
+		}
+
+		// Clean TrialHold, then conn2 drops mid-LPOP once: must record uncertain pop & fail closed on recovery!
+		popsBefore := len(srv.PopCalls())
+		middleware.EngageProcessTrialHold()
+		if err := manager.QuiesceForTrialHold(context.Background()); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		srv.SetDropMidPop(true)
+		middleware.ReleaseProcessTrialHold()
+
+		waitFor(t, func() bool {
+			return len(srv.PopCalls()) > popsBefore
+		})
+		srv.SetDropMidPop(false)
+
+		select {
+		case reconn := <-observedCh:
+			if !reconn.ForceGapAdvance {
+				t.Fatalf("uncertain conn2 pop under TrialHold MUST set ForceGapAdvance=true, got %+v", reconn)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect after mid-pop drop")
+		}
+	})
+}
+
+func TestExternalAutoModeErrorClassificationAndCleanBoundaryPromote(t *testing.T) {
+	t.Run("class1_auth_refusal_stops_immediately_without_http_fallback_or_retry", func(t *testing.T) {
+		var httpHits atomic.Int32
+		srv := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			http.NotFound(w, r)
+		}), testutil.MockRESPOptions{
+			ExpectedKey:     "secret",
+			PreAuthGreeting: "-ERR remote management disabled",
+		})
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		authRefusedCh := make(chan struct{}, 2)
+		manager.SetAuthRejectionHandler(func() {
+			select {
+			case authRefusedCh <- struct{}{}:
+			default:
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-authRefusedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for auth refusal callback")
+		}
+		if httpHits.Load() != 0 {
+			t.Fatalf("Class 1 auth refusal must NOT fallback to HTTP, got %d hits", httpHits.Load())
+		}
+	})
+
+	t.Run("class2_structural_unsupported_and_non_resp_immediately_fallback_to_http", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			nonRESP bool
+		}{
+			{name: "home_mode_disabled", nonRESP: false},
+			{name: "http_only_non_resp", nonRESP: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var httpPolls atomic.Int32
+				httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+						httpPolls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`[]`))
+						return
+					}
+					http.NotFound(w, r)
+				})
+
+				var baseURL string
+				var respSrv *testutil.MockRESPServer
+				if tc.nonRESP {
+					httpOnly := httptest.NewServer(httpHandler)
+					t.Cleanup(httpOnly.Close)
+					baseURL = httpOnly.URL
+				} else {
+					respSrv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+						ExpectedKey:     "secret",
+						RejectSubscribe: "-ERR redis usage output disabled in home mode",
+					})
+					baseURL = respSrv.URL()
+				}
+
+				db := newTestStore(t)
+				manager := NewManager(testConfig(t, "auto"), db)
+				manager.SetPromoteBackoffSchedule([]time.Duration{5 * time.Second}, time.Minute)
+				observedCh := make(chan ObservationEvent, 4)
+				manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+					observedCh <- ev
+					return nil
+				}, nil)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				manager.Start(ctx, RuntimeConfig{
+					CPAUpstreamURL:          baseURL,
+					ManagementKey:           "secret",
+					CollectorMode:           "auto",
+					Queue:                   "usage",
+					PopSide:                 "left",
+					BatchSize:               10,
+					PollInterval:            15 * time.Millisecond,
+					RetentionBudgetMS:       45_000,
+					RetentionBudgetVerified: true,
+				})
+				defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+				select {
+				case ev := <-observedCh:
+					if ev.Transport != "http" {
+						t.Fatalf("expected immediate fallback to http, got %+v", ev)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for HTTP observation")
+				}
+				if respSrv != nil && respSrv.AuthCount() != 1 {
+					t.Fatalf("Class 2 structural unsupported must NOT retry subscribe before fallback, authCount=%d", respSrv.AuthCount())
+				}
+			})
+		}
+	})
+
+	t.Run("class3_transient_retries_then_falls_back_and_promotes_at_clean_boundary", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				mu.Lock()
+				items := append([]string(nil), httpQueue...)
+				httpQueue = nil
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[` + strings.Join(items, ",") + `]`))
+				return
+			}
+			http.NotFound(w, r)
+		})
+
+		var stageOnSubscribe atomic.Bool
+		var stagedOnce sync.Once
+		srv := testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if stageOnSubscribe.Load() {
+					stagedOnce.Do(func() {
+						mu.Lock()
+						httpQueue = append(httpQueue, `{"request_id":"promote-http-1","timestamp":"2026-05-06T00:00:10Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":7,"output_tokens":3}`)
+						mu.Unlock()
+					})
+				}
+			},
+		})
+		// Start with transient drop after AUTH so all 3 pre-subscribe retries fail, then fallback to HTTP.
+		srv.SetDropAfterAuth(true)
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{20 * time.Millisecond, 30 * time.Millisecond, 40 * time.Millisecond}, 50*time.Millisecond)
+		manager.SetPromoteProbeTimeout(200 * time.Millisecond)
+
+		observedCh := make(chan ObservationEvent, 16)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		// Wait for HTTP fallback observation after 3 transient subscribe attempts.
+		var httpEv ObservationEvent
+		select {
+		case httpEv = <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback observation")
+		}
+		if httpEv.Transport != "http" {
+			t.Fatalf("expected http fallback observation, got %+v", httpEv)
+		}
+		if srv.AuthCount() < 3 {
+			t.Fatalf("expected >= 3 transient subscribe auth attempts before HTTP fallback, got %d", srv.AuthCount())
+		}
+
+		// Stage promote-http-1 strictly inside OnSubscribe once SUBSCRIBE is confirmed
+		// so only the final HTTP POP inside tryPromoteToSubscribe can drain it.
+		stageOnSubscribe.Store(true)
+		srv.SetDropAfterAuth(false)
+		// Wait for auto-promote observation to subscribe.
+		var promotedEv ObservationEvent
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-observedCh:
+				if ev.Transport == "subscribe" {
+					promotedEv = ev
+					goto promoted
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for auto-promote to subscribe")
+			}
+		}
+	promoted:
+		if promotedEv.TargetID == "" || promotedEv.TargetID != httpEv.TargetID {
+			t.Fatalf("TargetID mismatch across http->subscribe promote: http=%q sub=%q", httpEv.TargetID, promotedEv.TargetID)
+		}
+		if !promotedEv.RetainedQueue || promotedEv.ForceGapAdvance {
+			t.Fatalf("clean auto-promote should preserve continuity, got %+v", promotedEv)
+		}
+		ids := usageHandler.RequestIDs()
+		if len(ids) != 1 || ids[0] != "promote-http-1" {
+			t.Fatalf("final HTTP promote drain events = %v, want [promote-http-1]", ids)
+		}
+	})
+}
+
+func TestCancelDuringConn2SubscribeDrainPreservesCompletePrefixAndForcesGap(t *testing.T) {
+	ev1 := `{"request_id":"conn2-prefix-1","timestamp":"2026-05-06T00:01:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":11,"output_tokens":4}`
+	partialSent := make(chan struct{})
+	var firstPop atomic.Bool
+	srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
+		ExpectedKey: "secret",
+		RawPopHandler: func(_, _ string, _ int, conn net.Conn) bool {
+			if !firstPop.CompareAndSwap(false, true) {
+				return false
+			}
+			// Write a complete first bulk string and a truncated second bulk string,
+			// then stall until the collector cancels and closes conn2.
+			partial := fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$50\r\n{\"request_id\":\"cut", len(ev1), ev1)
+			_, _ = io.WriteString(conn, partial)
+			close(partialSent)
+			buf := make([]byte, 1)
+			_, _ = conn.Read(buf)
+			return true
+		},
+	})
+
+	db := newTestStore(t)
+	usageHandler := &raceSafeUsageHandler{}
+	manager := NewManager(testConfig(t, "subscribe"), db)
+	manager.SetUsageEventHandler(usageHandler)
+	manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-1", true })
+
+	observedCh := make(chan ObservationEvent, 8)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	rtCfg := RuntimeConfig{
+		CPAUpstreamURL:          srv.URL(),
+		ManagementKey:           "secret",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       45_000,
+		RetentionBudgetVerified: true,
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	manager.Start(ctx1, rtCfg)
+	select {
+	case <-partialSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for partial conn2 POP response")
+	}
+	time.Sleep(25 * time.Millisecond)
+	cancel1()
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait run 1: %v", err)
+	}
+
+	// Restart collector: complete decoded prefix must persist once, and the
+	// unknown truncated remainder must force a gap on the next observation.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	manager.Start(ctx2, rtCfg)
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	select {
+	case ev := <-observedCh:
+		if !ev.ForceGapAdvance {
+			t.Fatalf("restarted run after cancelled partial conn2 drain should ForceGapAdvance=true, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for restarted subscribe observation")
+	}
+	var persistedIDs []string
+	rows, err := db.SQLDB().QueryContext(context.Background(), `select request_id from usage_events order by id asc`)
+	if err != nil {
+		t.Fatalf("query usage_events: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan request_id: %v", err)
+		}
+		persistedIDs = append(persistedIDs, id)
+	}
+	if len(persistedIDs) != 1 || persistedIDs[0] != "conn2-prefix-1" {
+		t.Fatalf("persisted usage_events after restart = %v, want [conn2-prefix-1]", persistedIDs)
+	}
+	if !manager.Status().SourceContinuityRisk {
+		t.Fatal("expected SourceContinuityRisk=true after uncertain conn2 drain recovery")
+	}
+}
+
+func TestCancelDuringFinalHTTPPromoteDrainPreservesCompletePrefixAndForcesGap(t *testing.T) {
+	ev1 := `{"request_id":"promote-prefix-1","timestamp":"2026-05-06T00:01:02Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":9,"output_tokens":2}`
+	var injectPartial atomic.Bool
+	var injectedOnce atomic.Bool
+	partialSent := make(chan struct{})
+
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+			if injectPartial.Load() && injectedOnce.CompareAndSwap(false, true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `[`+ev1+`,{"request_id":"truncated`)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				close(partialSent)
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	srv := testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+		ExpectedKey: "secret",
+		OnSubscribe: func(string) {
+			injectPartial.Store(true)
+		},
+	})
+	srv.SetDropAfterAuth(true)
+
+	db := newTestStore(t)
+	usageHandler := &raceSafeUsageHandler{}
+	manager := NewManager(testConfig(t, "auto"), db)
+	manager.SetUsageEventHandler(usageHandler)
+	manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+	manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond}, 50*time.Millisecond)
+	manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+
+	observedCh := make(chan ObservationEvent, 16)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	rtCfg := RuntimeConfig{
+		CPAUpstreamURL:          srv.URL(),
+		ManagementKey:           "secret",
+		CollectorMode:           "auto",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       45_000,
+		RetentionBudgetVerified: true,
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	manager.Start(ctx1, rtCfg)
+	select {
+	case ev := <-observedCh:
+		if ev.Transport != "http" {
+			t.Fatalf("expected initial http fallback observation, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for HTTP fallback observation")
+	}
+
+	// Allow subscribe probe so final HTTP promotion drain triggers partial response.
+	srv.SetDropAfterAuth(false)
+	select {
+	case <-partialSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for partial final HTTP promotion drain")
+	}
+	time.Sleep(25 * time.Millisecond)
+	cancel1()
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait run 1: %v", err)
+	}
+
+	// Drain stale observations from run 1, then restart collector.
+	for len(observedCh) > 0 {
+		<-observedCh
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	manager.Start(ctx2, rtCfg)
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	select {
+	case ev := <-observedCh:
+		if !ev.ForceGapAdvance {
+			t.Fatalf("restarted run after cancelled partial HTTP promote drain should ForceGapAdvance=true, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for restarted observation")
+	}
+	var persistedIDs []string
+	rows, err := db.SQLDB().QueryContext(context.Background(), `select request_id from usage_events order by id asc`)
+	if err != nil {
+		t.Fatalf("query usage_events: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan request_id: %v", err)
+		}
+		persistedIDs = append(persistedIDs, id)
+	}
+	if len(persistedIDs) != 1 || persistedIDs[0] != "promote-prefix-1" {
+		t.Fatalf("persisted usage_events after restart = %v, want [promote-prefix-1]", persistedIDs)
+	}
+}
+
+func TestTrialHoldMidFrameAndMidPongInterruptionsForceGapAndRisk(t *testing.T) {
+	t.Run("mid_frame_interruption_during_trial_hold_is_unclean", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-stable", true })
+
+		observedCh := make(chan ObservationEvent, 8)
+		disconnectCh := make(chan string, 4)
+		manager.SetObservationCallbacks(
+			func(_ context.Context, ev ObservationEvent) error {
+				observedCh <- ev
+				return nil
+			},
+			func(_ context.Context, _ uint64, transport string) {
+				disconnectCh <- transport
+			},
+		)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial subscribe observation")
+		}
+
+		// Send partial frame bytes so the reader consumes mid-frame before TrialHold hits.
+		if n := srv.WriteRawToSubscribers("*3\r\n$7\r\nme"); n == 0 {
+			t.Fatal("no active subscriber to receive partial frame")
+		}
+		time.Sleep(25 * time.Millisecond)
+		middleware.EngageProcessTrialHold()
+		time.Sleep(35 * time.Millisecond)
+		middleware.ReleaseProcessTrialHold()
+		select {
+		case ev := <-observedCh:
+			if !ev.ForceGapAdvance {
+				t.Fatalf("mid-frame TrialHold reconnect must set ForceGapAdvance=true, got %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect observation after mid-frame TrialHold")
+		}
+		if !manager.Status().SourceContinuityRisk {
+			t.Fatal("SourceContinuityRisk = false after mid-frame TrialHold interruption, want true")
+		}
+	})
+
+	t.Run("mid_pong_wait_interruption_during_trial_hold_is_unclean", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+		pingArrived := make(chan struct{}, 4)
+		unblockPing := make(chan struct{})
+		defer close(unblockPing)
+		var firstPing atomic.Bool
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			BeforePing: func(subscribed bool, _ func(string) error) bool {
+				if subscribed && firstPing.CompareAndSwap(false, true) {
+					pingArrived <- struct{}{}
+					<-unblockPing
+					return true
+				}
+				return false
+			},
+		})
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-stable", true })
+
+		observedCh := make(chan ObservationEvent, 8)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       1_000, // 333ms ping interval so PING arrives quickly
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial subscribe observation")
+		}
+		select {
+		case <-pingArrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for subscribe PING")
+		}
+		middleware.EngageProcessTrialHold()
+		time.Sleep(40 * time.Millisecond)
+		middleware.ReleaseProcessTrialHold()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-observedCh:
+				if ev.ForceGapAdvance {
+					if !manager.Status().SourceContinuityRisk {
+						t.Fatal("SourceContinuityRisk = false after mid-PONG TrialHold interruption, want true")
+					}
+					return
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for ForceGapAdvance observation after mid-PONG TrialHold")
+			}
+		}
+	})
+}
+
+func TestPendingReceiptTargetIDCapturedAtCreationPreventsCrossTargetRecoveryRace(t *testing.T) {
+	db := newTestStore(t)
+	manager := NewManager(testConfig(t, "http"), db)
+
+	cfgA := RuntimeConfig{
+		CPAUpstreamURL:          "http://127.0.0.1:18317",
+		ManagementKey:           "secret-target-A",
+		CollectorMode:           "http",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       45_000,
+		RetentionBudgetVerified: true,
+	}
+	cfgB := cfgA
+	cfgB.ManagementKey = "secret-target-B" // same URL/transport/queue, rotated key -> different TargetID!
+
+	// Create a cancelled pending batch under Target A so its receipt is deferred to resumePendingUsage.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	item := `{"request_id":"target-a-ev-1","timestamp":"2026-05-06T00:02:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":5,"output_tokens":5}`
+	srcA := ComputeSourceID("http", cfgA, "")
+	if err := manager.processItemsForRunWithOutcome(canceledCtx, cfgA, []string{item}, srcA, "http", true, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled pending receipt, got %v", err)
+	}
+	if !manager.hasPendingUsage() {
+		t.Fatal("expected pending usage batch retained after cancellation")
+	}
+
+	// Concurrently mutate runtimeCfg by starting a run on Target B (different key) while
+	// resuming Target A's pending batch; must be race-free and Target B must NOT inherit A's recovery.
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer srvB.Close()
+	cfgB.CPAUpstreamURL = srvB.URL
+
+	observedCh := make(chan ObservationEvent, 8)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	manager.Start(ctxB, cfgB)
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	select {
+	case ev := <-observedCh:
+		if ev.ForceGapAdvance {
+			t.Fatalf("Target B inherited Target A's uncertain recovery state: %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Target B observation")
+	}
+
+	// Also verify same-URL rotated-key target fencing directly in receiptRecovery.
+	sameURLRotatedB := cfgA
+	sameURLRotatedB.ManagementKey = "secret-target-B"
+	recovered := receiptRecovery{
+		sourceID:     srcA,
+		targetID:     ComputeTargetID(cfgA),
+		transport:    "http",
+		receivedAtMS: manager.nowMS(),
+		uncertainPop: true,
+	}
+	if recovered.sameTargetOrSource(ComputeSourceID("http", sameURLRotatedB, ""), ComputeTargetID(sameURLRotatedB), "http") {
+		t.Fatal("receiptRecovery matched rotated-key target with same SourceID")
+	}
+	if recovered.sameTargetOrSource(ComputeSourceID("subscribe", cfgA, "usage:b"), ComputeTargetID(cfgA), "subscribe") != true {
+		t.Fatal("expected http -> subscribe on same TargetID to match")
+	}
+	cfgQueueB := cfgA
+	cfgQueueB.Queue = "usage:b"
+	subRec := receiptRecovery{
+		sourceID:     ComputeSourceID("subscribe", cfgA, "usage"),
+		targetID:     ComputeTargetID(cfgA),
+		transport:    "subscribe",
+		receivedAtMS: manager.nowMS(),
+	}
+	if subRec.sameTargetOrSource(ComputeSourceID("subscribe", cfgQueueB, "usage:b"), ComputeTargetID(cfgQueueB), "subscribe") {
+		t.Fatal("receiptRecovery matched subscribe -> subscribe across different queues")
+	}
+}
+
+type busyOnceUsageEventRepo struct {
+	usageeventrepo.Repository
+	armBusy atomic.Bool
+}
+
+func (r *busyOnceUsageEventRepo) InsertBatch(ctx context.Context, events []model.UsageEvent) (model.InsertResult, error) {
+	if r.armBusy.CompareAndSwap(true, false) {
+		return model.InsertResult{}, errors.New("database is locked")
+	}
+	return r.Repository.InsertBatch(ctx, events)
+}
+
+func waitForForceGapObserveAfter(t *testing.T, observedCh <-chan ObservationEvent, timeout time.Duration) ObservationEvent {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case ev := <-observedCh:
+			if ev.Transport == "http" && ev.ForceGapAdvance {
+				return ev
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for HTTP ObservationEvent with ForceGapAdvance=true")
+		}
+	}
+}
+
+func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) {
+	makeEvent := func(id string) string {
+		return fmt.Sprintf(`{"request_id":%q,"timestamp":"2026-05-06T00:03:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":3,"output_tokens":2}`, id)
+	}
+
+	t.Run("pre_tx_http_500_closes_probe_and_drains_remaining_backlog_in_http", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		var failOnce atomic.Bool
+		var onSubReady atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v8/management/usage-queue") || strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				if failOnce.CompareAndSwap(true, false) {
+					http.Error(w, "upstream busy before pop", http.StatusInternalServerError)
+					return
+				}
+				mu.Lock()
+				items := append([]string(nil), httpQueue...)
+				httpQueue = nil
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[`+strings.Join(items, ",")+`]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					mu.Lock()
+					httpQueue = append(httpQueue, makeEvent("untouched-http-1"))
+					mu.Unlock()
+					failOnce.Store(true)
+					_ = srv.Publish("usage", makeEvent("sub-lost-pre-tx"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case ev := <-observedCh:
+			if ev.Transport != "http" {
+				t.Fatalf("expected http fallback, got %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ids := usageHandler.RequestIDs()
+			st := manager.Status()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if len(ids) == 1 && ids[0] == "untouched-http-1" && srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("did not fail closed & drain untouched item cleanly: ids=%v subs=%d status=%+v", usageHandler.RequestIDs(), srv.SubscribersCount(), manager.Status())
+	})
+
+	t.Run("partial_uncertain_http_response_aborts_promote_and_latches_risk", func(t *testing.T) {
+		var injectUncertain atomic.Bool
+		var onSubReady atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				if injectUncertain.CompareAndSwap(true, false) {
+					hj, ok := w.(http.Hijacker)
+					if ok {
+						conn, bw, err := hj.Hijack()
+						if err == nil {
+							bodyPrefix := `[` + makeEvent("partial-promote-1") + `,{"request_id":"broken`
+							_, _ = io.WriteString(bw, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(bodyPrefix)+50, bodyPrefix))
+							_ = bw.Flush()
+							_ = conn.Close()
+							return
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		srv := testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					injectUncertain.Store(true)
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st := manager.Status()
+			ids := usageHandler.RequestIDs()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if st.SourceContinuityRisk && srv.SubscribersCount() == 0 && len(ids) == 1 && ids[0] == "partial-promote-1" && st.Transport == "http" && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("partial uncertain promote drain state = status:%+v subs:%d ids:%v", manager.Status(), srv.SubscribersCount(), usageHandler.RequestIDs())
+	})
+
+	t.Run("max_batch_truncation_aborts_promote_and_drains_all_items_in_http", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		var onSubReady atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				mu.Lock()
+				n := min(2, len(httpQueue))
+				items := append([]string(nil), httpQueue[:n]...)
+				httpQueue = append([]string(nil), httpQueue[n:]...)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[`+strings.Join(items, ",")+`]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					mu.Lock()
+					for i := 1; i <= 5; i++ {
+						httpQueue = append(httpQueue, makeEvent(fmt.Sprintf("trunc-http-%d", i)))
+					}
+					mu.Unlock()
+					_ = srv.Publish("usage", makeEvent("sub-lost-trunc"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+		manager.SetSubscribeDrainMaxBatches(2) // batchSize=2 * 2 rounds = 4 items -> 5th remains!
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               2,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ids := usageHandler.RequestIDs()
+			st := manager.Status()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if len(ids) == 5 && srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("truncated promote drain failed closed invariants: ids=%v subs=%d status=%+v", usageHandler.RequestIDs(), srv.SubscribersCount(), manager.Status())
+	})
+
+	t.Run("persistence_failure_during_promote_drain_aborts_promote_and_closes_probe", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		var onSubReady atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				mu.Lock()
+				items := append([]string(nil), httpQueue...)
+				httpQueue = nil
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[`+strings.Join(items, ",")+`]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		srv := testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					mu.Lock()
+					httpQueue = append(httpQueue, makeEvent("persist-fail-1"))
+					mu.Unlock()
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		// Induce a persistence error by closing the underlying SQLite handle before promote drain persists.
+		_ = db.Close()
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st := manager.Status()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if srv.SubscribersCount() == 0 && st.Transport == "http" && st.LastPersistError != "" && st.SourceContinuityRisk && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("persistence failure during promote drain did not abort promote fail-closed: subs=%d status=%+v", srv.SubscribersCount(), manager.Status())
+	})
+
+	t.Run("persistence_retried_during_promote_drain_aborts_promote_and_forces_gap", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		var onSubReady atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		db := newTestStore(t)
+		usageRepo := &busyOnceUsageEventRepo{Repository: db.UsageEvents}
+		db.UsageEvents = usageRepo
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				mu.Lock()
+				items := append([]string(nil), httpQueue...)
+				httpQueue = nil
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[`+strings.Join(items, ",")+`]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					mu.Lock()
+					httpQueue = append(httpQueue, makeEvent("persist-retry-http-1"))
+					mu.Unlock()
+					usageRepo.armBusy.Store(true)
+					_ = srv.Publish("usage", makeEvent("sub-lost-persist-retry"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ids := usageHandler.RequestIDs()
+			st := manager.Status()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if len(ids) == 1 && ids[0] == "persist-retry-http-1" && srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("persistenceRetried during promote drain did not fail closed: ids=%v subs=%d status=%+v", usageHandler.RequestIDs(), srv.SubscribersCount(), manager.Status())
+	})
+
+	t.Run("drain_deadline_aborts_promote_and_forces_gap", func(t *testing.T) {
+		var mu sync.Mutex
+		var httpQueue []string
+		var onSubReady atomic.Bool
+		var delayNextPop atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				if delayNextPop.CompareAndSwap(true, false) {
+					time.Sleep(45 * time.Millisecond)
+				}
+				mu.Lock()
+				n := min(2, len(httpQueue))
+				items := append([]string(nil), httpQueue[:n]...)
+				httpQueue = append([]string(nil), httpQueue[n:]...)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[`+strings.Join(items, ",")+`]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					mu.Lock()
+					for i := 1; i <= 3; i++ {
+						httpQueue = append(httpQueue, makeEvent(fmt.Sprintf("deadline-http-%d", i)))
+					}
+					mu.Unlock()
+					delayNextPop.Store(true)
+					_ = srv.Publish("usage", makeEvent("sub-lost-deadline"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+		manager.SetSubscribeDrainMaxBatches(100)
+		manager.SetSubscribeDrainMaxDuration(30 * time.Millisecond)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               2,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ids := usageHandler.RequestIDs()
+			st := manager.Status()
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if len(ids) == 3 && srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk && discCount >= 1 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("drainDeadline during promote did not fail closed: ids=%v subs=%d status=%+v", usageHandler.RequestIDs(), srv.SubscribersCount(), manager.Status())
+	})
+
+	t.Run("pre_observe_seq_failure_pre_and_post_subscribe", func(t *testing.T) {
+		var onSubReady atomic.Bool
+		var preSeqOK atomic.Bool
+		preSeqOK.Store(true)
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					preSeqOK.Store(false)
+					_ = srv.Publish("usage", makeEvent("sub-lost-preseq"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+
+		// Part 1: Pre-Subscribe gate prevents dialing/subscribing when preSeqOK is false.
+		preGateDB := newTestStore(t)
+		preGateMgr := NewManager(testConfig(t, "auto"), preGateDB)
+		preGateMgr.SetPreObserveSeqFunc(func(context.Context) (int64, bool) { return 1, false })
+		preGateCfg := RuntimeConfig{
+			CPAUpstreamURL: srv.URL(),
+			ManagementKey:  "secret",
+			CollectorMode:  "auto",
+			Queue:          "usage",
+			PopSide:        "left",
+		}
+		preGatePromote := &autoPromoteState{schedule: []time.Duration{15 * time.Millisecond}}
+		if promoted, err := preGateMgr.tryPromoteToSubscribe(
+			context.Background(),
+			func() {},
+			preGateCfg,
+			httpqueue.New(srv.URL(), "secret"),
+			"http-src",
+			1,
+			&pollRunObservationState{observed: true},
+			preGatePromote,
+		); promoted != nil || err != nil {
+			t.Fatalf("expected clean pre-Subscribe abort without dialing, got promoted=%v err=%v", promoted, err)
+		}
+		if subCalls := len(srv.SubCalls()); subCalls != 0 || preGateMgr.Status().SourceContinuityRisk {
+			t.Fatalf("pre-Subscribe gate dialed or marked risk: subCalls=%d risk=%v", subCalls, preGateMgr.Status().SourceContinuityRisk)
+		}
+
+		// Part 2: Post-Subscribe preSeq failure closes probeClient unread and fails closed.
+		srv.SetDropAfterAuth(true)
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+		manager.SetPreObserveSeqFunc(func(context.Context) (int64, bool) {
+			return 7, preSeqOK.Load()
+		})
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			if srv.SubscribersCount() == 0 && manager.Status().SourceContinuityRisk && discCount >= 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		preSeqOK.Store(true)
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		if usageHandler.Count() != 0 || srv.SubscribersCount() != 0 || manager.Status().Transport != "http" || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("post-Subscribe preSeq failure invariant violated: ids=%v subs=%d status=%+v", usageHandler.RequestIDs(), srv.SubscribersCount(), manager.Status())
+		}
+	})
+
+	t.Run("notify_observed_failure_aborts_promote_and_forces_gap", func(t *testing.T) {
+		var onSubReady atomic.Bool
+		var failSubObserve atomic.Bool
+		promoteAttempted := make(chan struct{}, 4)
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					failSubObserve.Store(true)
+					_ = srv.Publish("usage", makeEvent("sub-lost-observe-err"))
+					promoteAttempted <- struct{}{}
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			if ev.Transport == "subscribe" && failSubObserve.CompareAndSwap(true, false) {
+				return errors.New("forced notifyObserved failure")
+			}
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+		select {
+		case <-promoteAttempted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for promote attempt")
+		}
+
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			discMu.Lock()
+			discCount := len(disconnects)
+			discMu.Unlock()
+			st := manager.Status()
+			if srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk && discCount >= 1 && usageHandler.Count() == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("notifyObserved failure during promote did not fail closed: subs=%d status=%+v ids=%v", srv.SubscribersCount(), manager.Status(), usageHandler.RequestIDs())
+	})
+}
+
+func TestForcedGapReconnectAndSubsequentHeartbeatPreserveRisk(t *testing.T) {
+	srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+	db := newTestStore(t)
+	manager := NewManager(testConfig(t, "subscribe"), db)
+	manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-1", true })
+
+	observedCh := make(chan ObservationEvent, 16)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          srv.URL(),
+		ManagementKey:           "secret",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       1_000, // 333ms heartbeat cadence
+		RetentionBudgetVerified: true,
+	})
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	select {
+	case <-observedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial observe")
+	}
+
+	// Unexpected disconnect -> forced-gap reconnect.
+	srv.DropSubscribers()
+	var reconnectEv ObservationEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-observedCh:
+			if ev.ForceGapAdvance {
+				reconnectEv = ev
+				goto gotReconnect
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for forced-gap reconnect")
+		}
+	}
+gotReconnect:
+	if !manager.Status().SourceContinuityRisk {
+		t.Fatal("SourceContinuityRisk was cleared on forced-gap reconnect")
+	}
+
+	// Wait for at least one subsequent routine heartbeat (ForceGapAdvance=false)
+	// and verify SourceContinuityRisk stays true.
+	deadline = time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-observedCh:
+			if !ev.ForceGapAdvance && ev.ObservedAtMS > reconnectEv.ObservedAtMS {
+				if !manager.Status().SourceContinuityRisk {
+					t.Fatal("subsequent routine heartbeat falsely cleared SourceContinuityRisk")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for subsequent subscribe heartbeat")
+		}
+	}
+}
+
+func TestCrossRunSubscribeRestartWithChangedOrUnverifiedIncarnationForcesGap(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		secondInc  func(context.Context) (string, bool)
+	}{
+		{
+			name:      "changed_incarnation",
+			secondInc: func(context.Context) (string, bool) { return "inc-2", true },
+		},
+		{
+			name:      "unverified_incarnation",
+			secondInc: func(context.Context) (string, bool) { return "", false },
+		},
+		{
+			name:      "nil_incarnation_checker",
+			secondInc: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, "subscribe"), db)
+			manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-1", true })
+
+			observedCh := make(chan ObservationEvent, 8)
+			manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+				observedCh <- ev
+				return nil
+			}, nil)
+
+			rtCfg := RuntimeConfig{
+				CPAUpstreamURL:          srv.URL(),
+				ManagementKey:           "secret",
+				CollectorMode:           "subscribe",
+				Queue:                   "usage",
+				PopSide:                 "left",
+				BatchSize:               10,
+				PollInterval:            15 * time.Millisecond,
+				RetentionBudgetMS:       45_000,
+				RetentionBudgetVerified: true,
+			}
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			manager.Start(ctx1, rtCfg)
+			select {
+			case ev := <-observedCh:
+				if ev.ForceGapAdvance || ev.Incarnation != "inc-1" {
+					t.Fatalf("unexpected run 1 observe: %+v", ev)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for run 1 observe")
+			}
+			cancel1()
+			if err := manager.StopAndWait(context.Background()); err != nil {
+				t.Fatalf("StopAndWait run 1: %v", err)
+			}
+			for len(observedCh) > 0 {
+				<-observedCh
+			}
+
+			manager.SetRuntimeIncarnationFunc(tc.secondInc)
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			defer cancel2()
+			manager.Start(ctx2, rtCfg)
+			defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+			select {
+			case ev := <-observedCh:
+				if !ev.ForceGapAdvance {
+					t.Fatalf("run 2 with %s should ForceGapAdvance=true, got %+v", tc.name, ev)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for run 2 observe")
+			}
+		})
+	}
+}
+
+func TestCancelAtPromoteHandoffBoundaryClosesPromotedSubscriber(t *testing.T) {
+	var onSubReady atomic.Bool
+	var cancelOnPromote atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	srv := testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+		ExpectedKey: "secret",
+		OnSubscribe: func(string) {
+			if onSubReady.CompareAndSwap(true, false) {
+				cancelOnPromote.Store(true)
+			}
+		},
+	})
+	srv.SetDropAfterAuth(true)
+
+	db := newTestStore(t)
+	manager := NewManager(testConfig(t, "auto"), db)
+	manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+	manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond}, 50*time.Millisecond)
+	manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+
+	observedCh := make(chan ObservationEvent, 16)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		if ev.Transport == "subscribe" && cancelOnPromote.CompareAndSwap(true, false) {
+			// Cancel right at the promotion handoff boundary!
+			cancel()
+		}
+		observedCh <- ev
+		return nil
+	}, nil)
+
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          srv.URL(),
+		ManagementKey:           "secret",
+		CollectorMode:           "auto",
+		Queue:                   "usage",
+		PopSide:                 "left",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       45_000,
+		RetentionBudgetVerified: true,
+	})
+
+	select {
+	case ev := <-observedCh:
+		if ev.Transport != "http" {
+			t.Fatalf("expected http fallback, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for http fallback")
+	}
+
+	onSubReady.Store(true)
+	srv.SetDropAfterAuth(false)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for promotion handoff cancellation")
+	}
+	if err := manager.StopAndWait(context.Background()); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && srv.SubscribersCount() > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if subs := srv.SubscribersCount(); subs != 0 {
+		t.Fatalf("promoted subscriber leaked after handoff cancellation: active subscribers = %d, want 0", subs)
+	}
+}
+
+func TestAuthRefusalDuringTrialHoldAndTrialHoldDuringPromoteDrain(t *testing.T) {
+	t.Run("auth_refusal_wins_over_trial_hold_with_zero_reconnects", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-1", true })
+
+		observedCh := make(chan ObservationEvent, 8)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+		authRefused := make(chan uint64, 1)
+		manager.SetAuthRejectionRunHandler(func(runID uint64) {
+			authRefused <- runID
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for subscribe observation")
+		}
+		// Confirm -NOAUTH on the active subscriber stops immediately with zero reconnects.
+		subsBefore := len(srv.SubCalls())
+		if n := srv.WriteRawToSubscribers("-NOAUTH Authentication required.\r\n"); n == 0 {
+			t.Fatal("no live subscriber for -NOAUTH injection")
+		}
+		select {
+		case <-authRefused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for auth refusal handler")
+		}
+		time.Sleep(80 * time.Millisecond)
+		if got := len(srv.SubCalls()); got != subsBefore {
+			t.Fatalf("collector reconnected after -NOAUTH: sub calls %d -> %d", subsBefore, got)
+		}
+
+		// Also verify directly that consumeSubscribe rejects an ErrorReply("-NOAUTH")
+		// even when holdTriggered / TrialHold is active concurrently.
+		c2, err := resp.DialContext(context.Background(), srv.URL(), false)
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		defer func() { _ = c2.Close() }()
+		if err := c2.Auth("secret"); err != nil {
+			t.Fatalf("Auth: %v", err)
+		}
+		if err := c2.Subscribe("usage"); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		if n := srv.WriteRawToSubscribers("-NOAUTH Authentication required.\r\n"); n == 0 {
+			t.Fatal("no subscriber for direct -NOAUTH check")
+		}
+		trialHold, _, subErr := manager.consumeSubscribe(
+			ctx,
+			RuntimeConfig{CPAUpstreamURL: srv.URL(), ManagementKey: "secret"},
+			c2,
+			"src",
+			"tgt",
+			1,
+			&pollRunObservationState{observed: true},
+			nil,
+			manager.nowMS(),
+		)
+		if trialHold {
+			t.Fatal("consumeSubscribe treated -NOAUTH as clean trialHold")
+		}
+		if !isAuthRefusal(subErr) {
+			t.Fatalf("expected auth refusal error, got %v", subErr)
+		}
+	})
+
+	t.Run("trial_hold_during_final_promote_drain_aborts_promotion_cleanly", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+		var onSubReady atomic.Bool
+		var triggerHoldOnPop atomic.Bool
+		popEntered := make(chan struct{}, 2)
+		popRelease := make(chan struct{})
+
+		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+				if triggerHoldOnPop.CompareAndSwap(true, false) {
+					popEntered <- struct{}{}
+					<-popRelease
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		var srv *testutil.MockRESPServer
+		srv = testutil.NewDualProtoCPAServer(t, httpHandler, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			OnSubscribe: func(string) {
+				if onSubReady.CompareAndSwap(true, false) {
+					triggerHoldOnPop.Store(true)
+					_ = srv.Publish("usage", `{"request_id":"sub-lost-trial-hold","timestamp":"2026-05-06T00:03:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":3,"output_tokens":2}`)
+				}
+			},
+		})
+		srv.SetDropAfterAuth(true)
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "auto"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
+		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+
+		observedCh := make(chan ObservationEvent, 32)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "auto",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for HTTP fallback")
+		}
+		onSubReady.Store(true)
+		srv.SetDropAfterAuth(false)
+
+		select {
+		case <-popEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for final HTTP promotion drain")
+		}
+		middleware.EngageProcessTrialHold()
+		close(popRelease)
+		// Promotion must abort cleanly, closing probeClient, quiescing with zero SQLite writes during hold, and latching risk.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			st := manager.Status()
+			if srv.SubscribersCount() == 0 && st.Transport == "http" && st.SourceContinuityRisk {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("TrialHold during promote drain did not close probeClient & latch risk: subs=%d status=%+v", srv.SubscribersCount(), st)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		qctx, qcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer qcancel()
+		if err := manager.QuiesceForTrialHold(qctx); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		discMu.Lock()
+		heldDisc := len(disconnects)
+		discMu.Unlock()
+		if heldDisc != 0 {
+			t.Fatalf("expected zero disconnect DB writes during active TrialHold, got %v", disconnects)
+		}
+
+		// Releasing TrialHold must immediately trigger disconnect persistence and ForceGapAdvance on next HTTP observation.
+		middleware.ReleaseProcessTrialHold()
+		waitForForceGapObserveAfter(t, observedCh, 5*time.Second)
+		discMu.Lock()
+		postDisc := len(disconnects)
+		discMu.Unlock()
+		if postDisc == 0 || !manager.Status().SourceContinuityRisk || usageHandler.Count() != 0 {
+			t.Fatalf("post-TrialHold recovery missed gap/risk invariant: disconnects=%v status=%+v ids=%v", disconnects, manager.Status(), usageHandler.RequestIDs())
+		}
+	})
+}
+
+func TestShortVerifiedRetentionHeartbeatCadence(t *testing.T) {
+	for _, budgetMS := range []int64{4_000, 1_000} {
+		t.Run(fmt.Sprintf("retention_%dms", budgetMS), func(t *testing.T) {
+			srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, "subscribe"), db)
+			manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-short", true })
+
+			observedCh := make(chan ObservationEvent, 16)
+			manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+				observedCh <- ev
+				return nil
+			}, nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			manager.Start(ctx, RuntimeConfig{
+				CPAUpstreamURL:          srv.URL(),
+				ManagementKey:           "secret",
+				CollectorMode:           "subscribe",
+				Queue:                   "usage",
+				PopSide:                 "left",
+				BatchSize:               10,
+				PollInterval:            15 * time.Millisecond,
+				RetentionBudgetMS:       budgetMS,
+				RetentionBudgetVerified: true,
+			})
+			defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+			var first, second ObservationEvent
+			select {
+			case first = <-observedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for initial subscribe observe")
+			}
+			select {
+			case second = <-observedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for short-retention subscribe heartbeat")
+			}
+			elapsed := second.ObservedAtMS - first.ObservedAtMS
+			if elapsed <= 0 || elapsed >= budgetMS {
+				t.Fatalf("heartbeat elapsed = %dms for retention=%dms, want strictly within (0, %dms)", elapsed, budgetMS, budgetMS)
+			}
+			if second.ForceGapAdvance {
+				t.Fatalf("healthy short-retention heartbeat unexpectedly set ForceGapAdvance=true: %+v", second)
+			}
+		})
+	}
+}
+
+func TestNilAndEmptyIncarnationCheckerFailClosedOnCleanHoldReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		checker func(context.Context) (string, bool)
+	}{
+		{name: "nil_checker", checker: nil},
+		{name: "empty_unverified_checker", checker: func(context.Context) (string, bool) { return "", false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			middleware.SetProcessTrialHoldGate(nil)
+			middleware.ReleaseProcessTrialHold()
+			defer middleware.ReleaseProcessTrialHold()
+			srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, "subscribe"), db)
+			manager.SetRuntimeIncarnationFunc(tc.checker)
+
+			observedCh := make(chan ObservationEvent, 8)
+			manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+				observedCh <- ev
+				return nil
+			}, nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			manager.Start(ctx, RuntimeConfig{
+				CPAUpstreamURL:          srv.URL(),
+				ManagementKey:           "secret",
+				CollectorMode:           "subscribe",
+				Queue:                   "usage",
+				PopSide:                 "left",
+				BatchSize:               10,
+				PollInterval:            15 * time.Millisecond,
+				RetentionBudgetMS:       45_000,
+				RetentionBudgetVerified: true,
+			})
+			defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+			select {
+			case <-observedCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for initial observe")
+			}
+			middleware.EngageProcessTrialHold()
+			time.Sleep(35 * time.Millisecond)
+			middleware.ReleaseProcessTrialHold()
+			select {
+			case ev := <-observedCh:
+				if !ev.ForceGapAdvance {
+					t.Fatalf("%s must fail closed (ForceGapAdvance=true) on TrialHold reconnect, got %+v", tc.name, ev)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for reconnect observe")
+			}
+		})
+	}
+}
+
+func TestMockRESPRPOPFIFOOrderingAndPubSubPongInterleavedWithBackoffSchedule(t *testing.T) {
+	t.Run("mock_rpop_and_lpop_both_return_fifo_oldest_first", func(t *testing.T) {
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		srv.Enqueue("oldest-1", "middle-2", "newest-3")
+		client, err := resp.DialContext(context.Background(), srv.URL(), false)
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+		if err := client.Auth("secret"); err != nil {
+			t.Fatalf("Auth: %v", err)
+		}
+		got, err := client.Pop("usage", "right", 2)
+		if err != nil {
+			t.Fatalf("RPOP 2: %v", err)
+		}
+		if len(got) != 2 || got[0] != "oldest-1" || got[1] != "middle-2" {
+			t.Fatalf("RPOP returned %v, want FIFO [oldest-1 middle-2]", got)
+		}
+		rest, err := client.Pop("usage", "left", 2)
+		if err != nil {
+			t.Fatalf("LPOP remaining: %v", err)
+		}
+		if len(rest) != 1 || rest[0] != "newest-3" {
+			t.Fatalf("LPOP remaining = %v, want [newest-3]", rest)
+		}
+	})
+
+	t.Run("interleaved_live_message_before_cpa_pubsub_pong_array", func(t *testing.T) {
+		interleaved := `{"request_id":"interleaved-before-pong","timestamp":"2026-05-06T00:04:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":6,"output_tokens":4}`
+		var pushedOnce atomic.Bool
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			BeforePing: func(subscribed bool, writeRaw func(string) error) bool {
+				if subscribed && pushedOnce.CompareAndSwap(false, true) {
+					// Interleave a live message frame BEFORE the CPA 2-element Pub/Sub PONG array.
+					msgFrame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$%d\r\n%s\r\n", len(interleaved), interleaved)
+					_ = writeRaw(msgFrame)
+					_ = writeRaw("*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+					return true
+				}
+				return false
+			},
+		})
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-pong", true })
+
+		observedCh := make(chan ObservationEvent, 16)
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       1_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial observe")
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ids := usageHandler.RequestIDs()
+			if len(ids) == 1 && ids[0] == "interleaved-before-pong" && srv.PingCount() >= 1 {
+				if manager.Status().SourceContinuityRisk {
+					t.Fatal("unexpected continuity risk after interleaved message + Pub/Sub PONG")
+				}
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("did not consume interleaved message before Pub/Sub PONG: ids=%v pings=%d", usageHandler.RequestIDs(), srv.PingCount())
+	})
+
+	t.Run("promote_backoff_schedule_progression_and_stable_reset", func(t *testing.T) {
+		schedule := []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
+		p := &autoPromoteState{schedule: schedule, stableReset: 10 * time.Minute}
+		now := int64(1_000_000)
+
+		p.noteTransientFallback(now)
+		if got := p.nextProbeAtMS - now; got != (30 * time.Second).Milliseconds() {
+			t.Fatalf("initial transient fallback delay = %dms, want 30000ms", got)
+		}
+		p.onProbeFailure(now, false)
+		if got := p.nextProbeAtMS - now; got != (2 * time.Minute).Milliseconds() {
+			t.Fatalf("step 1 delay = %dms, want 120000ms", got)
+		}
+		p.onProbeFailure(now, false)
+		if got := p.nextProbeAtMS - now; got != (5 * time.Minute).Milliseconds() {
+			t.Fatalf("step 2 delay = %dms, want 300000ms", got)
+		}
+		p.onProbeFailure(now, false)
+		if got := p.nextProbeAtMS - now; got != (15 * time.Minute).Milliseconds() {
+			t.Fatalf("step 3 delay = %dms, want 900000ms", got)
+		}
+		// Additional failure clamps at tail.
+		p.onProbeFailure(now, false)
+		if got := p.nextProbeAtMS - now; got != (15 * time.Minute).Milliseconds() {
+			t.Fatalf("clamped tail delay = %dms, want 900000ms", got)
+		}
+
+		// Stable reset returns schedule back to initial step.
+		p.reset()
+		p.noteTransientFallback(now)
+		if got := p.nextProbeAtMS - now; got != (30 * time.Second).Milliseconds() {
+			t.Fatalf("post-reset transient delay = %dms, want 30000ms", got)
+		}
+		// Structural unsupported jumps straight to tail.
+		p.noteStructuralUnsupported(now)
+		if got := p.nextProbeAtMS - now; got != (15 * time.Minute).Milliseconds() {
+			t.Fatalf("structural unsupported delay = %dms, want 900000ms", got)
+		}
+	})
+}
+
+type scriptedSubscribeConnServer struct {
+	ln           net.Listener
+	mu           sync.Mutex
+	conns        []net.Conn
+	subAttempts  atomic.Int32
+	beforeSubAck func(attempt int32, conn net.Conn)
+}
+
+func newScriptedSubscribeConnServer(t *testing.T, beforeSubAck func(attempt int32, conn net.Conn)) *scriptedSubscribeConnServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen scripted subscribe server: %v", err)
+	}
+	s := &scriptedSubscribeConnServer{
+		ln:           ln,
+		beforeSubAck: beforeSubAck,
+	}
+	go s.acceptLoop()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.mu.Lock()
+		for _, c := range s.conns {
+			_ = c.Close()
+		}
+		s.conns = nil
+		s.mu.Unlock()
+	})
+	return s
+}
+
+func (s *scriptedSubscribeConnServer) URL() string {
+	return "http://" + s.ln.Addr().String()
+}
+
+func (s *scriptedSubscribeConnServer) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.conns = append(s.conns, conn)
+		s.mu.Unlock()
+		go s.serve(conn)
+	}
+}
+
+func (s *scriptedSubscribeConnServer) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if !strings.HasPrefix(line, "*") {
+			return
+		}
+		argCount, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+		if err != nil || argCount <= 0 {
+			return
+		}
+		args := make([]string, 0, argCount)
+		for range argCount {
+			hdr, err := reader.ReadString('\n')
+			if err != nil || !strings.HasPrefix(hdr, "$") {
+				return
+			}
+			size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
+			if err != nil || size < 0 {
+				return
+			}
+			buf := make([]byte, size+2)
+			if _, err := io.ReadFull(reader, buf); err != nil {
+				return
+			}
+			args = append(args, string(buf[:size]))
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "AUTH":
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "SUBSCRIBE":
+			attempt := s.subAttempts.Add(1)
+			if s.beforeSubAck != nil {
+				s.beforeSubAck(attempt, conn)
+			}
+			ch := "usage"
+			if len(args) > 1 {
+				ch = args[1]
+			}
+			ack := fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+			if _, err := io.WriteString(conn, ack); err != nil {
+				return
+			}
+		case "PING":
+			_, _ = io.WriteString(conn, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+		case "LPOP", "RPOP":
+			_, _ = io.WriteString(conn, "*0\r\n")
+		default:
+			_, _ = io.WriteString(conn, "-ERR unsupported\r\n")
+		}
+	}
+}
+
+func TestRunSubscribePostSubscribeUnreadCloseFailsClosed(t *testing.T) {
+	makeEvent := func(id string) string {
+		return fmt.Sprintf(`{"request_id":%q,"timestamp":"2026-05-06T00:05:01Z","provider":"openai","model":"gpt-4o","api_key":"sk-1","input_tokens":3,"output_tokens":2}`, id)
+	}
+
+	t.Run("trial_hold_after_subscribe_before_begin_poll_with_observed_true", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		conn2Entered := make(chan struct{}, 1)
+		conn2Closed := make(chan struct{}, 1)
+		srv := newScriptedSubscribeConnServer(t, func(attempt int32, conn net.Conn) {
+			if attempt == 2 {
+				// Engage TrialHold BEFORE writing SUBSCRIBE ack so dialed.Subscribe succeeds
+				// while beginPoll() immediately returns !ok on conn2.
+				middleware.EngageProcessTrialHold()
+				conn2Entered <- struct{}{}
+				go func() {
+					payload := makeEvent("lost-on-unread-conn2")
+					frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$%d\r\n%s\r\n", len(payload), payload)
+					_, _ = io.WriteString(conn, frame)
+					buf := make([]byte, 1)
+					for {
+						if _, err := conn.Read(buf); err != nil {
+							select {
+							case conn2Closed <- struct{}{}:
+							default:
+							}
+							return
+						}
+					}
+				}()
+			}
+		})
+
+		db := newTestStore(t)
+		usageHandler := &raceSafeUsageHandler{}
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetUsageEventHandler(usageHandler)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-stable", true })
+
+		observedCh := make(chan ObservationEvent, 16)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case ev := <-observedCh:
+			if ev.ForceGapAdvance {
+				t.Fatalf("initial subscribe observe should not set ForceGapAdvance: %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial observe")
+		}
+
+		// Clean TrialHold #1 sets cleanTrialHoldDisconnect=true while obs.observed==true.
+		middleware.EngageProcessTrialHold()
+		qctx1, qcancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+		defer qcancel1()
+		if err := manager.QuiesceForTrialHold(qctx1); err != nil {
+			t.Fatalf("QuiesceForTrialHold #1: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		middleware.ReleaseProcessTrialHold()
+
+		select {
+		case <-conn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn2 SUBSCRIBE")
+		}
+		select {
+		case <-conn2Closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn2 to be closed unread")
+		}
+		waitFor(t, func() bool { return manager.Status().SourceContinuityRisk })
+		qctx2, qcancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+		defer qcancel2()
+		if err := manager.QuiesceForTrialHold(qctx2); err != nil {
+			t.Fatalf("QuiesceForTrialHold #2: %v", err)
+		}
+		discMu.Lock()
+		heldDisc := len(disconnects)
+		discMu.Unlock()
+		if heldDisc != 0 {
+			t.Fatalf("expected zero disconnect DB writes during TrialHold #2, got %v", disconnects)
+		}
+
+		// Releasing TrialHold #2 must reconnect with ForceGapAdvance=true and persist disconnect.
+		middleware.ReleaseProcessTrialHold()
+		select {
+		case ev := <-observedCh:
+			if !ev.ForceGapAdvance {
+				t.Fatalf("expected ForceGapAdvance=true after conn2 closed unread, got %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn3 reconnect observation")
+		}
+		discMu.Lock()
+		postDisc := len(disconnects)
+		discMu.Unlock()
+		if postDisc == 0 || !manager.Status().SourceContinuityRisk || usageHandler.Count() != 0 {
+			t.Fatalf("reconnect after unread conn2 close failed invariants: disconnects=%v status=%+v ids=%v", disconnects, manager.Status(), usageHandler.RequestIDs())
+		}
+	})
+
+	t.Run("pre_observe_seq_gate_prevents_dial_and_post_subscribe_pre_seq_failure_fails_closed", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		var preSeqOK atomic.Bool
+		preSeqOK.Store(false)
+		conn2Entered := make(chan struct{}, 1)
+		conn2Closed := make(chan struct{}, 1)
+		srv := newScriptedSubscribeConnServer(t, func(attempt int32, conn net.Conn) {
+			if attempt == 2 {
+				// Pre-Subscribe gate already passed; flip preSeqOK=false right before SUBSCRIBE ack.
+				preSeqOK.Store(false)
+				conn2Entered <- struct{}{}
+				go func() {
+					buf := make([]byte, 1)
+					for {
+						if _, err := conn.Read(buf); err != nil {
+							select {
+							case conn2Closed <- struct{}{}:
+							default:
+							}
+							return
+						}
+					}
+				}()
+			}
+		})
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-preseq", true })
+		manager.SetPreObserveSeqFunc(func(context.Context) (int64, bool) {
+			return 11, preSeqOK.Load()
+		})
+
+		observedCh := make(chan ObservationEvent, 16)
+		var discMu sync.Mutex
+		var disconnects []string
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, transport string) {
+			discMu.Lock()
+			disconnects = append(disconnects, transport)
+			discMu.Unlock()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		// Pre-Subscribe gate must prevent any SUBSCRIBE attempt while preSeqOK is false.
+		time.Sleep(60 * time.Millisecond)
+		if attempts := srv.subAttempts.Load(); attempts != 0 || manager.Status().SourceContinuityRisk {
+			t.Fatalf("pre-Subscribe gate allowed subscribe attempts=%d or latched risk=%v", attempts, manager.Status().SourceContinuityRisk)
+		}
+
+		preSeqOK.Store(true)
+		select {
+		case ev := <-observedCh:
+			if ev.ForceGapAdvance {
+				t.Fatalf("initial observe unexpected ForceGapAdvance: %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial observe")
+		}
+
+		// Clean TrialHold #1 sets cleanTrialHoldDisconnect=true while obs.observed==true.
+		middleware.EngageProcessTrialHold()
+		qctx, qcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer qcancel()
+		if err := manager.QuiesceForTrialHold(qctx); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		middleware.ReleaseProcessTrialHold()
+
+		select {
+		case <-conn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn2 SUBSCRIBE")
+		}
+		select {
+		case <-conn2Closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn2 to be closed unread")
+		}
+		waitFor(t, func() bool {
+			discMu.Lock()
+			n := len(disconnects)
+			discMu.Unlock()
+			return n >= 1 && manager.Status().SourceContinuityRisk
+		})
+
+		preSeqOK.Store(true)
+		select {
+		case ev := <-observedCh:
+			if !ev.ForceGapAdvance {
+				t.Fatalf("expected ForceGapAdvance=true after post-Subscribe preSeq abort, got %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for conn3 reconnect observe")
+		}
+		if !manager.Status().SourceContinuityRisk {
+			t.Fatal("expected SourceContinuityRisk=true to remain latched")
+		}
+	})
+}
+
+func TestConsumeSubscribeUncleanCancelAndTrialHoldDisconnectNotification(t *testing.T) {
+	t.Run("unclean_mid_frame_cancel_persists_disconnect_before_exit_and_advances_new_process", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		usageRepo := identityusage.New(db.SQLDB())
+
+		var clock atomic.Int64
+		clock.Store(100_000)
+		wireCallbacks := func(m *Manager, observedCh chan<- ObservationEvent, discCount *atomic.Int32) {
+			m.SetNowFunc(clock.Load)
+			m.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-cross-proc", true })
+			m.SetPreObserveSeqFunc(func(context.Context) (int64, bool) { return 0, true })
+			m.SetObservationCallbacks(func(ctx context.Context, ev ObservationEvent) error {
+				err := usageRepo.RecordObservedCollectionStart(ctx, identityusageports.ObservedCollectionStart{
+					ObservedAtMS:       ev.ObservedAtMS,
+					RetainedQueue:      ev.RetainedQueue,
+					Transport:          ev.Transport,
+					SourceID:           ev.SourceID,
+					TargetID:           ev.TargetID,
+					Incarnation:        ev.Incarnation,
+					RetentionBudgetMS:  ev.RetentionBudgetMS,
+					ObservedDisableSeq: ev.PreObserveSeq,
+					HasDisableSeq:      ev.PreObserveSeqSet,
+					InitialRunObserve:  ev.InitialRunObserve,
+					ForceGapAdvance:    ev.ForceGapAdvance,
+				})
+				if err == nil && observedCh != nil {
+					observedCh <- ev
+				}
+				return err
+			}, func(ctx context.Context, _ uint64, _ string) {
+				discCount.Add(1)
+				if err := usageRepo.RecordUnreplayedGap(ctx, clock.Load()); err != nil {
+					t.Errorf("RecordUnreplayedGap: %v", err)
+				}
+			})
+		}
+
+		cfg := testConfig(t, "subscribe")
+		m1 := NewManager(cfg, db)
+		obs1 := make(chan ObservationEvent, 8)
+		var disc1 atomic.Int32
+		wireCallbacks(m1, obs1, &disc1)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		m1.Start(ctx1, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+
+		select {
+		case <-obs1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for m1 initial observe")
+		}
+		t0, err := usageRepo.CollectionStartedAtMS(context.Background())
+		if err != nil || t0 != 100_000 {
+			t.Fatalf("CollectionStartedAtMS=%d err=%v, want 100000", t0, err)
+		}
+
+		// Send partial frame so ReadMessageOrPong leaves idle boundary, then cancel.
+		if n := srv.WriteRawToSubscribers("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$40\r\n{\"partial\""); n != 1 {
+			t.Fatalf("WriteRawToSubscribers=%d, want 1", n)
+		}
+		time.Sleep(25 * time.Millisecond)
+		clock.Store(105_000)
+		cancel1()
+		if stopErr := m1.StopAndWait(context.Background()); stopErr != nil && !errors.Is(stopErr, context.Canceled) {
+			t.Fatalf("m1 StopAndWait: %v", stopErr)
+		}
+
+		// Must have already persisted disconnect BEFORE StopAndWait returned.
+		if got := disc1.Load(); got != 1 {
+			t.Fatalf("disconnects persisted before exit = %d, want 1", got)
+		}
+		if !m1.Status().SourceContinuityRisk {
+			t.Fatal("expected m1 SourceContinuityRisk=true after unclean mid-frame cancel")
+		}
+
+		// New Manager process within retention window on same incarnation must advance CollectionStartedAtMS.
+		clock.Store(110_000)
+		m2 := NewManager(cfg, db)
+		obs2 := make(chan ObservationEvent, 8)
+		var disc2 atomic.Int32
+		wireCallbacks(m2, obs2, &disc2)
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		m2.Start(ctx2, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = m2.StopAndWait(context.Background()) }()
+
+		select {
+		case <-obs2:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for m2 observe")
+		}
+		t1, err := usageRepo.CollectionStartedAtMS(context.Background())
+		if err != nil || t1 <= t0 {
+			t.Fatalf("new manager CollectionStartedAtMS=%d err=%v, want > %d (unreplayed gap recorded before m1 exit)", t1, err, t0)
+		}
+	})
+
+	t.Run("unclean_mid_pong_cancel_persists_disconnect_before_exit", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		pingArrived := make(chan struct{}, 1)
+		releasePing := make(chan struct{})
+		defer close(releasePing)
+		var pingOnce atomic.Bool
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
+			ExpectedKey: "secret",
+			BeforePing: func(subscribed bool, _ func(string) error) bool {
+				if subscribed && pingOnce.CompareAndSwap(false, true) {
+					pingArrived <- struct{}{}
+					<-releasePing
+				}
+				return false
+			},
+		})
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-pong-cancel", true })
+		observedCh := make(chan ObservationEvent, 8)
+		var discCount atomic.Int32
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, _ string) {
+			discCount.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       1_000,
+			RetentionBudgetVerified: true,
+		})
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial observe")
+		}
+		select {
+		case <-pingArrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for PING")
+		}
+		cancel()
+		if err := manager.StopAndWait(context.Background()); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("StopAndWait: %v", err)
+		}
+		if got := discCount.Load(); got != 1 {
+			t.Fatalf("mid-PONG unclean cancel persisted disconnects=%d, want 1", got)
+		}
+		if !manager.Status().SourceContinuityRisk {
+			t.Fatal("expected SourceContinuityRisk=true after mid-PONG cancel")
+		}
+	})
+
+	t.Run("unexpected_disconnect_during_trial_hold_does_not_suppress_disconnect_notified", func(t *testing.T) {
+		middleware.SetProcessTrialHoldGate(nil)
+		middleware.ReleaseProcessTrialHold()
+		defer middleware.ReleaseProcessTrialHold()
+
+		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{ExpectedKey: "secret"})
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "subscribe"), db)
+		manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "inc-hold-disc", true })
+
+		observedCh := make(chan ObservationEvent, 16)
+		var discCount atomic.Int32
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			observedCh <- ev
+			return nil
+		}, func(_ context.Context, _ uint64, _ string) {
+			discCount.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL(),
+			ManagementKey:           "secret",
+			CollectorMode:           "subscribe",
+			Queue:                   "usage",
+			PopSide:                 "left",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       45_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+		select {
+		case <-observedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial observe")
+		}
+
+		// Send partial frame so ReadMessageOrPong exits idle boundary and returns ErrStreamPoisoned
+		// when TrialHold closes the socket, forcing unexpected-disconnect path while TrialHold is active.
+		if n := srv.WriteRawToSubscribers("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$40\r\n{\"partial\""); n != 1 {
+			t.Fatalf("WriteRawToSubscribers=%d, want 1", n)
+		}
+		time.Sleep(25 * time.Millisecond)
+		middleware.EngageProcessTrialHold()
+
+		waitFor(t, func() bool {
+			return srv.SubscribersCount() == 0 && manager.Status().SourceContinuityRisk
+		})
+		qctx, qcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer qcancel()
+		if err := manager.QuiesceForTrialHold(qctx); err != nil {
+			t.Fatalf("QuiesceForTrialHold: %v", err)
+		}
+		if got := discCount.Load(); got != 0 {
+			t.Fatalf("expected 0 disconnect DB writes during TrialHold, got %d", got)
+		}
+
+		// Release TrialHold: disconnectNotified must NOT have been prematurely set when beginPoll()
+		// returned false, so reconnect must fire onUnreplayedDisconnect and ForceGapAdvance=true.
+		middleware.ReleaseProcessTrialHold()
+		select {
+		case ev := <-observedCh:
+			if !ev.ForceGapAdvance {
+				t.Fatalf("expected ForceGapAdvance=true after TrialHold release, got %+v", ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reconnect observation")
+		}
+		if got := discCount.Load(); got < 1 || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("disconnect notification was suppressed across TrialHold: disconnects=%d status=%+v", got, manager.Status())
+		}
+	})
+}
+
+func TestHeartbeatPersistIntervalMS(t *testing.T) {
+	cases := []struct {
+		name     string
+		budgetMS int64
+		verified bool
+		want     int64
+	}{
+		{name: "verified_45s_budget", budgetMS: 45_000, verified: true, want: 11_250},
+		{name: "verified_120s_budget_capped_at_30s", budgetMS: 120_000, verified: true, want: 30_000},
+		{name: "verified_240s_budget_capped_at_30s", budgetMS: 240_000, verified: true, want: 30_000},
+		{name: "verified_7500ms_budget", budgetMS: 7_500, verified: true, want: 1_875},
+		{name: "verified_2000ms_budget", budgetMS: 2_000, verified: true, want: 500},
+		{name: "verified_400ms_budget_floored_at_200ms", budgetMS: 400, verified: true, want: 200},
+		{name: "verified_1ms_budget_floored_at_200ms", budgetMS: 1, verified: true, want: 200},
+		{name: "verified_zero_budget_uses_unverified_default", budgetMS: 0, verified: true, want: 11_250},
+		{name: "verified_negative_budget_uses_unverified_default", budgetMS: -1, verified: true, want: 11_250},
+		{name: "unverified_zero_budget", budgetMS: 0, verified: false, want: 11_250},
+		{name: "unverified_ignores_positive_budget", budgetMS: 2_000, verified: false, want: 11_250},
+		{name: "unverified_ignores_large_budget", budgetMS: 120_000, verified: false, want: 11_250},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := heartbeatPersistIntervalMS(tc.budgetMS, tc.verified); got != tc.want {
+				t.Fatalf("heartbeatPersistIntervalMS(%d, %v) = %d, want %d", tc.budgetMS, tc.verified, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetainedPollHTTPHeartbeatPersistenceCadence(t *testing.T) {
+	runScenario := func(t *testing.T, budgetMS int64, verified bool, probeTimes []int64, wantObserved []int64) {
+		t.Helper()
+		db := newTestStore(t)
+		cfg := testConfig(t, "http")
+		manager := NewManager(cfg, db)
+
+		var obsMu sync.Mutex
+		var observed []int64
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			obsMu.Lock()
+			observed = append(observed, ev.ObservedAtMS)
+			obsMu.Unlock()
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.mu.Lock()
+		manager.cancel = cancel
+		manager.starts = 1
+		manager.status.Collector = "running"
+		manager.mu.Unlock()
+
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          "http://cpa.local",
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			RetentionBudgetMS:       budgetMS,
+			RetentionBudgetVerified: verified,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, cfg.Queue)
+		obs := &pollRunObservationState{}
+		for _, nowMS := range probeTimes {
+			manager.recordRetainedPollSuccess(ctx, 1, "http", runtimeCfg, sourceID, obs, nowMS, 0, false)
+		}
+
+		obsMu.Lock()
+		got := append([]int64(nil), observed...)
+		obsMu.Unlock()
+		if len(got) != len(wantObserved) {
+			t.Fatalf("observed times = %v, want %v", got, wantObserved)
+		}
+		for i := range wantObserved {
+			if got[i] != wantObserved[i] {
+				t.Fatalf("observed[%d] = %d, want %d (all=%v)", i, got[i], wantObserved[i], got)
+			}
+		}
+	}
+
+	t.Run("default_45s_budget_persists_every_11250ms", func(t *testing.T) {
+		runScenario(t, MaxRetainedQueueOutageMS, true,
+			[]int64{10_000, 15_000, 21_249, 21_250, 32_499, 32_500},
+			[]int64{10_000, 21_250, 32_500},
+		)
+	})
+
+	t.Run("large_verified_budget_caps_heartbeat_at_30s", func(t *testing.T) {
+		runScenario(t, 240_000, true,
+			[]int64{10_000, 25_000, 39_999, 40_000, 69_999, 70_000},
+			[]int64{10_000, 40_000, 70_000},
+		)
+	})
+
+	t.Run("short_verified_budget_scales_heartbeat_within_budget", func(t *testing.T) {
+		runScenario(t, 4_000, true,
+			[]int64{10_000, 10_999, 11_000, 11_999, 12_000},
+			[]int64{10_000, 11_000, 12_000},
+		)
+	})
 }

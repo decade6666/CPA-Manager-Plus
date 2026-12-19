@@ -14,58 +14,65 @@ The single build-bound `consumer.json` controls authorization. No fixture, CI
 job, request, environment variable or Runtime observation can change it in a
 running Manager.
 
-The current [CPA v8-only scoped acceptance](evidence/50f91f00332cc9d4abb71d5451851d7ac7d6e0a6a7bd9eb9b8599e39fd203c22.md)
-binds the actual source and destination executions to official CPA `v8.0.55`.
-Both real-process producers passed from immutable implementation
-`9c452dfb52a993dc044ed63d5476fc7e4b11cd6e`
-(tree `371ab37763a0a8fb0dee8e1e683737cbd86fc350`). The build read a clean
-`git archive` of that commit rather than host scratch directories. Race-enabled
-Linux/amd64 test tools and the Runtime Supervisor were newly compiled under an
-unprivileged identity in `golang:1.26.11-bookworm`, then executed in a throwaway
-`debian:bookworm-slim` (`linux/amd64`) container with `--network none`.
+The current [dual-architecture CPA v8.1.29 scoped acceptance](evidence/03e56c7045ce28f1227a804420d58ff4cbba5d5cfc3a22cd3d753f448b9412ed.md)
+binds the actual source and destination executions to official CPA `v8.1.29`
+(`be4991ff33d6b4b9ece4d0f0016dded894f1a551`) across both `linux/amd64` and
+`linux/arm64` under `consumer.json` `schemaVersion: 2`. The loader validates
+both platform sets completely on every call before selecting
+`"linux/" + runtime.GOARCH`, so drift or corruption on either architecture fails
+closed everywhere.
+
+Both real-process Go producers passed from immutable implementation
+`686e9a7ebd182e153a3765afdf81e95bc15d6c8b` (tree
+`4689d06e7415a82766164be48d1e9f48387d2ef5`, `git archive` size `81326080` bytes,
+SHA-256 `de74fddb0dcca1e8c06fc7db78660593f97b8e4994a3ab0af98e6a50303c01c8`)
+inside `--network none` Debian Bookworm containers mounting the official pinned
+`v8.1.29` executables (`TestDestinationRealCPAV8` and
+`TestAdoptionExactCPAV8WithSupervisor` on `linux/amd64` and `linux/arm64`).
+The six AQ-02 CPA `v8.1.29` profile runs (`CPA8-MGMT-MIN-r1`,
+`CPA8-EXTERNAL-SAFETY-r1`, `CPA8-STAGE-r1` across `linux/amd64` and
+`linux/arm64`, 24 JSON outputs executed from
+`727e04f922a0aed0693f57ae37e621cf0dada646`) and all six Go producer manifests
+remain unchanged and byte-verified in `evidence/`.
 
 Each private source profile carried 133 Client Keys. Both source and destination
-were actual pinned CPA `v8.0.55` processes; no v7 executable was mounted or run.
-Readback, effective client authentication, destination identity, Supervisor
-restart and preserved source state were verified. `gatewayPending` remains true.
-The private `legacy_managed` class now denotes a constrained legacy-layout v0
-safe read on CPA v8, not a supported pre-v8 runtime or public Fresh admission.
+were actual pinned CPA `v8.1.29` processes on their respective architectures; no
+pre-v8 executable was mounted or run. Readback, effective client authentication,
+destination identity, Supervisor restart and preserved source state were
+verified. `gatewayPending` remains true. The private `legacy_managed` class
+denotes a constrained legacy-layout v0 safe read on CPA `v8.1.29`, not a
+supported pre-v8 runtime or public Fresh admission.
 
 The current consumer implementation SHA-256 is
-`ae45cef953490090be88fcfe15a1be9a88db67df5e5c40009f8bd4621aa91ec3`.
+`1049afe0e9bd10af803d6525cfb60e62c8e9403a036b780191eaf19b39438874`.
 The independently audited 11-file Runtime execution-chain pin is
-`d4d63b6042e210c76e5bbf918be0a51f30ee4713118e7eeaebd1de2ea40d4d46` (updated from
-`598260a2127acff39b9e202f508325363aabc26a4392cb1952dd25ca05f41431` for
-`apps/runtime-supervisor/internal/lifecycle/destination.go` relocating canonical
-`plugins.dir` to `<gatewayDir>/plugins` with pre-spawn idempotent legacy plugin
-migration).
+`fa4faca228694e8bae70fe016be065bb870aed5e61e4635148db8f014c6c7649`.
 
-| Current chain | Report SHA-256 | Executed source |
-| --- | --- | --- |
-| network resources | `4304e100459d3b64b59c79e537503262c772701bf72454e7ccb9aef5fc78ca3b` | `9c452dfb52a993dc044ed63d5476fc7e4b11cd6e` |
-| legacy-layout v8 resources | `dc8b4d38dc6cf7e9c392114466ad802bd339ba43805c13923a95804df48fd9a2` | `9c452dfb52a993dc044ed63d5476fc7e4b11cd6e` |
-| legacy-managed v8 transition | `86f746906423673a40a9ef47e06a8caf9dcda467bed130ac8c382a2a628f662c` | `9c452dfb52a993dc044ed63d5476fc7e4b11cd6e` |
+| Platform | Chain | Report SHA-256 | Executed source |
+| --- | --- | --- | --- |
+| `linux/amd64` | network resources | `3fb2fa19ac7543dbd3534517ca4009430d3f4abbd5bc2e60e276970ad16dc301` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
+| `linux/amd64` | legacy-layout v8 resources | `0cfbac518098e3fd292d1d3f332a168503b30baa92404c87ebd8fa6ec2a82cf8` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
+| `linux/amd64` | legacy-managed v8 transition | `ec6865e4b6e54e784baa618135162ab27af82b06c0a9cb6676387d8222e9ef61` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
+| `linux/arm64` | network resources | `0ec7bbca6fb85c20a86e3ae6d5af8b8b40bce5c33e8275bf3da3aeeceb96f48d` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
+| `linux/arm64` | legacy-layout v8 resources | `a4761288be9a87f7491019871798c8faebf7abb85a91542300ae137aa87b4abb` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
+| `linux/arm64` | legacy-managed v8 transition | `3f2bb0c80283e5deaddfcc5b9244a9d07e2a43355a64b0e5c48ba26ca610a2a1` | `686e9a7ebd182e153a3765afdf81e95bc15d6c8b` |
 
-Thirteen raw producer outputs were byte-verified; all three manifests were
-already identical and ten report/trace/observation files are new. All 126
-existing `v2` evidence files remain unchanged. The previous
-[acceptance](evidence/0368995912a8905784ac3ede6dd4900028da8737bba25f7b5e0891e01883bbd9.md)
-and earlier historical records are retained unchanged as superseded history, not
-current support evidence. Historical v7 evidence is neither relabeled nor
-executed as a current positive.
+Twenty new content-addressed raw Go producer outputs (`10` per architecture;
+zero shared cross-architecture digests) were byte-verified and imported
+unchanged alongside the six retained Go manifests and 24 retained CPA `v8.1.29`
+AQ-02 outputs. All previously tracked historical `v2` evidence files remain
+untouched, including the superseded `v8.1.29`
+[acceptance](evidence/efcdd2de1955f91bb8dcb04ceb6fb66ee4c23eea71e617ddee5fb9245617dda4.md),
+superseded `v8.1.12`
+[acceptance](evidence/16aca29a2613d479db10d8bab5cf97fa6fadb999203ea65ad2ae1c1d678e496b.md),
+and superseded `v8.0.55`
+[acceptance](evidence/50f91f00332cc9d4abb71d5451851d7ac7d6e0a6a7bd9eb9b8599e39fd203c22.md).
 
-The three original fixed-CPA8 AQ reports retain their selected traces, original
-runner `8935bce5ea7ce994185ee97acb8a4fdbd9cdd6cc` and tree
-`b636fae617e9fb19eea938bfe3b6e1fb54af3ac5`. The six AQ tools were byte-compared
-with that revision and are unchanged. Their original limited, unknown, failed
-and aborted boundaries are not promoted. The separate [independent byte/provenance
-audit](evidence/485a8c68a9fd573f2179d2ea8cdf79605adea74ecdb14fb27c59a78bcd7248e8.md)
-completed with GO and no findings (audited by read-only `QualByteAuditCarbon`,
-actual runtime model `oracle-cpa/gemini-4-carbon-high`).
-
-This private renewal does not certify public Gateway activation, five-mode UI,
-SSE/WebSocket, live provider/OAuth accounts, Native installation, arm64, other
-operating systems, arbitrary External topology or future CPA major versions.
+This scoped dual-architecture renewal does not certify public Gateway
+activation, five-mode UI, SSE/WebSocket, live provider/OAuth accounts, Native
+installation, architectures other than `linux/amd64` and `linux/arm64`,
+non-Linux operating systems, arbitrary External topology or future CPA major
+versions.
 
 
 To accept a consumer, independent review must first identify the exact original
@@ -83,15 +90,15 @@ must separately accept legacy staging transition.
 | Dimension | Enforced values |
 | --- | --- |
 | `target` | `exact_cpa_v8_artifact`, `bounded_v8_management_surface`, `manager_owned_exact_v8_destination` |
-| `sourceTransport` | `none`, `bounded_v8_direct_safe_read`, `pinned_legacy_cpa_v8_0_55_direct_safe_read` |
+| `sourceTransport` | `none`, `bounded_v8_direct_safe_read`, `pinned_legacy_cpa_v8_1_29_direct_safe_read` |
 | `destinationTransport` | `external_connection`, `manager_runtime_private_v1` |
-| `config` | `cpa_v8`, `cpa_v8_0_55_source_to_cpa_v8_destination` |
+| `config` | `cpa_v8`, `cpa_v8_1_29_source_to_cpa_v8_destination` |
 | `mode` | `fresh_new_managed`, `fresh_connect_external`, `fresh_adopt_network_existing`, `fresh_adopt_legacy_managed` |
 
 The enforced limitation vocabulary is `management_generation_v8`,
 `exact_cpa_v8_artifact_identity`, `read_only_bounded_safe_read`,
 `direct_transport_no_proxy_no_redirect`, `client_api_keys_only`,
-`legacy_source_profile_cpa_v8_0_55`, `source_preserved` and `gateway_pending`,
+`legacy_source_profile_cpa_v8_1_29`, `source_preserved` and `gateway_pending`,
 with a fixed set per consumer. These keys map to facts the code actually checks;
 they are not review prose. `client_api_keys_only` is a `legacy_managed` limitation
 only: a network adoption migrates credentials, gateway configuration and the
@@ -155,8 +162,11 @@ consumer binding
   -> transition observation (source profile, exact target, implementation digest, facts)
 ```
 
-The checked-in manifest is content-addressed under
-`evidence/4aa6eaeda49ddfa624ea562f5b9425544f8abf5bf0343e34fc3b2b3d6235d4df.json`.
+The checked-in per-platform transition manifests are content-addressed under
+`evidence/b40f651cb3f7058446845a8cf4644e7b2bf5e8bf3391171e3033fce6e01d3532.json`
+(`linux/amd64`) and
+`evidence/528dc18a5759796419a35d49498635798a818be8f44c6808bde385212b2e2ac1.json`
+(`linux/arm64`).
 The per-run report and sanitized observation are generated by the exact-CPA CI
 job as `fresh-legacy-transition-report.json` and
 `fresh-legacy-transition.json`; acceptance must pin those exact bytes. This case
@@ -165,11 +175,13 @@ r4 `CPA8-STAGE-r1` report case refs. `network_existing` must not carry the field
 and only a fully validated chain sets `StagingV8TransitionQualified`; ordinary
 profile evidence never does.
 
-The accepted legacy-managed source profile is exact, not a version range: CPA
-`v8.0.55` (`X-CPA-VERSION: 8.0.55`), archive SHA-256
-`4cd593251db85e50c820f42e6ea5cecdd05f902201d3dbdb025671d4f306a123` and Linux
-amd64 executable SHA-256
-`e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7`.
+The accepted legacy-managed source profile is exact per platform, not a version
+range: CPA `v8.1.29` (`X-CPA-VERSION: 8.1.29`), archive SHA-256
+`bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77` / executable
+`1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c` (`linux/amd64`)
+and archive SHA-256
+`2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9` / executable
+`27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f` (`linux/arm64`).
 The adapter checks the authenticated endpoint's version header and constrained
 legacy-shaped v0 response; it does not remotely attest executable bytes. The
 binary hashes identify the CI executable, not arbitrary operator-selected
@@ -191,12 +203,16 @@ consumer.adoptionEvidence
 
 The retained `CPA8-STAGE-r1` report and its `AQ04-S*` case refs remain
 background profile evidence. They are **not** used to prove client-key replay,
-and the new resource cases are not inserted into the immutable r4 report. The
-checked-in resource manifests are
-`evidence/41725ced527fa1221e32d4f0aabd9b3a7709dd454cc2761165e8e375bd9db6a2.json`
-(network) and
-`evidence/9305f4fa655d918079be6227113877cf28c22f234bead1daef0981dee67967ce.json`
-(legacy). CI emits per-class
+and the new resource cases are not inserted into the immutable r4 report.
+The checked-in per-platform resource manifests are
+`evidence/3fc5d5e8612596c44e9047bd4e6cf3a44f27169bed57b16976520053d17b2be5.json`
+(`linux/amd64` network),
+`evidence/a0ebc55a4336fa91bf7528f09c647f9b9000a88c7fbd775824ba3e7a97a37829.json`
+(`linux/amd64` legacy),
+`evidence/0316c8b53795747cb3064754581e0dd54c5e2774fef56e299fdd5a9b909880a0.json`
+(`linux/arm64` network), and
+`evidence/58e697b05913d60d001f1c733df941dab3004318f66216b834c557496f3284ab.json`
+(`linux/arm64` legacy). CI emits per-class
 `fresh-adoption-resource-{network,legacy}-{manifest,report,read,replay,verify,authority}.json`
 from the real process run. Source read, destination replay, destination
 verification and legacy staging transition are four separate proofs: a valid
@@ -235,10 +251,17 @@ previous independent re-verification record
 the historical 2026-11-15 renewal
 `1d9c68bc18ad51f8abf7955e9c25e9cc3262779b1b2ccd9e29eb53081c5f867c`, the
 superseded CPA v8-only renewals `a8230400f8defdb46d7adb38b6be0872f7b7d337d6d69b63af56f341ad5e30a1`
-and `41ab4005c260ef24064cd8fa6a7a9cee88b9a2644e77bd4c2e1f10290ba8f265`, and the current
-CPA v8-only acceptance `0368995912a8905784ac3ede6dd4900028da8737bba25f7b5e0891e01883bbd9`,
-backed by actual CPA `v8.0.55` source-read, destination-replay and verification
-evidence. The executor's per-item gate is what keeps the four-kind breadth of
+and `41ab4005c260ef24064cd8fa6a7a9cee88b9a2644e77bd4c2e1f10290ba8f265`, the
+superseded CPA `v8.0.55` acceptances `0368995912a8905784ac3ede6dd4900028da8737bba25f7b5e0891e01883bbd9`
+and `50f91f00332cc9d4abb71d5451851d7ac7d6e0a6a7bd9eb9b8599e39fd203c22`, the
+superseded dual-architecture CPA `v8.1.12` acceptance
+`16aca29a2613d479db10d8bab5cf97fa6fadb999203ea65ad2ae1c1d678e496b`, the
+superseded dual-architecture CPA `v8.1.29` acceptance
+`efcdd2de1955f91bb8dcb04ceb6fb66ee4c23eea71e617ddee5fb9245617dda4`, and the
+current dual-architecture CPA `v8.1.29` acceptance
+`03e56c7045ce28f1227a804420d58ff4cbba5d5cfc3a22cd3d753f448b9412ed`, backed by
+actual CPA `v8.1.29` source-read, destination-replay and verification evidence
+across both `linux/amd64` and `linux/arm64`. The executor's per-item gate is what keeps the four-kind breadth of
 `network_existing` honest: an item is copied only when the record's decision for
 its own reference is `migrate`. The
 record and the gate are computed from one pinned resolver,
@@ -271,7 +294,7 @@ of `consumerImplementationSHA256`, so changing that execution chain invalidates
 any later accepted consumer record.
 
 Controlled real-process CI for `legacy_managed` launches official pinned CPA
-`v8.0.55` with a legacy-layout configuration. The source stays live and
+`v8.1.29` with a legacy-layout configuration. The source stays live and
 byte-preserved while Fresh reads its authenticated v0 compatibility endpoint.
 The existing Supervisor `StageDestination` child operation creates a separate
 Manager-owned destination using the same exact v8 candidate; its ownership,

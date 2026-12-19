@@ -57,12 +57,58 @@ import {
   type PriceDraft,
   type ServiceTierDraft,
 } from '@/features/monitoring/model/modelPricesPageModel';
-import { readModelPricesPageUiState, writeModelPricesPageUiState } from './modelPricesPageUiState';
+import {
+  MODEL_PRICE_DEFAULT_PAGE_SIZE,
+  MODEL_PRICE_PAGE_SIZE_OPTIONS,
+  normalizeModelPricePageSize,
+  readModelPricesPageUiState,
+  writeModelPricesPageUiState,
+  type ModelPricesPageUiState,
+} from './modelPricesPageUiState';
 import styles from './ModelPricesPage.module.scss';
 
 const FILTERS: ModelPriceFilter[] = ['all', 'missing', 'candidates', 'saved'];
-const MODEL_PRICE_DEFAULT_PAGE_SIZE = 50;
-const MODEL_PRICE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
+
+const resolveModelPriceMutationError = (
+  error: unknown,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  mode: 'save' | 'sync'
+): string => {
+  const code = getUsageServiceErrorCode(error);
+  if (code === 'model_price_structure_locked_by_usage_archive') {
+    return t('model_prices.structure_locked_by_usage_archive');
+  }
+  if (mode === 'save') {
+    if (code) {
+      return t(`usage_service_errors.${code}`, {
+        defaultValue: t('usage_service_errors.request_failed'),
+      });
+    }
+    if (error instanceof Error && error.message) {
+      return error.message;
+    }
+    return t('usage_service_errors.request_failed');
+  }
+
+  if (code && code !== 'request_failed' && code !== 'model_price_sync_failed') {
+    const detail = t(`usage_service_errors.${code}`, {
+      defaultValue: t('usage_service_errors.request_failed'),
+    });
+    return `${t('usage_stats.model_price_sync_failed')}: ${detail}`;
+  }
+
+  const rawMessage =
+    error instanceof Error && error.message
+      ? error.message
+      : typeof error === 'string' && error
+        ? error
+        : t('common.unknown_error');
+  const detail =
+    rawMessage === 'model_price_sync_requires_usage_service'
+      ? t('usage_stats.model_price_sync_requires_usage_service')
+      : rawMessage;
+  return `${t('usage_stats.model_price_sync_failed')}: ${detail}`;
+};
 
 export function ModelPricesPage() {
   const { t } = useTranslation();
@@ -93,10 +139,15 @@ export function ModelPricesPage() {
       ? (queryFilter as ModelPriceFilter)
       : null;
   const lastAppliedQueryFilterRef = useRef<ModelPriceFilter | null>(validQueryFilter);
-  const initialUiState = useRef(readModelPricesPageUiState());
-  const [search, setSearch] = useState(() => initialUiState.current.search);
+  const persistedUiStateBaselineRef = useRef<ModelPricesPageUiState>(readModelPricesPageUiState());
+  const filterOverriddenByUrlRef = useRef<boolean>(Boolean(validQueryFilter));
+  const hasUserMutatedUiStateRef = useRef<boolean>(false);
+  const [search, setSearch] = useState(() => persistedUiStateBaselineRef.current.search);
   const [filter, setFilter] = useState<ModelPriceFilter>(
-    () => validQueryFilter ?? initialUiState.current.filter
+    () => validQueryFilter ?? persistedUiStateBaselineRef.current.filter
+  );
+  const [persistedPageSize, setPersistedPageSize] = useState<number>(
+    () => persistedUiStateBaselineRef.current.pageSize
   );
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -148,6 +199,11 @@ export function ModelPricesPage() {
     }),
     [summary]
   );
+  const handlePageSizeChange = useCallback((nextPageSize: number) => {
+    hasUserMutatedUiStateRef.current = true;
+    setPersistedPageSize(normalizeModelPricePageSize(nextPageSize));
+  }, []);
+
   const {
     page: currentPage,
     setPage,
@@ -159,6 +215,8 @@ export function ModelPricesPage() {
     pageItems: paginatedRows,
   } = useClientPagination(visibleRows, {
     initialPageSize: MODEL_PRICE_DEFAULT_PAGE_SIZE,
+    pageSize: persistedPageSize,
+    onPageSizeChange: handlePageSizeChange,
     resetDeps: [modelPricesScopeKey, search, filter],
   });
 
@@ -185,13 +243,25 @@ export function ModelPricesPage() {
         : styles.statusPillSuccess;
 
   useEffect(() => {
-    writeModelPricesPageUiState({ search, filter });
-  }, [filter, search]);
+    if (filterOverriddenByUrlRef.current && !hasUserMutatedUiStateRef.current) {
+      return;
+    }
+    const nextState: ModelPricesPageUiState = {
+      search,
+      filter: filterOverriddenByUrlRef.current
+        ? persistedUiStateBaselineRef.current.filter
+        : filter,
+      pageSize: persistedPageSize,
+    };
+    persistedUiStateBaselineRef.current = nextState;
+    writeModelPricesPageUiState(nextState);
+  }, [filter, persistedPageSize, search]);
 
   useEffect(() => {
     if (validQueryFilter !== lastAppliedQueryFilterRef.current) {
       lastAppliedQueryFilterRef.current = validQueryFilter;
       if (validQueryFilter) {
+        filterOverriddenByUrlRef.current = true;
         setFilter(validQueryFilter);
       }
     }
@@ -246,19 +316,6 @@ export function ModelPricesPage() {
     setSyncResult(null);
   }, [modelPricesScopeKey]);
 
-  const resolveActionErrorMessage = (error: unknown, fallbackMessage: string): string => {
-    const code = getUsageServiceErrorCode(error);
-    if (code) {
-      return t(`usage_service_errors.${code}`, { defaultValue: fallbackMessage });
-    }
-    if (error instanceof Error && error.message) {
-      return error.message === 'model_price_sync_requires_usage_service'
-        ? t('usage_stats.model_price_sync_requires_usage_service')
-        : error.message;
-    }
-    return fallbackMessage;
-  };
-
   const handleRefresh = useCallback(async () => {
     if (saveInFlightRef.current || syncInFlightRef.current) return;
     setSummaryRefreshNonce((current) => current + 1);
@@ -295,8 +352,7 @@ export function ModelPricesPage() {
       }
     } catch (error: unknown) {
       if (syncTokenRef.current !== token) return;
-      const message = resolveActionErrorMessage(error, t('common.unknown_error'));
-      showNotification(`${t('usage_stats.model_price_sync_failed')}: ${message}`, 'error');
+      showNotification(resolveModelPriceMutationError(error, t, 'sync'), 'error');
     } finally {
       if (syncTokenRef.current === token) {
         syncInFlightRef.current = false;
@@ -326,10 +382,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;
@@ -368,10 +421,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;
@@ -397,10 +447,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;
@@ -550,6 +597,7 @@ export function ModelPricesPage() {
                 className={styles.compactInput}
                 value={search}
                 onChange={(event) => {
+                  hasUserMutatedUiStateRef.current = true;
                   setSearch(event.target.value);
                   setPage(1);
                 }}
@@ -560,10 +608,10 @@ export function ModelPricesPage() {
                       type="button"
                       className={styles.searchClear}
                       onClick={() => {
+                        hasUserMutatedUiStateRef.current = true;
                         setSearch('');
                         setPage(1);
                       }}
-                      aria-label={t('common.clear', { defaultValue: 'Clear' })}
                       title={t('common.clear', { defaultValue: 'Clear' })}
                     >
                       <IconX size={15} />
@@ -577,7 +625,23 @@ export function ModelPricesPage() {
             <SegmentedTabs<ModelPriceFilter>
               items={filterTabItems}
               activeTab={filter}
+              allowReselect
               onChange={(nextFilter) => {
+                const wasUrlOverridden = filterOverriddenByUrlRef.current;
+                if (!wasUrlOverridden && nextFilter === filter) {
+                  return;
+                }
+                filterOverriddenByUrlRef.current = false;
+                hasUserMutatedUiStateRef.current = true;
+                if (wasUrlOverridden && nextFilter === filter) {
+                  const nextState: ModelPricesPageUiState = {
+                    search,
+                    filter: nextFilter,
+                    pageSize: persistedPageSize,
+                  };
+                  persistedUiStateBaselineRef.current = nextState;
+                  writeModelPricesPageUiState(nextState);
+                }
                 setFilter(nextFilter);
                 setPage(1);
               }}

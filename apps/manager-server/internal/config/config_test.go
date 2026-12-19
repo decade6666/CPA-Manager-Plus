@@ -670,11 +670,262 @@ func clearConfigEnv(t *testing.T) {
 		"CPAMP_RUNTIME_TOKEN_FILE",
 		"CPAMP_RUNTIME_DATA_DIR",
 		"CPAMP_RUNTIME_JOURNAL_PATH",
+		"CPAMP_PUBLIC_ORIGIN",
 		"USAGE_ARCHIVE_RETENTION_ENABLED",
 		"USAGE_ARCHIVE_RETENTION_DAYS",
 
 		"PANEL_PATH",
+		EdgeAuthSameOriginCookiesEnvKey,
 	} {
 		t.Setenv(key, "")
 	}
+}
+
+func TestEdgeAuthSameOriginCookiesDefaultsOffAndHonorsExplicitOptIn(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"httpAddr":"127.0.0.1:18317"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv(configEnvKey, cfgPath)
+
+	cfg, err := LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies defaulted to true, want false")
+	}
+	if EdgeAuthSameOriginCookiesFromEnv() {
+		t.Fatal("EdgeAuthSameOriginCookiesFromEnv() defaulted to true, want false")
+	}
+
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "true")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() with env error = %v", err)
+	}
+	if !cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies did not honor CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true")
+	}
+	if !EdgeAuthSameOriginCookiesFromEnv() {
+		t.Fatal("EdgeAuthSameOriginCookiesFromEnv() did not honor CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true")
+	}
+
+	// File opt-in works when env is unset, and explicit env=false overrides file opt-in.
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "")
+	if err := os.WriteFile(cfgPath, []byte(`{"httpAddr":"127.0.0.1:18317","edgeAuthSameOriginCookies":true}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() file opt-in error = %v", err)
+	}
+	if !cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies did not honor config file opt-in")
+	}
+
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "false")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() env override error = %v", err)
+	}
+	if cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=false did not override config file opt-in")
+	}
+}
+
+func TestLoadPublicOriginTrimsEnvironment(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"httpAddr":"127.0.0.1:18317"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv(configEnvKey, cfgPath)
+
+	cfg, err := LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.PublicOrigin != "" {
+		t.Fatalf("PublicOrigin = %q, want empty", cfg.PublicOrigin)
+	}
+
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "  http://192.168.1.50:18317  ")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() with CPAMP_PUBLIC_ORIGIN error = %v", err)
+	}
+	if cfg.PublicOrigin != "http://192.168.1.50:18317" {
+		t.Fatalf("PublicOrigin = %q, want %q", cfg.PublicOrigin, "http://192.168.1.50:18317")
+	}
+}
+
+func TestReadSecretWithFallbackSourceMatchesLegacyAuthority(t *testing.T) {
+	dir := t.TempDir()
+	readablePrimary := filepath.Join(dir, "primary.key")
+	emptyPrimary := filepath.Join(dir, "empty.key")
+	missingPrimary := filepath.Join(dir, "missing.key")
+	readableLegacy := filepath.Join(dir, "legacy.key")
+	readableDefault := filepath.Join(dir, "default.key")
+
+	for path, body := range map[string]string{
+		readablePrimary: "primary-secret\n",
+		emptyPrimary:    "   \n",
+		readableLegacy:  "legacy-file-secret\n",
+		readableDefault: "default-file-secret\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		primaryEnv     string
+		primaryFileEnv string
+		legacyEnv      string
+		legacyFileEnv  string
+		defaultPath    string
+		wantVal        string
+		wantSource     string
+	}{
+		{
+			name:           "readable primary file beats legacy inline and default",
+			primaryFileEnv: readablePrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "primary-secret",
+			wantSource:     readablePrimary,
+		},
+		{
+			name:           "missing primary file does not fall through to legacy or default",
+			primaryFileEnv: missingPrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "",
+			wantSource:     "",
+		},
+		{
+			name:           "empty primary file does not fall through to legacy or default",
+			primaryFileEnv: emptyPrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "",
+			wantSource:     "",
+		},
+		{
+			name:          "missing legacy file does not fall through to default",
+			legacyFileEnv: missingPrimary,
+			defaultPath:   readableDefault,
+			wantVal:       "",
+			wantSource:    "",
+		},
+		{
+			name:        "default file reports provenance path",
+			defaultPath: readableDefault,
+			wantVal:     "default-file-secret",
+			wantSource:  readableDefault,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_PRIMARY_KEY", tc.primaryEnv)
+			t.Setenv("TEST_PRIMARY_KEY_FILE", tc.primaryFileEnv)
+			t.Setenv("TEST_LEGACY_KEY", tc.legacyEnv)
+			t.Setenv("TEST_LEGACY_KEY_FILE", tc.legacyFileEnv)
+
+			gotVal, gotSource := readSecretWithFallbackSource(
+				"TEST_PRIMARY_KEY",
+				"TEST_LEGACY_KEY",
+				"TEST_PRIMARY_KEY_FILE",
+				"TEST_LEGACY_KEY_FILE",
+				tc.defaultPath,
+			)
+			if gotVal != tc.wantVal || gotSource != tc.wantSource {
+				t.Fatalf("readSecretWithFallbackSource() = (%q, %q), want (%q, %q)", gotVal, gotSource, tc.wantVal, tc.wantSource)
+			}
+			if legacyVal := readSecretWithFallback(
+				"TEST_PRIMARY_KEY",
+				"TEST_LEGACY_KEY",
+				"TEST_PRIMARY_KEY_FILE",
+				"TEST_LEGACY_KEY_FILE",
+				tc.defaultPath,
+			); legacyVal != tc.wantVal {
+				t.Fatalf("readSecretWithFallback() = %q, want %q", legacyVal, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestLoadDataDirEnvPrecedence(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	t.Run("USAGE_DATA_DIR takes precedence over CPAMP_DATA_DIR", func(t *testing.T) {
+		usageDir := filepath.Join(t.TempDir(), "usage-data")
+		cpampDir := filepath.Join(t.TempDir(), "cpamp-data")
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", usageDir)
+		t.Setenv("CPAMP_DATA_DIR", cpampDir)
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		if cfg.DataDir != usageDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, usageDir)
+		}
+		if wantDB := filepath.Join(usageDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+
+	t.Run("CPAMP_DATA_DIR is used when USAGE_DATA_DIR is unset", func(t *testing.T) {
+		cpampDir := filepath.Join(t.TempDir(), "cpamp-data")
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", "")
+		t.Setenv("CPAMP_DATA_DIR", cpampDir)
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		if cfg.DataDir != cpampDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, cpampDir)
+		}
+		if wantDB := filepath.Join(cpampDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+
+	t.Run("default data dir is used when both env vars are unset", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", "")
+		t.Setenv("CPAMP_DATA_DIR", "")
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		wantDir := filepath.Join(configDir, "data")
+		if cfg.DataDir != wantDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, wantDir)
+		}
+		if wantDB := filepath.Join(wantDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
 }

@@ -245,7 +245,7 @@ func TestUpdateCheckHandlerSlotRoutesAndAuth(t *testing.T) {
 	}
 
 	svc := updatechecksvc.New(st, "v2.0.0-beta.1", strings.Repeat("b", 40), false)
-	svc.WithLauncherClient(client)
+	svc.WithLauncherClient(client).WithHostPlatform("linux", "amd64")
 	var snapshotFail bool
 	svc.WithPreSlotSnapshot(func(_ context.Context, target string) (string, int, error) {
 		if snapshotFail {
@@ -518,7 +518,7 @@ func TestUpdateCheckHandlerPreSwitchFenceWithAppContextAndTrialHoldGate(t *testi
 	}
 
 	appCtx := app.FromExisting(cfg, st, nil, time.Now().UnixMilli(), nil, nil, nil, "cpamp")
-	appCtx.UpdateCheckService.WithLauncherClient(client)
+	appCtx.UpdateCheckService.WithLauncherClient(client).WithHostPlatform("linux", "amd64")
 	h := &Handler{App: appCtx}
 
 	gate := middleware.NewTrialHoldGate(false, tokenFile)
@@ -754,7 +754,7 @@ func TestUpdateCheckHandlerSlotSwitchClientAttemptIDValidationAndPassthrough(t *
 	}
 
 	appCtx := app.FromExisting(cfg, st, nil, time.Now().UnixMilli(), nil, nil, nil, "cpamp")
-	appCtx.UpdateCheckService.WithLauncherClient(launcherClient)
+	appCtx.UpdateCheckService.WithLauncherClient(launcherClient).WithHostPlatform("linux", "amd64")
 	h := &Handler{App: appCtx}
 
 	// Malformed attempt_id on activate -> 400 invalid_request
@@ -784,5 +784,96 @@ func TestUpdateCheckHandlerSlotSwitchClientAttemptIDValidationAndPassthrough(t *
 	h.Handle(okRbRec, okRb)
 	if okRbRec.Code != http.StatusAccepted || capturedRollbackAttemptID != rbID {
 		t.Fatalf("expected rollback 202 with forwarded attempt_id=%q, got code=%d captured=%q body=%s", rbID, okRbRec.Code, capturedRollbackAttemptID, okRbRec.Body.String())
+	}
+}
+
+func TestUpdateCheckHandlerSurfacesPrepareOperationErrorDetail(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	seedUpdateCheckFixture(t, st, "v2.0.0-beta.2")
+
+	const detail = "github.com: HTTP 502"
+	launcherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/launcher/slot/prepare":
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(updatechecksvc.SlotPrepareOperation{
+				ID:            "prep-err",
+				TargetVersion: "v2.0.0-beta.2",
+				Phase:         "failed",
+				ErrorCode:     "archive_download_failed",
+				ErrorDetail:   detail,
+			})
+		case "/v1/launcher/slot/status":
+			_ = json.NewEncoder(w).Encode(updatechecksvc.LauncherSlotStatus{
+				Supported:   true,
+				Mode:        "docker",
+				BaseVersion: "v2.0.0-beta.1",
+				State:       "none",
+				StagedSlots: []string{},
+				PrepareOperation: &updatechecksvc.SlotPrepareOperation{
+					ID:            "prep-err",
+					TargetVersion: "v2.0.0-beta.2",
+					Phase:         "failed",
+					ErrorCode:     "archive_download_failed",
+					ErrorDetail:   detail,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer launcherSrv.Close()
+
+	tokFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokFile, []byte("launcher-secret"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	launcherClient, err := updatechecksvc.NewLauncherClient(launcherSrv.URL, tokFile)
+	if err != nil {
+		t.Fatalf("NewLauncherClient: %v", err)
+	}
+
+	svc := updatechecksvc.New(st, "v2.0.0-beta.1", strings.Repeat("b", 40), false)
+	svc.WithLauncherClient(launcherClient).WithHostPlatform("linux", "amd64")
+	h := &Handler{App: &app.Context{
+		Config:             cfg,
+		AdminAuthService:   adminauthsvc.New(cfg, st),
+		UpdateCheckService: svc,
+	}}
+
+	doReq := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		rec := httptest.NewRecorder()
+		h.Handle(rec, req)
+		return rec
+	}
+
+	rec := doReq(http.MethodGet, "/usage-service/updates")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		SelfUpdate *updatechecksvc.SelfUpdateStatus `json:"self_update"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.SelfUpdate == nil || out.SelfUpdate.PrepareOperation == nil {
+		t.Fatalf("expected prepare_operation in self_update, got %+v", out.SelfUpdate)
+	}
+	if out.SelfUpdate.PrepareOperation.ErrorDetail != detail {
+		t.Fatalf("prepare_operation.error_detail = %q, want %q", out.SelfUpdate.PrepareOperation.ErrorDetail, detail)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	su, _ := raw["self_update"].(map[string]any)
+	op, _ := su["prepare_operation"].(map[string]any)
+	if op["error_detail"] != detail {
+		t.Fatalf("raw self_update.prepare_operation.error_detail = %v, want %q", op["error_detail"], detail)
 	}
 }

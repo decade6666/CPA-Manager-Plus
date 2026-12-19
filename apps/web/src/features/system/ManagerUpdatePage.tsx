@@ -37,27 +37,33 @@ import { formatDateTime } from '@/utils/format';
 import { isValidHttpsCDNPrefix } from './cpaUpdateApi';
 import {
   activateManagerSlot,
+  buildOfflineSlotDownloadGuidance,
   createSlotAttemptId,
   DEFAULT_SLOT_CDN_PRESETS,
   deleteManagerStagedSlot,
   fetchManagerUpdateStatus,
+  findMatchedSlotAsset,
   MANAGER_SLOT_MAX_UPLOAD_BYTES,
   ManagerSelfUpdateError,
+  normalizeHostPlatform,
   prepareManagerSlot,
   rollbackManagerSlot,
   uploadManagerSlot,
   type SelfUpdateStatus,
-  type SlotAsset,
   type SlotPrepareOperation,
   type UpdateChannel,
   type UpdateStatus,
 } from './managerUpdateApi';
 import {
   ManagerUpdateDrawer,
+  OfflineSlotPackageGuide,
   RECOVERY_RESTORE_COMMAND,
+  ReleaseNotesContent,
+  type ArchiveFileValidationError,
   type ManagerUpdateDrawerTab,
   type StagedSlotItem,
 } from './ManagerUpdateDrawer';
+import { formatReleaseContent } from './releaseNotesFormatter';
 import {
   useManagerUpdates,
   type SelfUpdateObservationToken,
@@ -75,7 +81,10 @@ const CHANNELS: UpdateChannel[] = ['auto', 'stable', 'rc', 'beta'];
 const RECONNECT_TIMEOUT_MS = 90_000;
 const RECONNECT_POLL_INTERVAL_MS = 2_000;
 const PREPARE_POLL_INTERVAL_MS = 1_000;
-const SLOT_FILENAME_VERSION_RE = /^cpamp-slot_(.+)_linux_(amd64|arm64)\.tar\.gz$/;
+const SLOT_FILENAME_VERSION_RE =
+  /^cpamp-slot_(.+)_linux_(amd64|arm64)(?:\s*\(\d+\))?\.tar\.gz$/;
+const SLOT_FILENAME_ARCH_RE =
+  /^cpamp-slot_.+_linux_(amd64|arm64)(?:\s*\(\d+\))?\.tar\.gz$/i;
 const CANONICAL_TAG_RE =
   /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:rc|beta|alpha)(?:\.[0-9A-Za-z-]+)?)?$/;
 const EXPLICIT_REJECTION_HTTP_STATUSES = new Set([400, 401, 403, 404, 409, 413, 422]);
@@ -146,14 +155,6 @@ function compareSemver(aRaw: string, bRaw: string): number | null {
   return 0;
 }
 
-function extractSummaryFallback(notes: string): string {
-  const lines = notes
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^#{1,6}\s*/, '').trim())
-    .filter(Boolean);
-  return lines.slice(0, 3).join(' ');
-}
-
 function extractErrorState(err: unknown): SlotErrorState {
   if (err instanceof ManagerSelfUpdateError) {
     return { code: err.code, message: err.messageText };
@@ -161,6 +162,13 @@ function extractErrorState(err: unknown): SlotErrorState {
   return {
     code: 'request_failed',
     message: err instanceof Error ? err.message : '',
+  };
+}
+
+function extractPrepareOpError(op: SlotPrepareOperation): SlotErrorState {
+  return {
+    code: op.error_code || 'prepare_failed',
+    message: op.error_detail?.trim() || op.error_code || 'Slot prepare failed',
   };
 }
 
@@ -262,6 +270,10 @@ export function ManagerUpdatePage({
   } | null>(null);
   const slotBusy = slotBusyOp?.scope === connectionScope && slotBusyOp?.gen === connectionGen;
   const [slotError, setSlotError] = useState<SlotErrorState | null>(null);
+  const [dismissedFailedPrepareOp, setDismissedFailedPrepareOp] = useState<{
+    scope: string;
+    signature: string;
+  } | null>(null);
   const [uploadProgressState, setUploadProgressState] = useState<{
     scope: string;
     gen: number;
@@ -531,6 +543,10 @@ export function ManagerUpdatePage({
     setManualRollbackSuppressed(null);
     setSlotCompletedState(null);
     setSlotError(null);
+    setDismissedFailedPrepareOp(null);
+    setInlineUploadFile(null);
+    setOfflineFile(null);
+    setOfflineVersion('');
     setSlotBusyOp(null);
     setUploadProgressState(null);
     setSwitchSubmittingOp(null);
@@ -601,7 +617,9 @@ export function ManagerUpdatePage({
   const baseImageVersion = status?.base_image_version || activeSelfUpdate?.base_version || '';
 
   const stagedSlots = useMemo(() => {
-    const base = activeSelfUpdate?.staged_slots ?? [];
+    const base = Array.isArray(activeSelfUpdate?.staged_slots)
+      ? activeSelfUpdate.staged_slots
+      : [];
     if (optimisticStaged && !base.includes(optimisticStaged)) {
       return [...base, optimisticStaged];
     }
@@ -609,9 +627,12 @@ export function ManagerUpdatePage({
   }, [activeSelfUpdate?.staged_slots, optimisticStaged]);
 
   const targetVersion = info?.release.version ?? '';
-  const targetHasSlotAsset = Boolean(
-    info?.distribution.slot?.assets?.some((asset: SlotAsset) => asset.platform.startsWith('linux/'))
+  const hostPlatform = status?.host_platform;
+  const matchedSlotAsset = useMemo(
+    () => findMatchedSlotAsset(info?.distribution.slot?.assets, hostPlatform),
+    [info?.distribution.slot?.assets, hostPlatform]
   );
+  const targetHasSlotAsset = Boolean(matchedSlotAsset);
   const directSlotUpgradeReady = Boolean(
     available &&
       info &&
@@ -715,6 +736,40 @@ export function ManagerUpdatePage({
   );
   const activePrepareOp = activeSelfUpdate?.prepare_operation ?? null;
   const preparingAsync = isInProgressPhase(activePrepareOp?.phase);
+  const activeFailedPrepareSignature =
+    activePrepareOp?.phase === 'failed'
+      ? `${activePrepareOp.id ?? ''}:${activePrepareOp.target_version ?? ''}:${activePrepareOp.error_code ?? ''}:${activePrepareOp.error_detail ?? ''}`
+      : '';
+  const dismissFailedPrepareOp = useCallback(() => {
+    if (!activeFailedPrepareSignature) {
+      return;
+    }
+    setDismissedFailedPrepareOp({
+      scope: connectionScope,
+      signature: activeFailedPrepareSignature,
+    });
+  }, [activeFailedPrepareSignature, connectionScope]);
+  const hydratedPrepareError = useMemo(() => {
+    if (slotError || slotBusy || !activePrepareOp || activePrepareOp.phase !== 'failed') {
+      return null;
+    }
+    if (
+      dismissedFailedPrepareOp &&
+      dismissedFailedPrepareOp.scope === connectionScope &&
+      dismissedFailedPrepareOp.signature === activeFailedPrepareSignature
+    ) {
+      return null;
+    }
+    return extractPrepareOpError(activePrepareOp);
+  }, [
+    slotError,
+    slotBusy,
+    activePrepareOp,
+    dismissedFailedPrepareOp,
+    connectionScope,
+    activeFailedPrepareSignature,
+  ]);
+  const effectiveSlotError = slotError ?? hydratedPrepareError;
   const preparePollTargetRef = useRef<string | null>(null);
   const preparePollOpIdRef = useRef<string | null>(null);
 
@@ -875,16 +930,12 @@ export function ManagerUpdatePage({
           setSlotBusyOp((prev) => (prev?.scope === connectionScope ? null : prev));
           if (op.phase === 'failed') {
             autoActivateTargetRef.current = null;
-            setSlotError({
-              code: op.error_code || 'prepare_failed',
-              message: op.error_code || 'Slot prepare failed',
-            });
+            setSlotError(extractPrepareOpError(op));
           } else if (op.phase === 'succeeded' && !opIdMismatched) {
             const ver = op.target_version || preparePollTargetRef.current || targetVersion;
+            const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
             const authoritativelyStaged = Boolean(
-              op.target_version
-                ? nextSelf.staged_slots.includes(op.target_version)
-                : ver && nextSelf.staged_slots.includes(ver)
+              op.target_version ? stagedList.includes(op.target_version) : ver && stagedList.includes(ver)
             );
             const capturedAutoTarget = authoritativelyStaged
               ? autoActivateTargetRef.current
@@ -1293,23 +1344,51 @@ export function ManagerUpdatePage({
   ]);
 
   // Inline upload & offline drawer file validation.
-  const validateArchiveFile = (file: File | null): string | null => {
+  const normalizedHostPlatform = normalizeHostPlatform(hostPlatform);
+  const validateArchiveFile = (file: File | null): ArchiveFileValidationError | null => {
     if (!file) return null;
-    if (file.size <= 0) return 'manager_updates.slot_upload_file_empty';
+    if (file.size <= 0) return { key: 'manager_updates.slot_upload_file_empty' };
     if (file.size > MANAGER_SLOT_MAX_UPLOAD_BYTES) {
-      return 'manager_updates.slot_upload_file_too_large';
+      return { key: 'manager_updates.slot_upload_file_too_large' };
+    }
+    const trimmedName = file.name.trim();
+    if (/^cpamp-native-v2_/i.test(trimmedName)) {
+      return { key: 'manager_updates.slot_upload_wrong_native_package' };
+    }
+    if (normalizedHostPlatform === 'linux/amd64' || normalizedHostPlatform === 'linux/arm64') {
+      const slotArchMatch = SLOT_FILENAME_ARCH_RE.exec(trimmedName);
+      if (slotArchMatch) {
+        const actualPlatform = `linux/${slotArchMatch[1].toLowerCase()}`;
+        if (actualPlatform !== normalizedHostPlatform) {
+          return {
+            key: 'manager_updates.slot_upload_arch_mismatch',
+            values: { expected: normalizedHostPlatform, actual: actualPlatform },
+          };
+        }
+      }
     }
     return null;
   };
 
-  const inlineUploadErrorKey = validateArchiveFile(inlineUploadFile);
-  const offlineUploadErrorKey = validateArchiveFile(offlineFile);
+  const inlineUploadError = validateArchiveFile(inlineUploadFile);
+  const offlineUploadError = validateArchiveFile(offlineFile);
 
   const trimmedPrefix = cdnPrefix.trim();
   const cdnPrefixValid = trimmedPrefix !== '' && isValidHttpsCDNPrefix(trimmedPrefix);
   const cdnPresets = activeSelfUpdate?.cdn_presets?.length
     ? activeSelfUpdate.cdn_presets
     : DEFAULT_SLOT_CDN_PRESETS;
+  const offlineDownloadGuidance = useMemo(
+    () =>
+      buildOfflineSlotDownloadGuidance({
+        info,
+        matchedSlotAsset,
+        hostPlatform,
+        cdnPresets,
+        selectedCdnPrefix: trimmedPrefix,
+      }),
+    [info, matchedSlotAsset, hostPlatform, cdnPresets, trimmedPrefix]
+  );
   const offlineVersionTrimmed = offlineVersion.trim();
   const offlineVersionValid = CANONICAL_TAG_RE.test(offlineVersionTrimmed);
   const detectedOfflineVersion = offlineFile
@@ -1317,16 +1396,20 @@ export function ManagerUpdatePage({
     : '';
   const offlineVersionAutoDetected = CANONICAL_TAG_RE.test(detectedOfflineVersion);
 
-  const handleSelectOfflineFile = useCallback((file: File | null) => {
-    setOfflineFile(file);
-    setSlotError(null);
-    if (!file) {
-      setOfflineVersion('');
-      return;
-    }
-    const match = SLOT_FILENAME_VERSION_RE.exec(file.name.trim());
-    setOfflineVersion(match?.[1] ?? '');
-  }, []);
+  const handleSelectOfflineFile = useCallback(
+    (file: File | null) => {
+      setOfflineFile(file);
+      setSlotError(null);
+      dismissFailedPrepareOp();
+      if (!file) {
+        setOfflineVersion('');
+        return;
+      }
+      const match = SLOT_FILENAME_VERSION_RE.exec(file.name.trim());
+      setOfflineVersion(match?.[1] ?? '');
+    },
+    [dismissFailedPrepareOp]
+  );
 
   const handleClearOfflineFile = useCallback(() => {
     setOfflineFile(null);
@@ -1341,6 +1424,7 @@ export function ManagerUpdatePage({
     const file = event.target.files?.[0] ?? null;
     setInlineUploadFile(file);
     setSlotError(null);
+    dismissFailedPrepareOp();
     try {
       event.target.value = '';
     } catch {
@@ -1378,6 +1462,7 @@ export function ManagerUpdatePage({
       switchSubmittingSyncOpRef.current = { scope: expectedScope, gen: opGen, token: opToken };
       liveActivationGateRef.current = { ...gate, locked: true };
       setSlotError(null);
+      dismissFailedPrepareOp();
       setSlotCompletedState((prev) => (prev?.scope === expectedScope ? null : prev));
       setReconnectTimedOutScope((prev) => (prev === expectedScope ? null : prev));
       setSwitchSubmittingOp({ scope: expectedScope, gen: opGen, token: opToken });
@@ -1452,7 +1537,7 @@ export function ManagerUpdatePage({
         }
       }
     },
-    [readLatestVerifiedSelf]
+    [readLatestVerifiedSelf, dismissFailedPrepareOp]
   );
 
   useEffect(() => {
@@ -1483,6 +1568,7 @@ export function ManagerUpdatePage({
     const chosenSource = params.sourceMode;
     const chosenPrefix = params.cdnPrefix.trim();
     setSlotError(null);
+    dismissFailedPrepareOp();
     setSlotCompletedState((prev) => (prev?.scope === params.scope ? null : prev));
     setReconnectTimedOutScope((prev) => (prev === params.scope ? null : prev));
     const obs = beginSelfObservation();
@@ -1498,11 +1584,7 @@ export function ManagerUpdatePage({
       let nextSelf: SelfUpdateStatus;
       if (isUploadMode) {
         const fileToUpload = params.uploadFile;
-        if (
-          !fileToUpload ||
-          fileToUpload.size <= 0 ||
-          fileToUpload.size > MANAGER_SLOT_MAX_UPLOAD_BYTES
-        ) {
+        if (!fileToUpload || validateArchiveFile(fileToUpload)) {
           autoActivateTargetRef.current = null;
           setSlotBusyOp((prev) => (prev?.token === opToken ? null : prev));
           return;
@@ -1585,6 +1667,12 @@ export function ManagerUpdatePage({
         }
         return;
       }
+      if (!nextSelf || typeof nextSelf !== 'object' || typeof nextSelf.supported !== 'boolean') {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Self-update response is missing slot status'
+        );
+      }
       const accepted = applyLiveSelfUpdate(obs, nextSelf);
       const op = nextSelf.prepare_operation;
       if (isInProgressPhase(op?.phase)) {
@@ -1595,10 +1683,7 @@ export function ManagerUpdatePage({
         preparePollOpIdRef.current = null;
         setActivePrepareWatch(false);
         setSlotBusyOp((prev) => (prev?.token === opToken ? null : prev));
-        setSlotError({
-          code: op.error_code || 'prepare_failed',
-          message: op.error_code || 'Slot prepare failed',
-        });
+        setSlotError(extractPrepareOpError(op));
       } else {
         preparePollOpIdRef.current = null;
         setActivePrepareWatch(false);
@@ -1609,7 +1694,8 @@ export function ManagerUpdatePage({
           : op?.phase === 'succeeded' && opMatchesTarget;
         const capturedAutoTarget = autoActivateTargetRef.current;
         autoActivateTargetRef.current = null;
-        if (prepareExplicitlySucceeded && nextSelf.staged_slots.includes(ver)) {
+        const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
+        if (prepareExplicitlySucceeded && stagedList.includes(ver)) {
           if (accepted) {
             setManualRollbackSuppressed((prev) => (prev?.version === ver ? null : prev));
             setOptimisticStagedState({ scope: params.scope, gen: opGen, version: ver });
@@ -1664,8 +1750,7 @@ export function ManagerUpdatePage({
       slotBusy ||
       gate.scope !== params.scope ||
       !params.file ||
-      params.file.size <= 0 ||
-      params.file.size > MANAGER_SLOT_MAX_UPLOAD_BYTES ||
+      Boolean(validateArchiveFile(params.file)) ||
       !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(params.version)
     ) {
       return;
@@ -1674,6 +1759,7 @@ export function ManagerUpdatePage({
     const fileToUpload = params.file;
     const obs = beginSelfObservation();
     setSlotError(null);
+    dismissFailedPrepareOp();
     setSlotCompletedState((prev) => (prev?.scope === params.scope ? null : prev));
     setReconnectTimedOutScope((prev) => (prev === params.scope ? null : prev));
     const opGen = gate.gen;
@@ -1735,6 +1821,12 @@ export function ManagerUpdatePage({
       setOfflineFile((prev) => (prev === fileToUpload ? null : prev));
       setOfflineVersion((prev) => (prev.trim() === ver ? '' : prev));
       setUploadProgressState((prev) => (prev?.token === opToken ? null : prev));
+      if (!nextSelf || typeof nextSelf !== 'object' || typeof nextSelf.supported !== 'boolean') {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Self-update response is missing slot status'
+        );
+      }
       const accepted = applyLiveSelfUpdate(obs, nextSelf);
       const op = nextSelf.prepare_operation;
       if (isInProgressPhase(op?.phase)) {
@@ -1745,10 +1837,7 @@ export function ManagerUpdatePage({
         preparePollOpIdRef.current = null;
         setActivePrepareWatch(false);
         setSlotBusyOp((prev) => (prev?.token === opToken ? null : prev));
-        setSlotError({
-          code: op.error_code || 'prepare_failed',
-          message: op.error_code || 'Slot prepare failed',
-        });
+        setSlotError(extractPrepareOpError(op));
       } else {
         preparePollOpIdRef.current = null;
         setActivePrepareWatch(false);
@@ -1756,11 +1845,8 @@ export function ManagerUpdatePage({
         const opMatchesTarget = !op?.target_version || op.target_version === ver;
         const capturedAutoTarget = autoActivateTargetRef.current;
         autoActivateTargetRef.current = null;
-        if (
-          (!op || op.phase === 'succeeded') &&
-          opMatchesTarget &&
-          nextSelf.staged_slots.includes(ver)
-        ) {
+        const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
+        if ((!op || op.phase === 'succeeded') && opMatchesTarget && stagedList.includes(ver)) {
           if (accepted) {
             setManualRollbackSuppressed((prev) => (prev?.version === ver ? null : prev));
             setOptimisticStagedState({ scope: params.scope, gen: opGen, version: ver });
@@ -1807,7 +1893,7 @@ export function ManagerUpdatePage({
       !selfUpdateSupported ||
       mutationLocked ||
       !offlineFile ||
-      offlineUploadErrorKey ||
+      offlineUploadError ||
       !offlineVersionValid
     ) {
       return;
@@ -1843,6 +1929,7 @@ export function ManagerUpdatePage({
       const deleteScope = connectionScope;
       const deleteGen = connectionGen;
       setSlotError(null);
+      dismissFailedPrepareOp();
       const obs = beginSelfObservation();
       try {
         const nextSelf = await deleteManagerStagedSlot(
@@ -1883,6 +1970,7 @@ export function ManagerUpdatePage({
       connectionGen,
       mutationLocked,
       stagedSlotItems,
+      dismissFailedPrepareOp,
       refresh,
       beginSelfObservation,
       applyLiveSelfUpdate,
@@ -1939,6 +2027,7 @@ export function ManagerUpdatePage({
         setAmbiguousSwitchState((prev) => (prev?.scope === current.scope ? null : prev));
         setReconnectTimedOutScope((prev) => (prev === current.scope ? null : prev));
         setSlotError(null);
+        dismissFailedPrepareOp();
       }
     } finally {
       ambiguousRefreshingRef.current = false;
@@ -1953,6 +2042,7 @@ export function ManagerUpdatePage({
     beginSelfObservation,
     applyLiveSelfUpdate,
     readLatestVerifiedSelf,
+    dismissFailedPrepareOp,
   ]);
 
   useEffect(() => {
@@ -1991,8 +2081,7 @@ export function ManagerUpdatePage({
         ? activeConfirmation.origin === 'offline_drawer'
           ? selfUpdateSupported &&
             Boolean(activeConfirmation.uploadFile) &&
-            activeConfirmation.uploadFile!.size > 0 &&
-            activeConfirmation.uploadFile!.size <= MANAGER_SLOT_MAX_UPLOAD_BYTES
+            !validateArchiveFile(activeConfirmation.uploadFile)
           : directSlotUpgradeReady &&
             targetVersion === activeConfirmation.version &&
             (activeConfirmation.sourceMode === 'github' ||
@@ -2000,8 +2089,7 @@ export function ManagerUpdatePage({
                 isValidHttpsCDNPrefix(activeConfirmation.cdnPrefix)) ||
               (activeConfirmation.sourceMode === 'upload' &&
                 Boolean(activeConfirmation.uploadFile) &&
-                activeConfirmation.uploadFile!.size > 0 &&
-                activeConfirmation.uploadFile!.size <= MANAGER_SLOT_MAX_UPLOAD_BYTES))
+                !validateArchiveFile(activeConfirmation.uploadFile)))
         : activeConfirmation.kind === 'activate'
           ? stagedSlots.includes(activeConfirmation.version)
           : activeSelfUpdate?.active_slot === activeConfirmation.activeSlot &&
@@ -2055,6 +2143,7 @@ export function ManagerUpdatePage({
     switchSubmittingSyncOpRef.current = { scope: action.scope, gen: opGen, token: opToken };
     liveActivationGateRef.current = { ...gate, locked: true };
     setSlotError(null);
+    dismissFailedPrepareOp();
     setSlotCompletedState((prev) => (prev?.scope === action.scope ? null : prev));
     setReconnectTimedOutScope((prev) => (prev === action.scope ? null : prev));
     setSwitchSubmittingOp({ scope: action.scope, gen: opGen, token: opToken });
@@ -2243,7 +2332,7 @@ export function ManagerUpdatePage({
     (failed && !isBenignChannelUnpublished) || actionableCPAMPStale
   );
   const cpampHasWarning = Boolean(
-    actionableCPAMPFailure || slotError || reconnectTimedOut || showTrialRollbackBanner
+    actionableCPAMPFailure || effectiveSlotError || reconnectTimedOut || showTrialRollbackBanner
   );
   const cpaCheckedAt = cpa.status?.last_success_at ? new Date(cpa.status.last_success_at) : null;
   const hasCPAPriorCache = Boolean(
@@ -2476,8 +2565,8 @@ export function ManagerUpdatePage({
     </div>
   );
 
-  const slotErrorGuidance = slotError
-    ? resolveSelfUpdateErrorGuidance(slotError.code, slotError.message, t)
+  const slotErrorGuidance = effectiveSlotError
+    ? resolveSelfUpdateErrorGuidance(effectiveSlotError.code, effectiveSlotError.message, t)
     : null;
 
   const isRollbackReconnect = reconnect?.action === 'rollback';
@@ -2495,10 +2584,12 @@ export function ManagerUpdatePage({
   }));
   const canShowOfflineAction = Boolean(selfUpdateSupported && available);
   const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const rawInfoNotes = info ? (info.content.notes[language] || info.content.notes.en || '').trim() : '';
   const infoSummary = info
     ? (info.content.summary[language] || info.content.summary.en || '').trim() ||
-      extractSummaryFallback(info.content.notes[language] || info.content.notes.en || '')
+      (/^https?:\/\/\S+$/i.test(rawInfoNotes) ? '' : rawInfoNotes)
     : '';
+  const summaryBlocks = useMemo(() => formatReleaseContent(infoSummary), [infoSummary]);
   const blockedByMigration = Boolean(
     info &&
       (info.update.breaking ||
@@ -2509,12 +2600,7 @@ export function ManagerUpdatePage({
     info && ['stable', 'rc', 'beta'].includes(info.release.stage)
       ? t('manager_updates.' + info.release.stage)
       : info?.release.stage || '';
-  const matchedSlotAssetSize = useMemo(() => {
-    const assets = info?.distribution.slot?.assets;
-    if (!assets?.length) return 0;
-    const linuxAsset = assets.find((asset) => asset.platform.startsWith('linux/')) ?? assets[0];
-    return linuxAsset?.size ?? 0;
-  }, [info]);
+  const matchedSlotAssetSize = matchedSlotAsset?.size ?? 0;
 
   const showRollbackControl = Boolean(
     activeSelfUpdate?.active_slot &&
@@ -2977,6 +3063,13 @@ export function ManagerUpdatePage({
                       </Button>
                     )}
                   </div>
+                  {slotErrorGuidance.detail && (
+                    <p className={styles.priorityBannerBody}>
+                      <code className={`${styles.monoText} ${styles.slotErrorDetail}`}>
+                        {slotErrorGuidance.detail}
+                      </code>
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -3095,31 +3188,25 @@ export function ManagerUpdatePage({
                           })}
                         </strong>
                         {stageLabel && <span className={styles.stage}>{stageLabel}</span>}
-                        {matchedSlotAssetSize > 0 && (
+                        {(matchedSlotAssetSize > 0 ||
+                          (info.compatibility.minimum_cpa_version && !blockedByMigration)) && (
                           <span className={styles.calloutMeta}>
-                            {formatMB(matchedSlotAssetSize)}
+                            {matchedSlotAssetSize > 0 && (
+                              <span>{formatMB(matchedSlotAssetSize)}</span>
+                            )}
+                            {matchedSlotAssetSize > 0 &&
+                              info.compatibility.minimum_cpa_version &&
+                              !blockedByMigration && <span aria-hidden="true">·</span>}
+                            {info.compatibility.minimum_cpa_version && !blockedByMigration && (
+                              <span>
+                                {t('manager_updates.minimum_cpa_badge', {
+                                  version: info.compatibility.minimum_cpa_version,
+                                })}
+                              </span>
+                            )}
                           </span>
                         )}
                       </div>
-                      {infoSummary && <p className={styles.calloutDesc}>{infoSummary}</p>}
-                      {info.compatibility.minimum_cpa_version && !blockedByMigration && (
-                        <p className={styles.calloutDesc} role="note">
-                          {t('manager_updates.minimum_cpa', {
-                            version: info.compatibility.minimum_cpa_version,
-                          })}
-                        </p>
-                      )}
-                      {(directSlotUpgradeReady || blockedByMigration) && (
-                        <div>
-                          <button
-                            type="button"
-                            className={styles.inlineTextButton}
-                            onClick={() => openDrawer('release')}
-                          >
-                            {t('manager_updates.open_release_drawer')}
-                          </button>
-                        </div>
-                      )}
                     </div>
                     <div className={styles.calloutActions}>
                       {directSlotUpgradeReady ? (
@@ -3137,6 +3224,7 @@ export function ManagerUpdatePage({
                             onChange={(nextMode) => {
                               setSourceMode(nextMode);
                               setSlotError(null);
+                              dismissFailedPrepareOp();
                             }}
                             ariaLabel={t('manager_updates.slot_source_label')}
                           />
@@ -3149,7 +3237,7 @@ export function ManagerUpdatePage({
                               mutationLocked ||
                               (sourceMode === 'cdn' && !cdnPrefixValid) ||
                               (sourceMode === 'upload' &&
-                                (!inlineUploadFile || Boolean(inlineUploadErrorKey)))
+                                (!inlineUploadFile || Boolean(inlineUploadError)))
                             }
                             loading={slotBusy}
                             onClick={() => {
@@ -3185,6 +3273,24 @@ export function ManagerUpdatePage({
                     </div>
                   </div>
 
+                  {(summaryBlocks.length > 0 || directSlotUpgradeReady || blockedByMigration) && (
+                    <div className={styles.calloutSummaryCard}>
+                      {summaryBlocks.length > 0 && (
+                        <ReleaseNotesContent blocks={summaryBlocks} compact maxListItems={3} />
+                      )}
+                      {(directSlotUpgradeReady || blockedByMigration) && (
+                        <div className={styles.calloutSummaryFooter}>
+                          <button
+                            type="button"
+                            className={styles.inlineTextButton}
+                            onClick={() => openDrawer('release')}
+                          >
+                            {t('manager_updates.open_release_drawer')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {directSlotUpgradeReady && sourceMode === 'cdn' && (
                     <div className={styles.calloutSourceFields}>
                       <div className={styles.presetChips}>
@@ -3224,6 +3330,12 @@ export function ManagerUpdatePage({
 
                   {directSlotUpgradeReady && sourceMode === 'upload' && (
                     <div className={styles.calloutSourceFields}>
+                      <OfflineSlotPackageGuide
+                        guidance={offlineDownloadGuidance}
+                        cdnPresets={cdnPresets}
+                        cdnPrefix={cdnPrefix}
+                        onCdnPrefixChange={setCdnPrefix}
+                      />
                       <div className={styles.uploadRow}>
                         <input
                           id="manager-slot-upload-file"
@@ -3246,9 +3358,9 @@ export function ManagerUpdatePage({
                           </span>
                         )}
                       </div>
-                      {inlineUploadErrorKey && (
+                      {inlineUploadError && (
                         <p className={styles.sourceError} role="alert">
-                          {t(inlineUploadErrorKey)}
+                          {t(inlineUploadError.key, inlineUploadError.values)}
                         </p>
                       )}
                       <p className={styles.sourceHint}>
@@ -3283,9 +3395,14 @@ export function ManagerUpdatePage({
                     </div>
                   ) : directSlotUpgradeReady ? (
                     <p className={styles.calloutFootnote}>
-                      {t('manager_updates.callout_one_click_reassurance', {
-                        version: displayRunningVersion,
-                      })}
+                      {t(
+                        sourceMode === 'upload'
+                          ? 'manager_updates.callout_one_click_upload_reassurance'
+                          : 'manager_updates.callout_one_click_reassurance',
+                        {
+                          version: displayRunningVersion,
+                        }
+                      )}
                     </p>
                   ) : null}
                 </div>
@@ -3339,6 +3456,8 @@ export function ManagerUpdatePage({
         flow={cpa}
         disabledByRecovery={cpaMutationLocked}
         hideHeaderCheck
+        hostPlatform={hostPlatform}
+        cdnPresets={cdnPresets}
       />
       <ManagerUpdateDrawer
         open={drawerOpen}
@@ -3367,7 +3486,12 @@ export function ManagerUpdatePage({
         inTrialOrReconnect={inFocusedTrialOrReconnect}
         ambiguousLocked={ambiguousLocked}
         offlineFile={offlineFile}
-        offlineUploadErrorKey={offlineUploadErrorKey}
+        offlineUploadError={offlineUploadError}
+        matchedSlotAsset={matchedSlotAsset}
+        hostPlatform={hostPlatform}
+        cdnPresets={cdnPresets}
+        cdnPrefix={cdnPrefix}
+        onCdnPrefixChange={setCdnPrefix}
         offlineVersion={offlineVersion}
         offlineVersionValid={offlineVersionValid}
         offlineVersionAutoDetected={offlineVersionAutoDetected}

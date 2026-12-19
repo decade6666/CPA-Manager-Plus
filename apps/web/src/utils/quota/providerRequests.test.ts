@@ -28,6 +28,7 @@ import {
   ANTIGRAVITY_QUOTA_SUMMARY_URLS,
   ANTIGRAVITY_USER_AGENT,
   CLAUDE_PROFILE_URL,
+  CLAUDE_RESET_STATUS_URL,
   CLAUDE_USAGE_URL,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_REQUEST_HEADERS,
@@ -172,6 +173,152 @@ describe('fetchCodexQuotaSummary', () => {
     expect(result.rateLimitResetCredits).toEqual([]);
     expect(result.resetCreditsCountEvidenceAtMs).toBe(result.observedAtMs);
     expect(result.resetCreditsDetailEvidenceAtMs).toBeNull();
+  });
+
+  it('fills the credits balance from the workspace endpoint when wham reports has_credits without an amount', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          plan_type: 'team',
+          rate_limit: {
+            primary_window: { used_percent: 56, limit_window_seconds: 18_000 },
+          },
+          credits: {
+            has_credits: true,
+            unlimited: false,
+            balance: null,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: { balance: '2435.8371830000' },
+      });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+        id_token: { account_id: 'acct-1' },
+      },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+    expect(mocks.request.mock.calls[1][0]).toMatchObject({
+      authIndex: 'auth-1',
+      method: 'GET',
+      url: 'https://chatgpt.com/backend-api/accounts/acct-1/remaining_balance',
+      header: expect.objectContaining({ 'Chatgpt-Account-Id': 'acct-1' }),
+    });
+    expect(result.creditsBalance).toBe('2435.8371830000');
+    expect(result.creditsBalanceObservedAtMs).toBeTypeOf('number');
+    expect(result.creditsHasCredits).toBe(true);
+  });
+
+  it('keeps the wham balance and skips the workspace lookup when the plan reports its own amount', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'plus',
+        rate_limit: {
+          primary_window: { used_percent: 10, limit_window_seconds: 18_000 },
+        },
+        credits: { has_credits: true, unlimited: false, balance: '120' },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+        id_token: { account_id: 'acct-1' },
+      },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(result.creditsBalance).toBe('120');
+    expect(result.creditsBalanceObservedAtMs).toBeUndefined();
+  });
+
+  it('does not call the workspace endpoint when the account holds no credits', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'free',
+        rate_limit: {
+          primary_window: { used_percent: 10, limit_window_seconds: 18_000 },
+        },
+        credits: { has_credits: false, unlimited: false, balance: null },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+        id_token: { account_id: 'acct-1' },
+      },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(result.creditsBalance).toBeNull();
+  });
+
+  it('leaves the balance unknown when the workspace read is denied without failing the quota', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          plan_type: 'team',
+          rate_limit: {
+            primary_window: { used_percent: 56, limit_window_seconds: 18_000 },
+          },
+          credits: { has_credits: true, unlimited: false, balance: null },
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 403,
+        hasStatusCode: true,
+        header: {},
+        bodyText: 'forbidden',
+        body: null,
+      });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+        id_token: { account_id: 'acct-1' },
+      },
+      t
+    );
+
+    expect(result.creditsBalance).toBeNull();
+    expect(result.windows).toHaveLength(1);
+    expect(result.planType).toBe('team');
   });
 });
 
@@ -370,6 +517,74 @@ describe('fetchCodexResetCredits', () => {
       result.creditsObserved
     );
     expect(resolvedCount).toBe(0);
+  });
+
+  it('returns isRealtime, payloadAccountId, and rawCredits including non-available observations', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        account_id: 'acct-live-1',
+        available_count: 1,
+        credits: [
+          {
+            id: 'cr_live_1',
+            reset_type: 'codex_rate_limits',
+            status: 'available',
+            granted_at: '2026-06-01T00:00:00Z',
+            expires_at: '2026-06-30T00:00:00Z',
+            title: 'Live Bonus',
+          },
+          {
+            id: 'cr_used_1',
+            reset_type: 'codex_rate_limits',
+            status: 'redeemed',
+            granted_at: '2026-05-01T00:00:00Z',
+            expires_at: '2026-06-01T00:00:00Z',
+            redeemed_at: '2026-05-10T00:00:00Z',
+          },
+        ],
+      },
+    });
+
+    const result = await fetchCodexResetCredits(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+      },
+      t
+    );
+
+    expect(result.error).toBeNull();
+    expect(result.isRealtime).toBe(true);
+    expect(result.payloadAccountId).toBe('acct-live-1');
+    expect(result.credits).toHaveLength(1);
+    expect(result.credits[0]?.id).toBe('cr_live_1');
+    expect(result.rawCredits).toHaveLength(2);
+    expect(result.rawCredits?.[1]?.status).toBe('redeemed');
+  });
+
+  it('fails closed before HTTP call when ChatGPT account ID is conflicting or invalid', async () => {
+    const result = await fetchCodexResetCredits(
+      {
+        name: 'codex.json',
+        type: 'codex',
+        authIndex: 'auth-1',
+        account_id: 'acct-a',
+        metadata: {
+          chatgpt_account_id: 'acct-b',
+        },
+      },
+      t
+    );
+
+    expect(mocks.request).not.toHaveBeenCalled();
+    expect(result.isRealtime).toBe(false);
+    expect(result.creditsObserved).toBe(false);
+    expect(result.error).toBeTruthy();
   });
 });
 
@@ -1005,11 +1220,14 @@ describe('fetchClaudeQuota', () => {
       t
     );
 
-    expect(mocks.request).toHaveBeenCalledTimes(2);
+    // The opt-in reset program is a separate, fault-tolerant read; usage keeps its plain URL.
+    expect(mocks.request).toHaveBeenCalledTimes(3);
     expect(mocks.request.mock.calls.map(([request]) => request.url)).toEqual([
       CLAUDE_USAGE_URL,
       CLAUDE_PROFILE_URL,
+      CLAUDE_RESET_STATUS_URL,
     ]);
+    expect(result.resetStatus).toBeNull();
     expect(result.windows.map((window) => window.id)).toEqual([
       'five-hour',
       'seven-day',
@@ -1395,6 +1613,7 @@ describe('fetchClaudeQuota', () => {
         body: createUsageBody([weekly, weeklyAll]),
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -1822,6 +2041,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [activePercentOnly, inactiveResetOnly] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -2072,6 +2292,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [withoutId, withId] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -3729,6 +3950,213 @@ describe('fetchXaiQuota', () => {
       });
     }
   });
+
+  it('sends Grok client 1.0.46 headers on weekly and monthly billing requests', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          config: {
+            current_period: {
+              type: 'weekly',
+              start: '2026-07-01T00:00:00Z',
+              end: '2026-07-08T00:00:00Z',
+            },
+            credit_usage_percent: 20,
+            product_usage: [],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          config: {
+            monthly_limit: 10000,
+            used: 3000,
+            billing_period_end: '2026-08-01T00:00:00Z',
+          },
+        },
+      });
+
+    await fetchXaiQuota({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t);
+
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+    expect(mocks.request.mock.calls[0]?.[0]).toMatchObject({
+      url: XAI_BILLING_WEEKLY_URL,
+      header: {
+        'x-grok-client-version': '1.0.46',
+        'user-agent': 'grok-pager/1.0.46 grok-shell/1.0.46 (macos; aarch64)',
+      },
+    });
+    expect(mocks.request.mock.calls[1]?.[0]).toMatchObject({
+      url: XAI_BILLING_MONTHLY_URL,
+      header: {
+        'x-grok-client-version': '1.0.46',
+        'user-agent': 'grok-pager/1.0.46 grok-shell/1.0.46 (macos; aarch64)',
+      },
+    });
+  });
+
+  it('does not switch to Official API on HTTP 426 and attaches sanitized billing clientContext', async () => {
+    const file = Object.freeze({
+      name: 'xai-conflict.json',
+      type: 'xai',
+      authIndex: 'xai-1',
+      headers: Object.freeze({
+        Authorization: 'Bearer super-secret-should-never-appear',
+        'x-grok-client-version': '0.2.93',
+      }),
+    });
+    mocks.request.mockResolvedValue({
+      statusCode: 426,
+      hasStatusCode: true,
+      header: {},
+      bodyText:
+        '{"error":"Your client version 0.2.93 is too old. Please update to version 1.0.13 or later."}',
+      body: {
+        error:
+          'Your client version 0.2.93 is too old. Please update to version 1.0.13 or later.',
+      },
+    });
+
+    try {
+      await fetchXaiQuota(file, t);
+      throw new Error('expected fetchXaiQuota to reject');
+    } catch (error) {
+      expect(error).toBeInstanceOf(XaiProbeError);
+      expect(error).toMatchObject({
+        status: 426,
+        decision: { classification: 'client_outdated', suggestedAction: 'keep' },
+        clientContext: {
+          stage: 'billing_weekly',
+          clientVersion: '1.0.46',
+          minimumVersion: '1.0.13',
+          customInferenceUserAgent: null,
+          headerConflicts: [{ header: 'x-grok-client-version', value: '0.2.93' }],
+        },
+      });
+    }
+
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+    expect(mocks.request.mock.calls.map((call) => call[0].url)).not.toContain(
+      XAI_OFFICIAL_API_ME_URL
+    );
+  });
+
+  it('formats partial HTTP 426 diagnostics with stage, version, conflicts, and scrubbed upstream secrets', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 426,
+        hasStatusCode: true,
+        header: {},
+        bodyText:
+          '{"error":"Please update to version 1.0.13. Bearer secret-jwt-token sk-abc123"}',
+        body: {
+          error: 'Please update to version 1.0.13. Bearer secret-jwt-token sk-abc123',
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          config: {
+            monthly_limit: 10000,
+            used: 3000,
+            billing_period_end: '2026-08-01T00:00:00Z',
+          },
+        },
+      });
+
+    const result = await fetchXaiQuota(
+      {
+        name: 'xai-partial-426.json',
+        type: 'xai',
+        authIndex: 'xai-1',
+        metadata: {
+          'header:x-grok-client-version': '0.2.93',
+        },
+      },
+      t
+    );
+
+    expect(result.partial).toBe(true);
+    expect(result.diagnostics).toEqual([
+      {
+        classification: 'client_outdated',
+        statusCode: 426,
+        message:
+          'stage=billing_weekly, clientVersion=1.0.46, requiredMinVersion=1.0.13, customAuthHeaders=x-grok-client-version:0.2.93 | 426 {"error":"Please update to version 1.0.13. Bearer [redacted] [redacted]"}',
+      },
+    ]);
+  });
+
+  it('fails closed with client_outdated when weekly billing returns 426 and monthly returns 429', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 426,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '{"error":"Your client version 0.2.93 is too old. Please update to version 1.0.13"}',
+        body: {
+          error: 'Your client version 0.2.93 is too old. Please update to version 1.0.13',
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 429,
+        hasStatusCode: true,
+        header: {},
+        bodyText: 'Too Many Requests',
+        body: null,
+      });
+
+    await expect(
+      fetchXaiQuota({ name: 'xai-426-vs-429.json', type: 'xai', authIndex: 'xai-1' }, t)
+    ).rejects.toMatchObject({
+      status: 426,
+      decision: { classification: 'client_outdated', suggestedAction: 'keep' },
+    });
+  });
+
+  it('scrubs upstream secrets from rejected HTTP 426 XaiProbeError message', async () => {
+    const rawBodyText =
+      '{"access_token":"raw-billing-access","authorization":"Basic dXNlcjpwYXNz","cookie":"sid=raw-cookie","x-api-key":"xai-secret-api-key-123456789012","error":"Please update to version 1.0.13 Bearer \\"quoted-tok\\" Bearer: colon-tok Bearer abc:def eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig_nature_1234"}';
+    mocks.request.mockResolvedValue({
+      statusCode: 426,
+      hasStatusCode: true,
+      header: {},
+      bodyText: rawBodyText,
+      body: null,
+    });
+
+    try {
+      await fetchXaiQuota({ name: 'xai-426-secret.json', type: 'xai', authIndex: 'xai-1' }, t);
+      throw new Error('expected fetchXaiQuota to reject');
+    } catch (error) {
+      expect(error).toBeInstanceOf(XaiProbeError);
+      const message = (error as Error).message;
+      for (const secret of [
+        'raw-billing-access',
+        'dXNlcjpwYXNz',
+        'raw-cookie',
+        'xai-secret-api-key-123456789012',
+        'quoted-tok',
+        'colon-tok',
+        'abc:def',
+        'eyJhbGciOiJIUzI1NiJ9',
+      ]) {
+        expect(message).not.toContain(secret);
+      }
+      expect(message).toContain('Please update to version 1.0.13');
+    }
+  });
 });
 
 describe('probeXaiInference', () => {
@@ -3994,6 +4422,139 @@ describe('probeXaiInference', () => {
     await expect(
       probeXaiInference({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t)
     ).resolves.toEqual({ statusCode: 200 });
+  });
+
+  it('upgrades legacy inference User-Agents to 1.0.46 while preserving custom User-Agents verbatim', async () => {
+    const body = completedXaiInferenceResponse();
+    mocks.request.mockResolvedValue({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: JSON.stringify(body),
+      body,
+    });
+
+    await probeXaiInference({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t, undefined, {
+      userAgent: 'xai-grok-workspace/0.2.101',
+    });
+    await probeXaiInference({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t, undefined, {
+      userAgent: 'xai-grok-workspace/1.0.44',
+    });
+    await probeXaiInference({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t, undefined, {
+      userAgent: 'my-custom-agent/1.0',
+    });
+    await probeXaiInference({ name: 'xai.json', type: 'xai', authIndex: 'xai-1' }, t, undefined, {
+      userAgent: 'xai-grok-workspace/0.2.93',
+    });
+
+    expect(mocks.request.mock.calls[0]?.[0].header).toMatchObject({
+      'x-grok-client-version': '1.0.46',
+      'User-Agent': 'xai-grok-workspace/1.0.46',
+    });
+    expect(mocks.request.mock.calls[1]?.[0].header).toMatchObject({
+      'x-grok-client-version': '1.0.46',
+      'User-Agent': 'xai-grok-workspace/1.0.46',
+    });
+    expect(mocks.request.mock.calls[2]?.[0].header).toMatchObject({
+      'x-grok-client-version': '1.0.46',
+      'User-Agent': 'my-custom-agent/1.0',
+    });
+    expect(mocks.request.mock.calls[3]?.[0].header).toMatchObject({
+      'x-grok-client-version': '1.0.46',
+      'User-Agent': 'xai-grok-workspace/0.2.93',
+    });
+  });
+
+  it('attaches sanitized clientContext on HTTP 426 inference failures for both CLI proxy and Official API routes', async () => {
+    mocks.request.mockResolvedValue({
+      statusCode: 426,
+      hasStatusCode: true,
+      header: {},
+      bodyText:
+        '{"error":"Your client version 0.2.93 is too old. Please update to version 1.0.13 or later."}',
+      body: {
+        error:
+          'Your client version 0.2.93 is too old. Please update to version 1.0.13 or later.',
+      },
+    });
+
+    await expect(
+      probeXaiInference(
+        {
+          name: 'xai-cli.json',
+          type: 'xai',
+          authIndex: 'xai-cli-1',
+          headers: { 'user-agent': 'legacy-custom/0.1' },
+        },
+        t,
+        undefined,
+        { userAgent: 'my-custom-agent/1.0' }
+      )
+    ).rejects.toMatchObject({
+      status: 426,
+      decision: { classification: 'client_outdated', suggestedAction: 'keep' },
+      clientContext: {
+        stage: 'inference',
+        clientVersion: '1.0.46',
+        minimumVersion: '1.0.13',
+        customInferenceUserAgent: 'my-custom-agent/1.0',
+        headerConflicts: [{ header: 'user-agent', value: 'legacy-custom/0.1' }],
+      },
+    });
+
+    await expect(
+      probeXaiInference(
+        {
+          name: 'xai-api.json',
+          type: 'xai',
+          authIndex: 'xai-api-1',
+          metadata: { using_api: true },
+        },
+        t,
+        undefined,
+        { userAgent: 'xai-grok-workspace/1.0.44' }
+      )
+    ).rejects.toMatchObject({
+      status: 426,
+      decision: { classification: 'client_outdated', suggestedAction: 'keep' },
+      clientContext: {
+        stage: 'official_api_inference',
+        clientVersion: '1.0.46',
+        minimumVersion: '1.0.13',
+        customInferenceUserAgent: null,
+        headerConflicts: [],
+      },
+    });
+  });
+
+  it('scrubs upstream secrets from inference HTTP 426 XaiProbeError message', async () => {
+    mocks.request.mockResolvedValue({
+      statusCode: 426,
+      hasStatusCode: true,
+      header: {},
+      bodyText:
+        'Authorization: Basic dXNlcjpwYXNz; Cookie: sid=inf-cookie; x-api-key: secret-inf-key; Bearer: inf-bearer-tok; eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJpbmYifQ.sig_nature_1234; xai-secret-api-key-123456789012; Please update to version 1.0.13',
+      body: null,
+    });
+
+    try {
+      await probeXaiInference({ name: 'xai-inf-426.json', type: 'xai', authIndex: 'xai-1' }, t);
+      throw new Error('expected probeXaiInference to reject');
+    } catch (error) {
+      expect(error).toBeInstanceOf(XaiProbeError);
+      const message = (error as Error).message;
+      for (const secret of [
+        'dXNlcjpwYXNz',
+        'inf-cookie',
+        'secret-inf-key',
+        'inf-bearer-tok',
+        'eyJhbGciOiJIUzI1NiJ9',
+        'xai-secret-api-key-123456789012',
+      ]) {
+        expect(message).not.toContain(secret);
+      }
+      expect(message).toContain('Please update to version 1.0.13');
+    }
   });
 });
 
@@ -4294,5 +4855,73 @@ describe('CODEX_REQUEST_HEADERS', () => {
     expect(CODEX_REQUEST_HEADERS['User-Agent']).toBe(
       'codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)'
     );
+  });
+});
+
+describe('fetchCodexQuotaSummary main rate-limit state', () => {
+  it('marks main rate limit healthy only when allowed is true and limit is not reached', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: true,
+          limit_reached: false,
+          primary_window: {
+            used_percent: 20,
+            reset_after_seconds: 1800,
+          },
+        },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-healthy.json',
+        type: 'codex',
+        authIndex: 'codex-auth-1',
+        account_id: 'workspace-1',
+      },
+      t
+    );
+
+    expect(result.mainRateLimitHealthy).toBe(true);
+    expect(result.mainRateLimitExhausted).toBe(false);
+  });
+
+  it('marks main rate limit exhausted when allowed is false or limit_reached is true', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: false,
+          limit_reached: true,
+          primary_window: {
+            used_percent: 100,
+            reset_after_seconds: 1800,
+          },
+        },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-exhausted.json',
+        type: 'codex',
+        authIndex: 'codex-auth-2',
+        account_id: 'workspace-2',
+      },
+      t
+    );
+
+    expect(result.mainRateLimitHealthy).toBe(false);
+    expect(result.mainRateLimitExhausted).toBe(true);
   });
 });

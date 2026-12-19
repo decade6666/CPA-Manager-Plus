@@ -6,6 +6,11 @@ import {
   isValidExactHeaderCredentialValue,
   isValidHeaderCredentialValue,
 } from '../utils/headerCredential';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 
 export { isValidExactHeaderCredentialValue, isValidHeaderCredentialValue };
 
@@ -73,13 +78,18 @@ const EXTERNAL_ERROR_CODES: Record<string, true> = {
   external_rebind_stale_generation: true,
   // The committed External authority could not be resolved.
   external_cpa_authority_unavailable: true,
+  // The External credential gate could not wait on the in-flight call.
+  external_credential_wait_cancelled: true,
 };
 
 const isExternalResource = (resource: string) =>
   resource === 'external/usage' ||
   resource.startsWith('external/usage/') ||
   resource === 'external/rebind' ||
-  resource.startsWith('external/rebind/');
+  resource.startsWith('external/rebind/') ||
+  // The one-click adopt writes through the External credential and answers the
+  // same typed External blockers as every other External resource.
+  resource === 'api-keys/adopt-external';
 
 // The guarded Connect External refusals: the Manager could not prove the embedded
 // CPA runtime was stopped with recovery disarmed, or could not read the runtime
@@ -148,6 +158,12 @@ const KEY_OPERATION_ERROR_CODES: Record<string, true> = {
   key_operation_source_conflict: true,
   key_operation_unknown: true,
   config_authority_unavailable: true,
+  client_key_invalid: true,
+  client_key_name_invalid: true,
+  client_key_matches_admin_key: true,
+  client_key_duplicate: true,
+  client_key_same_as_current: true,
+  client_key_retired: true,
 };
 
 // Every resource whose failure carries a typed code the page must act on. The
@@ -174,7 +190,8 @@ export class PublicApiError extends Error {
     // The bounded capability list an Adopt strategy blocker names.
     readonly unsupported?: readonly string[],
     // A saved Key may accompany an unconfirmed creation, but is not a success.
-    readonly key?: unknown
+    readonly key?: unknown,
+    readonly proxyRedirect = false
   ) {
     super(`Public API ${kind}`);
     this.name = 'PublicApiError';
@@ -287,10 +304,24 @@ export function createPublicApiClient(
           : {}),
         ...(controller ? { signal: controller.signal } : {}),
         mode: 'same-origin',
-        credentials: 'omit',
+        credentials: resolveSameOriginEdgeAuthCredentials(target.href),
         redirect: 'error',
         cache: 'no-store',
       });
+      if (isRedirectResponse(response)) {
+        throw new PublicApiError(
+          'network',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
+      }
       if (response.status === 401 || response.status === 403) {
         throw new PublicApiError('authentication', response.status);
       }
@@ -336,6 +367,7 @@ export function createPublicApiClient(
             (resource === 'strategy' && response.status === 409)) &&
             (response.status === 409 ||
               response.status === 503 ||
+              ((retryResource || externalResource || keyResource) && response.status === 499) ||
               ((retryResource || accessCompletionResource || keyResource) && response.status === 400) ||
               (retryResource && response.status === 422) ||
               ((keyResource || retryResource) && response.status === 404)))
@@ -451,9 +483,20 @@ export function createPublicApiClient(
       ) as T;
     } catch (err) {
       if (err instanceof PublicApiError) throw err;
-      throw new PublicApiError('network');
+      throw new PublicApiError(
+        'network',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        isProxyRedirectFailure(err)
+      );
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
   const api: PublicApiClient = {

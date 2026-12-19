@@ -1,4 +1,12 @@
 import type { TFunction } from 'i18next';
+import { formatDateTimeLocalInput } from '@/components/usage/timeRangePresets';
+import i18n from '@/i18n';
+import {
+  resolvePluginProviderBrand,
+  usePluginCatalogStore,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 import type {
   AntigravityQuotaGroup,
   AntigravityQuotaState,
@@ -7,10 +15,9 @@ import type {
   ClaudeQuotaWindow,
   CodexQuotaState,
   CodexQuotaWindow,
+  GenericQuotaState,
   KimiQuotaState,
   KimiQuotaRow,
-  PluginQuotaGroup,
-  PluginQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
@@ -40,15 +47,19 @@ import type {
   MonitoringAccountQuotaTarget,
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import { formatStatusWindowLabel } from '@/features/monitoring/model/statusWindow';
-import { getPluginQuotaWindowLabelKey } from '@/utils/quota/pluginQuota';
 import {
+  adjustQuotaResetAtMs,
+  assignOrderIndependentGenericQuotaKeys,
   buildCodexQuotaWindowInfos,
+  encodeGenericQuotaIdentitySegment,
   filterFreshCodexQuotaWindows,
+  formatGenericQuotaMetricValue,
   formatKimiResetHint,
   formatQuotaResetTime,
   resolveAbsoluteQuotaReset,
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
+  resolveGenericQuotaPlanType,
 } from '@/utils/quota';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import {
@@ -66,6 +77,7 @@ import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatDurationMs,
+  UNAVAILABLE_COST_DISPLAY,
   formatUsd,
   normalizeAuthIndex,
   type ModelPrice,
@@ -115,19 +127,6 @@ export type PaginationState<T> = {
   endItem: number;
 };
 
-const padDateUnit = (value: number) => String(value).padStart(2, '0');
-
-export const formatDateTimeLocalValue = (date: Date) =>
-  `${date.getFullYear()}-${padDateUnit(date.getMonth() + 1)}-${padDateUnit(date.getDate())}T${padDateUnit(date.getHours())}:${padDateUnit(date.getMinutes())}`;
-
-export const getTodayStartInputValue = () => {
-  const date = new Date();
-  date.setHours(0, 0, 0, 0);
-  return formatDateTimeLocalValue(date);
-};
-
-export const getCurrentInputValue = () => formatDateTimeLocalValue(new Date());
-
 const formatFullNumber = (value: number, locale?: string) => {
   const num = Number(value);
   if (!Number.isFinite(num)) return '0';
@@ -139,12 +138,6 @@ const formatFullNumber = (value: number, locale?: string) => {
   } catch {
     return String(Math.round(num));
   }
-};
-
-export const parseDateTimeLocalValue = (value: string) => {
-  if (!value) return null;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) ? timestamp : null;
 };
 
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
@@ -173,6 +166,14 @@ export const buildMonitoringInitialStateFromQuery = (
   const cacheStatus = params.get('cache_status')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
   const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  // datetime-local inputs truncate to minute precision; bump a sub-minute range
+  // end so a same-minute deep link still formats to a valid start < end pair.
+  const formattedRangeStart = hasRange ? formatDateTimeLocalInput(fromMs) : '';
+  const formattedRangeEnd = hasRange ? formatDateTimeLocalInput(toMs) : '';
+  const customEndInput =
+    hasRange && formattedRangeStart === formattedRangeEnd
+      ? formatDateTimeLocalInput(fromMs + 60_000)
+      : formattedRangeEnd;
   const hasStructuredScopeFilter = Boolean(
     authFile ||
     authIndex ||
@@ -186,10 +187,8 @@ export const buildMonitoringInitialStateFromQuery = (
   return {
     ...state,
     timeRange: hasRange ? 'custom' : state.timeRange,
-    customStartInput: hasRange
-      ? formatDateTimeLocalValue(new Date(fromMs))
-      : state.customStartInput,
-    customEndInput: hasRange ? formatDateTimeLocalValue(new Date(toMs)) : state.customEndInput,
+    customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
+    customEndInput: hasRange ? customEndInput : state.customEndInput,
     selectedModel: model || state.selectedModel,
     selectedProvider: provider || state.selectedProvider,
     selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
@@ -515,7 +514,10 @@ export const buildAuthFilesByAuthIndex = (authFiles: AuthFileItem[]) => {
   return map;
 };
 
-export const buildAccountOverviewColumns = (t: TFunction): AccountOverviewColumn[] => [
+export const buildAccountOverviewColumns = (
+  t: TFunction,
+  pricingUnavailable = false
+): AccountOverviewColumn[] => [
   {
     key: 'account',
     label: shortLabel(
@@ -564,7 +566,7 @@ export const buildAccountOverviewColumns = (t: TFunction): AccountOverviewColumn
       'monitoring.account_overview_col_cost'
     ),
     fullLabel: t('monitoring.account_overview_col_cost'),
-    sortKey: 'totalCost',
+    sortKey: pricingUnavailable ? undefined : 'totalCost',
   },
   {
     key: 'latest-request-time',
@@ -640,6 +642,7 @@ export const buildPrimarySummaryCards = ({
   summary,
   accountCount,
   failedGroupCount,
+  pricingUnavailable = false,
   hasPrices,
   locale,
   t,
@@ -647,6 +650,7 @@ export const buildPrimarySummaryCards = ({
   summary: MonitoringSummary;
   accountCount: number;
   failedGroupCount: number;
+  pricingUnavailable?: boolean;
   hasPrices: boolean;
   locale: string;
   t: TFunction;
@@ -682,10 +686,22 @@ export const buildPrimarySummaryCards = ({
   {
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: hasPrices ? formatUsd(summary.totalCost) : '--',
-    valueTitle: hasPrices ? formatUsd(summary.totalCost) : undefined,
-    meta: hasPrices ? t('monitoring.estimated_cost_hint') : t('monitoring.estimated_cost_missing'),
-    tone: undefined,
+    value: pricingUnavailable
+      ? UNAVAILABLE_COST_DISPLAY
+      : hasPrices
+        ? formatUsd(summary.totalCost)
+        : '--',
+    valueTitle: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : hasPrices
+        ? formatUsd(summary.totalCost)
+        : undefined,
+    meta: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : hasPrices
+        ? t('monitoring.estimated_cost_hint')
+        : t('monitoring.estimated_cost_missing'),
+    tone: pricingUnavailable ? 'warn' : undefined,
     icon: 'cost',
     accent: 'amber',
   },
@@ -1228,27 +1244,6 @@ const buildAntigravityAccountQuotaWindows = (
     })
   );
 
-const buildPluginAccountQuotaWindows = (
-  groups: PluginQuotaGroup[],
-  t: TFunction
-): AccountQuotaWindow[] =>
-  groups.flatMap((group) =>
-    group.buckets.map((bucket) => {
-      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
-      const labelKey = getPluginQuotaWindowLabelKey(bucket.window);
-      const label = labelKey ? t(`plugin_quota.${labelKey}`) : bucket.label;
-      return {
-        id: `${group.id}:${bucket.id}`,
-        label,
-        remainingPercent: clampRemainingPercent(bucket.remainingFraction * 100),
-        resetLabel: formatQuotaResetTime(bucket.resetTime),
-        resetAtMs: reset.resetAtMs,
-        resetAccuracy: reset.resetAccuracy,
-        usageLabel: null,
-      };
-    })
-  );
-
 const buildKimiAccountQuotaWindows = (rows: KimiQuotaRow[], t: TFunction): AccountQuotaWindow[] =>
   rows.map((row) => {
     const limit = row.limit;
@@ -1373,9 +1368,113 @@ const buildXaiAccountQuotaWindows = (
   return windows;
 };
 
+const buildGenericAccountQuotaWindows = (
+  quota: GenericQuotaState,
+  t: TFunction
+): AccountQuotaWindow[] => {
+  interface PendingWindow {
+    baseId: string;
+    discriminator: string;
+    window: Omit<AccountQuotaWindow, 'id'>;
+  }
+  const pending: PendingWindow[] = [];
+
+  quota.groups.forEach((group) => {
+    const groupId = group.id?.trim() ?? '';
+    const groupName = group.displayName.trim();
+    const groupSegment = encodeGenericQuotaIdentitySegment(groupId || groupName, 'default', {
+      explicitId: Boolean(groupId),
+    });
+    group.buckets.forEach((bucket) => {
+      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) {
+        return;
+      }
+      const remainingPercent = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
+      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, quota.serverTimeOffsetMs);
+      const resetLabel =
+        adjustedResetAtMs !== null
+          ? formatQuotaResetTime(adjustedResetAtMs)
+          : bucket.resetTime?.trim() || '-';
+      const bucketId = bucket.id?.trim() ?? '';
+      const bucketWindow = bucket.window.trim();
+      const bucketSegment = encodeGenericQuotaIdentitySegment(
+        bucketId || bucketWindow,
+        'default',
+        { explicitId: Boolean(bucketId) }
+      );
+      const bucketLabel = bucketWindow || t('accounts.col_quota');
+      const label =
+        groupName && !bucketLabel.toLowerCase().includes(groupName.toLowerCase())
+          ? `${groupName} ${bucketLabel}`
+          : bucketLabel;
+      const usageLabel = bucket.description?.trim() || null;
+      pending.push({
+        baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
+        discriminator: JSON.stringify([
+          groupName,
+          bucketWindow,
+          usageLabel ?? '',
+          adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
+          remainingPercent,
+        ]),
+        window: {
+          label,
+          remainingPercent,
+          resetLabel,
+          resetAtMs: adjustedResetAtMs,
+          usageLabel,
+        },
+      });
+    });
+  });
+  quota.summary.forEach((metric) => {
+    if (typeof metric.value !== 'number' || !Number.isFinite(metric.value)) return;
+    const metricSegment = encodeGenericQuotaIdentitySegment(
+      metric.key || metric.label,
+      'default'
+    );
+    const label = metric.label?.trim() || metric.key?.trim() || t('accounts.col_quota');
+    pending.push({
+      baseId: `generic:summary:${metricSegment}`,
+      discriminator: JSON.stringify([
+        label,
+        metric.unit?.trim() ?? '',
+        metric.format?.trim() ?? '',
+        metric.currency?.trim() ?? '',
+        metric.value,
+      ]),
+      window: {
+        label,
+        remainingPercent: null,
+        resetLabel: '-',
+        resetAtMs: null,
+        usageLabel: formatGenericQuotaMetricValue(metric),
+      },
+    });
+  });
+  const assignedIds = assignOrderIndependentGenericQuotaKeys(
+    pending,
+    (item) => item.baseId,
+    (item) => item.discriminator
+  );
+  return pending.map((item, index) => ({
+    id: assignedIds[index],
+    ...item.window,
+  }));
+};
+
+export interface AccountQuotaProviderLabelOptions {
+  pluginCatalog?: PluginCatalogSelectorState | null;
+  locale?: string;
+  apiBase?: string;
+}
+
 export const getAccountQuotaProviderLabel = (
   provider: MonitoringAccountQuotaProvider,
-  t: TFunction
+  t: TFunction,
+  quotaProvider?: string,
+  options?: AccountQuotaProviderLabelOptions
 ) => {
   switch (provider) {
     case 'antigravity':
@@ -1386,6 +1485,22 @@ export const getAccountQuotaProviderLabel = (
       return t('kimi_quota.title');
     case 'xai':
       return t('xai_quota.title');
+    case 'generic': {
+      const trimmedProvider = quotaProvider?.trim() ?? '';
+      if (trimmedProvider && !isReservedBuiltInProvider(trimmedProvider)) {
+        const catalog = options?.pluginCatalog ?? usePluginCatalogStore.getState();
+        const locale = options?.locale ?? i18n.resolvedLanguage ?? i18n.language ?? 'en';
+        const brand = resolvePluginProviderBrand(
+          catalog,
+          trimmedProvider,
+          'light',
+          locale,
+          options?.apiBase ?? ''
+        );
+        if (brand?.displayName) return brand.displayName;
+      }
+      return trimmedProvider || t('accounts.col_quota');
+    }
     case 'codex':
     default:
       return t('codex_quota.title');
@@ -1402,6 +1517,8 @@ const getAccountQuotaEmptyMessage = (provider: MonitoringAccountQuotaProvider, t
       return t('kimi_quota.empty_data');
     case 'xai':
       return t('xai_quota.empty_data');
+    case 'generic':
+      return t('accounts.quota_plugin_empty_response');
     case 'codex':
     default:
       return t('codex_quota.empty_windows');
@@ -1413,10 +1530,19 @@ const buildBaseAccountQuotaEntry = (
   t: TFunction,
   metaLabels: string[] = []
 ): Omit<AccountQuotaEntry, 'windows'> => {
-  const providerLabel = getAccountQuotaProviderLabel(target.provider, t);
+  const providerLabel = getAccountQuotaProviderLabel(
+    target.provider,
+    t,
+    target.quotaProvider ??
+      (typeof target.file.quota_provider === 'string' ? target.file.quota_provider : undefined) ??
+      (typeof target.file.provider === 'string' ? target.file.provider : undefined) ??
+      (typeof target.file.type === 'string' ? target.file.type : undefined)
+  );
   return {
     key: target.key,
     provider: target.provider,
+    ...(target.credentialProvider ? { credentialProvider: target.credentialProvider } : {}),
+    ...(target.quotaProvider ? { quotaProvider: target.quotaProvider } : {}),
     providerLabel,
     authLabel: target.authLabel,
     fileName: target.fileName,
@@ -1431,8 +1557,8 @@ export type MonitoringQuotaStores = {
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
-  pluginQuota?: Record<string, PluginQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota?: Record<string, GenericQuotaState>;
 };
 
 export type MonitoringProviderQuotaState =
@@ -1440,9 +1566,8 @@ export type MonitoringProviderQuotaState =
   | ClaudeQuotaState
   | CodexQuotaState
   | KimiQuotaState
-  | PluginQuotaState
-  | XaiQuotaState;
-
+  | XaiQuotaState
+  | GenericQuotaState;
 type ProviderQuotaStateMetadata = {
   fetchedAtMs?: number;
   failedAtMs?: number;
@@ -1549,18 +1674,23 @@ export const buildAccountQuotaEntryFromProviderState = (
         quota
       );
     }
-    case 'plugin': {
-      const quota = state as PluginQuotaState;
-      const planType = quota.subscription?.plan ?? target.planType;
-      const metaLabels: string[] = [];
-      if (quota.pluginId) {
-        metaLabels.push(quota.pluginId);
-      }
+    case 'generic': {
+      const quota = state as GenericQuotaState;
+      const planType = resolveGenericQuotaPlanType(quota.subscription) ?? target.planType;
+      const planLabel = getPlanPresentation({
+        provider: target.quotaProvider || target.provider,
+        planType,
+        t,
+      })?.shortLabel;
       return applyProviderQuotaStateMetadata(
         {
-          ...buildBaseAccountQuotaEntry({ ...target, planType }, t, metaLabels),
+          ...buildBaseAccountQuotaEntry(
+            { ...target, planType },
+            t,
+            planLabel ? [`${t('plans.label')}: ${planLabel}`] : []
+          ),
           planType,
-          windows: buildPluginAccountQuotaWindows(quota.groups, t),
+          windows: buildGenericAccountQuotaWindows(quota, t),
         },
         quota
       );
@@ -1617,16 +1747,18 @@ export const buildCachedAccountQuotaEntry = (
         getCredentialScopedQuotaState(stores.kimiQuota, target.file),
         t
       );
-    case 'plugin':
-      return buildAccountQuotaEntryFromProviderState(
-        target,
-        getCredentialScopedQuotaState(stores.pluginQuota ?? {}, target.file),
-        t
-      );
     case 'xai':
       return buildAccountQuotaEntryFromProviderState(
         target,
         getCredentialScopedQuotaState(stores.xaiQuota, target.file),
+        t
+      );
+    case 'generic':
+      return buildAccountQuotaEntryFromProviderState(
+        target,
+        stores.genericQuota
+          ? getCredentialScopedQuotaState(stores.genericQuota, target.file)
+          : undefined,
         t
       );
   }

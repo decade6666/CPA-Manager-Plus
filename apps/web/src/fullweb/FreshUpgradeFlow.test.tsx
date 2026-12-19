@@ -924,7 +924,7 @@ describe('Full Web upgrade wizard', () => {
     const digest = 'sha256:' + 'd'.repeat(64);
     const makeArtifactStatus = (overrides: Partial<ArtifactStatus> = {}): ArtifactStatus => ({
       schemaVersion: 1,
-      pinned: { version: '8.0.55', artifactId: digest },
+      pinned: { version: '8.1.29', artifactId: digest },
       active: null,
       required: true,
       operation: null,
@@ -1773,7 +1773,7 @@ describe('Full Web upgrade wizard', () => {
     const artifactTransport: ArtifactTransport = {
       readStatus: vi.fn<ArtifactTransport['readStatus']>(async () => ({
         schemaVersion: 1,
-        pinned: { version: '8.0.55', artifactId: digest },
+        pinned: { version: '8.1.29', artifactId: digest },
         active: null,
         required: true,
         operation: null,
@@ -2033,7 +2033,7 @@ describe('Full Web upgrade wizard', () => {
     const artifact: ArtifactTransport = {
       readStatus: vi.fn<ArtifactTransport['readStatus']>(async () => ({
         schemaVersion: 1,
-        pinned: { version: '8.0.55', artifactId: digest },
+        pinned: { version: '8.1.29', artifactId: digest },
         active: { artifactId: digest, origin: 'acquired' },
         required: false,
         operation: null,
@@ -2071,6 +2071,50 @@ describe('Full Web upgrade wizard', () => {
     expect(
       byTestId('upgrade-execution-error').findAllByType('p').map((node) => node.children.join(''))
     ).toContain(blockedCodeText('upgrade_restart_disabled', 'en'));
+  });
+
+  // The worker records the stage summary and every import/lock failure detail in
+  // its execution report, so the operation row's error_code stays empty. The page
+  // must still show the scrubbed detail: without it the operator only sees the
+  // code and has no evidence of what stage or credential failed.
+  it('shows a worker failure detail when the operation row recorded no error code, without duplicating it', async () => {
+    const detail =
+      'stage=cpa_import migrated=12 manual=0 failed=1 reason=destination_refresh_token_diverged';
+    const current = statusDocument({
+      stage: 'failed',
+      nextAction: 'cpa_import',
+      errorCode: '',
+      errorDetail: detail,
+      execution: { ...workerReady, action: 'cpa-import', code: 'upgrade_cpa_import_verify_failed' },
+    });
+    await mount(resumeRead(() => current));
+
+    const statusErr = byTestId('upgrade-execution-status-error');
+    const paragraphs = statusErr.findAllByType('p').map((node) => node.children.join(''));
+    expect(statusErr.findByType('code').children.join('')).toBe('upgrade_cpa_import_verify_failed');
+    // The detail is evidence, so the page renders it exactly once.
+    expect(paragraphs).toEqual([blockedCodeText('upgrade_cpa_import_verify_failed', 'en'), detail]);
+
+    // A recorded code names the refusal on the progress step. The detail belongs
+    // to that code, so it is not repeated there: the card carries only the code.
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    await mount(
+      resumeRead(() =>
+        statusDocument({
+          stage: 'cpa_import',
+          nextAction: 'cpa_import',
+          errorCode: 'upgrade_cpa_import_verify_failed',
+          errorDetail: detail,
+          execution: workerReady,
+        })
+      )
+    );
+    expect(allByTestId('upgrade-execution-status-error')).toHaveLength(0);
+    const reason = byTestId('upgrade-progress-reason');
+    expect(reason.findByType('code').children.join('')).toBe('upgrade_cpa_import_verify_failed');
+    // The label names the reason; the detail is not repeated as a sentence here.
+    expect(reason.findAllByType('p')).toHaveLength(0);
   });
 
   it('never masquerades stage complete with execution failure or pending restart as ready console completion', async () => {
@@ -2202,7 +2246,7 @@ describe('Full Web upgrade wizard', () => {
     const artifact: ArtifactTransport = {
       readStatus: vi.fn<ArtifactTransport['readStatus']>(async () => ({
         schemaVersion: 1,
-        pinned: { version: '8.0.55', artifactId: digest },
+        pinned: { version: '8.1.29', artifactId: digest },
         active: null,
         required: true,
         operation: null,
@@ -2437,7 +2481,7 @@ describe('Full Web upgrade wizard', () => {
     const digest = 'sha256:' + 'c'.repeat(64);
     const unreadyArtifact: ArtifactStatus = {
       schemaVersion: 1,
-      pinned: { version: '8.0.55', artifactId: digest },
+      pinned: { version: '8.1.29', artifactId: digest },
       active: null,
       required: true,
       operation: null,
@@ -2445,7 +2489,7 @@ describe('Full Web upgrade wizard', () => {
     };
     const readyArtifact: ArtifactStatus = {
       schemaVersion: 1,
-      pinned: { version: '8.0.55', artifactId: digest },
+      pinned: { version: '8.1.29', artifactId: digest },
       active: { artifactId: digest, origin: 'acquired' },
       required: false,
       operation: null,
@@ -3034,7 +3078,7 @@ describe('Full Web upgrade wizard', () => {
     const artifactTransport: ArtifactTransport = {
       readStatus: vi.fn<ArtifactTransport['readStatus']>(async () => ({
         schemaVersion: 1,
-        pinned: { version: '8.0.55', artifactId: digest },
+        pinned: { version: '8.1.29', artifactId: digest },
         active: null,
         required: true,
         operation: null,
@@ -4473,5 +4517,179 @@ describe('Full Web upgrade wizard', () => {
       await vi.advanceTimersByTimeAsync(1800);
     });
     expect(byTestId('upgrade-preview-console').findByType(FullWebIcon).props.name).toBe('copy');
+  });
+
+  it('surfaces distinct localized descriptions for store lock classification and specific CPA import error codes', async () => {
+    for (const code of [
+      'upgrade_store_permission_denied',
+      'upgrade_store_lock_invalid',
+      'upgrade_store_lock_failed',
+      'upgrade_cpa_import_unproven',
+      'upgrade_cpa_import_credential_conflict',
+      'upgrade_cpa_import_verify_failed',
+      'upgrade_cpa_import_upload_failed',
+      'upgrade_cpa_import_readback_failed',
+    ] as const) {
+      const current = statusDocument({
+        stage: 'reconcile',
+        nextAction: 'cpa_import',
+        execution: { ...workerReady, action: 'cpa-import', code },
+      });
+      await mount(resumeRead(() => current), undefined, undefined, undefined, vi.fn());
+      const statusErr = byTestId('upgrade-execution-status-error');
+      expect(statusErr.findByType('code').children.join('')).toBe(code);
+      expect(statusErr.findAllByType('p').map((node) => node.children.join(''))).toContain(
+        blockedCodeText(code, 'en')
+      );
+      expect(view()).not.toContain(t('codeUnknown', 'en'));
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in, and renders localized errorProxyRedirect', async () => {
+    vi.stubGlobal('window', {
+      setTimeout,
+      clearTimeout,
+      location: new URL('https://manager.test/.well-known/cpamp-bootstrap/ui'),
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(unrecordedStatus()))
+      .mockResolvedValueOnce(Response.json(unrecordedStatus()));
+    const readClient = createUpgradeWizardRead(() => 'old-key', fetchMock);
+
+    await readClient('installation/upgrade/status', new AbortController().signal);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://manager.test/.well-known/cpamp-bootstrap/api/v2/installation/upgrade/status',
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await readClient('installation/upgrade/status', new AbortController().signal);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'https://manager.test/.well-known/cpamp-bootstrap/api/v2/installation/upgrade/status',
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(
+      readClient('installation/upgrade/status', new AbortController().signal)
+    ).rejects.toMatchObject({ failure: 'network', proxyRedirect: true });
+
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const failingRead: UpgradeWizardRead = vi
+        .fn()
+        .mockRejectedValueOnce(new UpgradeWizardError('network', '', 0, true));
+      await act(async () => {
+        renderer = create(
+          <FreshUpgradeFlow read={failingRead} language={locale} pollDelays={[10_000]} />
+        );
+      });
+      expect(view()).toContain(t('errorProxyRedirect', locale));
+      expect(t('errorProxyRedirect', locale)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
+
+  it('renders unexpectedTables in upgrade-preflight-blocked across all 4 locales while keeping action disabled', async () => {
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const read = wizardRead({
+        preflight: () =>
+          preflightDocument({
+            checks: [
+              {
+                name: 'source_version',
+                status: 'blocked',
+                code: 'upgrade_source_version_unsupported',
+                detail:
+                  'source carries unproven schema or format markers outside v1.14.x: unexpectedTable=custom_ext_log, unexpectedTable=fork_meta',
+              },
+            ],
+            unexpectedTables: ['custom_ext_log', 'fork_meta'],
+            blocked: ['upgrade_source_version_unsupported'],
+            ready: false,
+          }),
+      });
+      await act(async () => {
+        renderer = create(
+          <FreshUpgradeFlow read={read} language={locale} pollDelays={[10_000]} />
+        );
+      });
+      const blockedBanner = byTestId('upgrade-preflight-blocked');
+      const unexpectedBlock = blockedBanner.findByProps({
+        'data-testid': 'upgrade-preflight-unexpected-tables',
+      });
+      const codeTexts = unexpectedBlock.findAllByType('code').map((n) => n.children.join(''));
+      expect(codeTexts).toEqual(['custom_ext_log', 'fork_meta']);
+      expect(view()).toContain(t('preflightUnexpectedTablesLabel', locale));
+      expect(view()).toContain(t('preflightUnexpectedTablesHint', locale));
+      expect(byTestId('upgrade-continue').props.disabled).toBe(true);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
+
+  it('truncates unexpectedTables on Unicode code-point boundaries without leaving lone UTF-16 surrogates', () => {
+    const hasLoneSurrogate = (value: string): boolean => {
+      for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) {
+            return true;
+          }
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emojiAt127 = `${'a'.repeat(127)}😀${'b'.repeat(10)}`;
+    const mixedNonBmpAt126To127 = `${'b'.repeat(126)}😀𠀀${'c'.repeat(10)}`;
+    const cjkExtBAt127 = `${'c'.repeat(127)}𠀀😀tail`;
+    const leadingCtrlAndSpaces = `  \u0007\n  ${'d'.repeat(127)}😀z`;
+    const rawLoneSurrogate = `${'e'.repeat(10)}\uD83Df`;
+
+    const parsed = parseUpgradePreflight(
+      preflightDocument({
+        unexpectedTables: [
+          emojiAt127,
+          mixedNonBmpAt126To127,
+          cjkExtBAt127,
+          leadingCtrlAndSpaces,
+          rawLoneSurrogate,
+        ],
+      })
+    );
+    expect(parsed?.unexpectedTables).toEqual([
+      `${'a'.repeat(127)}😀`,
+      `${'b'.repeat(126)}😀𠀀`,
+      `${'c'.repeat(127)}𠀀`,
+      `${'d'.repeat(127)}😀`,
+      `${'e'.repeat(10)}f`,
+    ]);
+    for (const entry of parsed?.unexpectedTables ?? []) {
+      expect(Array.from(entry).length).toBeLessThanOrEqual(128);
+      expect(hasLoneSurrogate(entry)).toBe(false);
+    }
   });
 });

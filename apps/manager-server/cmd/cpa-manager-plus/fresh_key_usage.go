@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -41,6 +42,48 @@ type runRetentionWaiter struct {
 
 func managedSourceScope(op bootstrap.FreshOperation) string {
 	return string(op.Strategy.Strategy) + "|" + string(op.Identity.OperationID) + "|" + op.Strategy.TargetIdentity
+}
+
+func formatRuntimeIncarnation(epoch uint64, status model.RuntimeObservedStatus, err error) (string, bool) {
+	if err != nil || status.State != model.RuntimeStateReady {
+		return "", false
+	}
+	identity := strings.TrimSpace(string(status.Identity))
+	if identity == "" || status.Generation == 0 {
+		return "", false
+	}
+	artifactID := ""
+	if status.ActiveGatewayArtifact != nil {
+		artifactID = string(status.ActiveGatewayArtifact.ArtifactID)
+	}
+	recoveryState := ""
+	recoveryAttempts := 0
+	if status.Recovery != nil {
+		recoveryState = string(status.Recovery.State)
+		recoveryAttempts = status.Recovery.AttemptsRemaining
+	}
+	return fmt.Sprintf("%d|%s|%d|%s|%s|%s|%d",
+		epoch,
+		identity,
+		status.Generation,
+		artifactID,
+		strings.TrimSpace(string(status.CPAObservedVersion)),
+		recoveryState,
+		recoveryAttempts,
+	), true
+}
+
+func (a *freshApplication) embeddedRuntimeIncarnation(ctx context.Context) (string, bool) {
+	if a == nil || a.runtime == nil || a.effectiveRuntimeMode(ctx) != model.RuntimeModeEmbedded {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := a.observeInstallationRuntime(statusCtx)
+	return formatRuntimeIncarnation(a.embeddedLifecycleEpoch.Load(), status, err)
 }
 
 func externalSourceScope(identity string) string {
@@ -179,11 +222,12 @@ func (a *freshApplication) readUsageSettingsSnapshot(ctx context.Context) (usage
 		return usageSettingsSnapshot{}, nil
 	}
 	rows, err := a.usageDB.QueryContext(ctx,
-		`select key, value from settings where key in (?, ?, ?, ?, ?, ?)`,
+		`select key, value from settings where key in (?, ?, ?, ?, ?, ?, ?)`,
 		sqliterepo.FreshUsageCollectionStartedAtMSKey,
 		sqliterepo.FreshGatewayAdmittedAtMSKey,
 		sqliterepo.FreshUsageMonitoringDisabledGapKey,
 		sqliterepo.FreshUsageUnreplayedGapKey,
+		sqliterepo.FreshUsageUnreplayedGapSealedAtKey,
 		sqliterepo.FreshUsageMonitoringDisableSeqKey,
 		sqliterepo.FreshUsageCompletionDisableSeqKey,
 	)
@@ -192,6 +236,8 @@ func (a *freshApplication) readUsageSettingsSnapshot(ctx context.Context) (usage
 	}
 	defer rows.Close()
 	var snap usageSettingsSnapshot
+	rawUnreplayedGap := false
+	var sealedGapAtMS int64
 	for rows.Next() {
 		var k, v string
 		if scanErr := rows.Scan(&k, &v); scanErr != nil {
@@ -210,7 +256,11 @@ func (a *freshApplication) readUsageSettingsSnapshot(ctx context.Context) (usage
 		case sqliterepo.FreshUsageMonitoringDisabledGapKey:
 			snap.disabledGap = trimmed == "1"
 		case sqliterepo.FreshUsageUnreplayedGapKey:
-			snap.unreplayedGap = trimmed == "1"
+			rawUnreplayedGap = trimmed == "1"
+		case sqliterepo.FreshUsageUnreplayedGapSealedAtKey:
+			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
+				sealedGapAtMS = parsed
+			}
 		case sqliterepo.FreshUsageMonitoringDisableSeqKey:
 			parsed, parseErr := strconv.ParseInt(trimmed, 10, 64)
 			if parseErr != nil || parsed < 0 {
@@ -224,7 +274,11 @@ func (a *freshApplication) readUsageSettingsSnapshot(ctx context.Context) (usage
 			}
 		}
 	}
-	return snap, rows.Err()
+	if err := rows.Err(); err != nil {
+		return usageSettingsSnapshot{}, err
+	}
+	snap.unreplayedGap = rawUnreplayedGap && !(snap.collectingAt > 0 && sealedGapAtMS > 0 && sealedGapAtMS == snap.collectingAt)
+	return snap, nil
 }
 
 func (a *freshApplication) readUsageDisableSeq(ctx context.Context) (int64, bool) {
@@ -416,6 +470,13 @@ func (a *freshApplication) awaitRunRetention(ctx context.Context, runID uint64) 
 func (a *freshApplication) resetObservationStateLocked(err error) {
 	a.obsMu.Lock()
 	defer a.obsMu.Unlock()
+	// A warm run may have acknowledged a buffered observation without
+	// committing it. Its final retained-queue heartbeat can arrive after
+	// cancellation and after the warm buffer is cleared. Keep an explicit
+	// rejection fence so that this heartbeat cannot open a collection window.
+	if a.warmStartPending && a.legacyCollector != nil {
+		a.discardedWarmRunID = a.legacyCollector.StartCount()
+	}
 	a.warmStartPending = false
 	a.pendingWarmObs = nil
 	a.lastObserved = collector.ObservationEvent{}
@@ -475,6 +536,12 @@ func (a *freshApplication) observedRunStillActive(ev collector.ObservationEvent)
 		if a == nil || a.legacyCollector == nil || ev.RunID == 0 {
 			return true
 		}
+		a.obsMu.Lock()
+		discarded := a.discardedWarmRunID == ev.RunID
+		a.obsMu.Unlock()
+		if discarded {
+			return false
+		}
 		if !ev.InitialRunObserve && !ev.ForceGapAdvance {
 			return a.legacyCollector.StartCount() == ev.RunID
 		}
@@ -491,6 +558,8 @@ func (a *freshApplication) recordObservation(ctx context.Context, ev collector.O
 		RetainedQueue:      ev.RetainedQueue,
 		Transport:          ev.Transport,
 		SourceID:           ev.SourceID,
+		TargetID:           ev.TargetID,
+		Incarnation:        ev.Incarnation,
 		RetentionBudgetMS:  ev.RetentionBudgetMS,
 		ObservedDisableSeq: ev.PreObserveSeq,
 		HasDisableSeq:      ev.PreObserveSeqSet,
@@ -527,7 +596,8 @@ func (a *freshApplication) handleCollectorObserved(ctx context.Context, ev colle
 		}
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && ev.RunID != 0 && a.legacyCollector.StartCount() != ev.RunID {
+	if ev.RunID != 0 && (a.discardedWarmRunID == ev.RunID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != ev.RunID)) {
 		a.obsMu.Unlock()
 		return ports.ErrStaleObservation
 	}
@@ -595,7 +665,8 @@ func (a *freshApplication) handleCollectorUnreplayedDisconnect(ctx context.Conte
 		return
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && runID != 0 && a.legacyCollector.StartCount() != runID {
+	if runID != 0 && (a.discardedWarmRunID == runID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != runID)) {
 		a.obsMu.Unlock()
 		return
 	}
@@ -628,7 +699,8 @@ func (a *freshApplication) handleCollectorFirstPollError(ctx context.Context, ru
 		return
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && runID != 0 && a.legacyCollector.StartCount() != runID {
+	if runID != 0 && (a.discardedWarmRunID == runID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != runID)) {
 		a.obsMu.Unlock()
 		return
 	}
@@ -782,6 +854,9 @@ func (a *freshApplication) runningCollectorMatchesConfigLocked(ctx context.Conte
 		if err != nil {
 			return false
 		}
+		if !isCommittedExternalStrategy(checkpoint) {
+			desiredCfg.CollectorMode = "subscribe"
+		}
 		desiredCfg.SourceScope = managedSourceScope(op)
 		return activeCfg == desiredCfg
 	default:
@@ -790,8 +865,9 @@ func (a *freshApplication) runningCollectorMatchesConfigLocked(ctx context.Conte
 }
 
 func (a *freshApplication) privateCollectorDesiredConfig(ctx context.Context) (collector.RuntimeConfig, bool) {
+	var desired collector.RuntimeConfig
 	if a.cfg.CPAUpstreamURL != "" && a.cfg.ManagementKey != "" {
-		return collector.RuntimeConfig{
+		desired = collector.RuntimeConfig{
 			CPAUpstreamURL: a.cfg.CPAUpstreamURL,
 			ManagementKey:  a.cfg.ManagementKey,
 			CollectorMode:  a.cfg.CollectorMode,
@@ -800,16 +876,25 @@ func (a *freshApplication) privateCollectorDesiredConfig(ctx context.Context) (c
 			BatchSize:      a.cfg.BatchSize,
 			PollInterval:   a.cfg.PollInterval,
 			TLSSkipVerify:  a.cfg.TLSSkipVerify,
-		}, true
+		}
+	} else {
+		if a.runtimeSettings == nil {
+			return collector.RuntimeConfig{}, false
+		}
+		managerCfg, ok, err := a.runtimeSettings.LoadManagerConfig(ctx)
+		if err != nil || !ok || managerCfg.CPAConnection.CPABaseURL == "" || managerCfg.CPAConnection.ManagementKey == "" {
+			return collector.RuntimeConfig{}, false
+		}
+		desired = collectorservice.RuntimeConfigFromManagerConfigWithFallback(managerCfg, a.cfg)
 	}
-	if a.runtimeSettings == nil {
+	mode, modeErr := a.resolveEffectiveRuntimeMode(ctx)
+	if modeErr != nil {
 		return collector.RuntimeConfig{}, false
 	}
-	managerCfg, ok, err := a.runtimeSettings.LoadManagerConfig(ctx)
-	if err != nil || !ok || managerCfg.CPAConnection.CPABaseURL == "" || managerCfg.CPAConnection.ManagementKey == "" {
-		return collector.RuntimeConfig{}, false
+	if mode == model.RuntimeModeEmbedded {
+		desired.CollectorMode = "subscribe"
 	}
-	return collectorservice.RuntimeConfigFromManagerConfigWithFallback(managerCfg, a.cfg), true
+	return desired, true
 }
 
 func (a *freshApplication) warmStartUsageCollectorBeforeCompletion(ctx context.Context, op bootstrap.FreshOperation) warmStartUsageState {
@@ -849,6 +934,9 @@ func (a *freshApplication) warmStartUsageCollectorBeforeCompletion(ctx context.C
 	if err != nil {
 		a.usageStartMu.Unlock()
 		return warmStartUsageState{attempted: true, configErr: true}
+	}
+	if !isCommittedExternalStrategy(op.Strategy) {
+		runtimeCfg.CollectorMode = "subscribe"
 	}
 	runtimeCfg.SourceScope = managedSourceScope(op)
 	a.activeExternalGrant.Store(activeCollectorGrant{})
@@ -973,6 +1061,9 @@ func (a *freshApplication) startUsageCollectionWithWarmState(op bootstrap.FreshO
 	defer a.usageStartMu.Unlock()
 	if a.isClosing() {
 		a.obsMu.Lock()
+		if a.warmStartPending && a.legacyCollector != nil {
+			a.discardedWarmRunID = a.legacyCollector.StartCount()
+		}
 		a.warmStartPending = false
 		a.pendingWarmObs = nil
 		a.obsMu.Unlock()
@@ -1115,6 +1206,9 @@ func (a *freshApplication) attemptUsageStartWithWarmState(ctx context.Context, o
 					a.armManagedUsageRuntimeWaiterLocked(workerCtx)
 					return false
 				}
+			}
+			if !isCommittedExternalStrategy(op.Strategy) {
+				runtimeCfg.CollectorMode = "subscribe"
 			}
 			runtimeCfg.SourceScope = managedSourceScope(op)
 			a.activeExternalGrant.Store(activeCollectorGrant{})

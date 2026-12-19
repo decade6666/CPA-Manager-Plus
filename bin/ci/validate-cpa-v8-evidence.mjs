@@ -243,27 +243,54 @@ const PLAN_INPUT = {
   scopeRevision: 'r1',
 };
 const BASE = 'f5d12c6ca4af1f36f087e8acd28e565c5a0ae655';
-const CANDIDATE = {
-  id: 'CPA8-8.0.55-linux-amd64-plugin',
-  version: 'v8.0.55',
-  sourceCommit: 'e6e5708e677adb2463d45accdd24bc9fd028ddd8',
-  os: 'linux',
-  arch: 'amd64',
-  variant: 'plugin',
-  assetName: 'CLIProxyAPI_8.0.55_linux_amd64.tar.gz',
-  declaredSha256: '4cd593251db85e50c820f42e6ea5cecdd05f902201d3dbdb025671d4f306a123',
-  provenance: 'declared',
-};
+const SOURCE_COMMIT = 'be4991ff33d6b4b9ece4d0f0016dded894f1a551';
+export const CANDIDATES = Object.freeze({
+  amd64: Object.freeze({
+    id: 'CPA8-8.1.29-linux-amd64-plugin',
+    version: 'v8.1.29',
+    sourceCommit: SOURCE_COMMIT,
+    os: 'linux',
+    arch: 'amd64',
+    variant: 'plugin',
+    assetName: 'CLIProxyAPI_8.1.29_linux_amd64.tar.gz',
+    declaredSha256: 'bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77',
+    provenance: 'declared',
+  }),
+  arm64: Object.freeze({
+    id: 'CPA8-8.1.29-linux-arm64-plugin',
+    version: 'v8.1.29',
+    sourceCommit: SOURCE_COMMIT,
+    os: 'linux',
+    arch: 'arm64',
+    variant: 'plugin',
+    assetName: 'CLIProxyAPI_8.1.29_linux_aarch64.tar.gz',
+    declaredSha256: '2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9',
+    provenance: 'declared',
+  }),
+});
+export const CANDIDATE_BINARY_SHA256 = Object.freeze({
+  amd64: '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
+  arm64: '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
+});
+const CANDIDATE = CANDIDATES.amd64;
+function resolveCandidateArch(arch = 'amd64') {
+  const normalized = arch === 'x64' ? 'amd64' : arch;
+  if (!Object.hasOwn(CANDIDATES, normalized)) {
+    throw new Error(`Unsupported candidate architecture: ${arch}`);
+  }
+  return normalized;
+}
 
 // Return fresh data, so importing callers cannot mutate the trusted catalogue.
-export function createSeedManifest() {
+export function createSeedManifest(arch = 'amd64') {
+  const targetArch = resolveCandidateArch(arch);
   return structuredClone({
     schemaVersion: 1,
     contractId: CONTRACT,
     revision: 'r1',
     planInput: PLAN_INPUT,
     cpampBaselineCommit: BASE,
-    candidate: CANDIDATE,
+    candidate: CANDIDATES[targetArch],
     operations: OPERATIONS,
     profiles: PROFILES,
     fixtures: FIXTURES,
@@ -334,8 +361,9 @@ const MANAGEMENT_GROUPS = [
   ['MODEL-01', 'model-reload'],
 ];
 
-export function createManagementManifest() {
-  const m = createSeedManifest();
+export function createManagementManifest(arch = 'amd64') {
+  const targetArch = resolveCandidateArch(arch);
+  const m = createSeedManifest(targetArch);
   m.revision = 'r2';
   m.planInput = {
     planCommit: 'b654d625902c0e810f9bfc581aa17c35f4b0cff0',
@@ -364,7 +392,7 @@ export function createManagementManifest() {
       lifecycle: 'declared',
       configProfileId:
         id === 'CPA8-MANAGEMENT-r2' ? 'management-per-case-r2' : 'codex-natural-expiry-r2',
-      modeProfileId: 'linux-amd64-network-none-r2',
+      modeProfileId: `linux-${targetArch}-network-none-r2`,
     });
   m.cases = m.cases.filter((c) => !MANAGEMENT_GROUPS.some(([op]) => op === c.operationRef));
   MANAGEMENT_GROUPS.forEach(([operationRef, variants], index) => {
@@ -426,14 +454,15 @@ export const EXTERNAL_GROUPS = [
   ['CFG-01', 'harness-behavior', 'cancel'],
 ];
 
-export function createExternalManifest() {
-  const m = createManagementManifest();
+export function createExternalManifest(arch = 'amd64') {
+  const targetArch = resolveCandidateArch(arch);
+  const m = createManagementManifest(targetArch);
   m.revision = 'r3';
   m.planInput.scopeRevision = 'r3';
   m.cpampBaselineCommit = 'bda686bcdf93a1dcb1e71a3d8d6047323a0224e8';
   // Keep prior manifests immutable. Other operations are pending declarations,
   // never copies of r2 execution or substitutes for its original leaf coverage.
-  m.cases = createSeedManifest().cases.filter(
+  m.cases = createSeedManifest(targetArch).cases.filter(
     (c) => !['AUTH-01', 'CFG-01'].includes(c.operationRef)
   );
   for (const [kind, proofScope] of [
@@ -448,7 +477,7 @@ export function createExternalManifest() {
       proofScope,
       lifecycle: 'declared',
       configProfileId: 'external-owned-r3',
-      modeProfileId: 'linux-amd64-network-none-r3',
+      modeProfileId: `linux-${targetArch}-network-none-r3`,
     });
   }
   for (const id of ['AUTH-01', 'CFG-01']) {
@@ -533,12 +562,13 @@ export const USAGE_STAGE_GROUPS = [
   ['S16', 'STAGE-01', 'harness-behavior', 'crash'],
 ];
 
-export function createUsageStageManifest() {
-  const m = createExternalManifest();
+export function createUsageStageManifest(arch = 'amd64') {
+  const targetArch = resolveCandidateArch(arch);
+  const m = createExternalManifest(targetArch);
   m.revision = m.planInput.scopeRevision = 'r4';
   m.cpampBaselineCommit = '4343c7aa597fa133aa112d45dcec5ca07e8dd33a';
   const ops = ['USAGE-01', 'USAGE-02', 'STAGE-01'];
-  m.cases = createSeedManifest().cases.filter((c) => !ops.includes(c.operationRef));
+  m.cases = createSeedManifest(targetArch).cases.filter((c) => !ops.includes(c.operationRef));
   for (const [kind, proofScope] of [
     ['upstream-real', 'upstream-function'],
     ['local-stub', 'harness-behavior'],
@@ -551,7 +581,7 @@ export function createUsageStageManifest() {
       proofScope,
       lifecycle: 'declared',
       configProfileId: 'usage-stage-owned-r4',
-      modeProfileId: 'linux-amd64-network-none-r4',
+      modeProfileId: `linux-${targetArch}-network-none-r4`,
     });
   for (const id of ops)
     m.operations
@@ -619,11 +649,12 @@ export const EXTENSION_GROUPS = [
   ['native', 'browser'],
 ];
 
-export function createExtensionManifest() {
-  const m = createUsageStageManifest();
+export function createExtensionManifest(arch = 'amd64') {
+  const targetArch = resolveCandidateArch(arch);
+  const m = createUsageStageManifest(targetArch);
   m.revision = m.planInput.scopeRevision = 'r5';
   m.cpampBaselineCommit = 'aacf002b9b80bad3fbebb84f5478ca89cd0ff4ef';
-  m.cases = createSeedManifest().cases.filter((c) => c.operationRef !== 'EXT-GUARD-01');
+  m.cases = createSeedManifest(targetArch).cases.filter((c) => c.operationRef !== 'EXT-GUARD-01');
   for (const [kind, proofScope] of [
     ['boundary-deny', 'boundary-guard'],
     ['local-stub', 'harness-behavior'],
@@ -735,18 +766,20 @@ function validateManifest(m) {
       ['r1', 'r2', 'r3', 'r4', 'r5'].includes(m.revision),
     'SCHEMA_VERSION'
   );
-  const trustedManifest =
-    m.revision === 'r5'
-      ? createExtensionManifest()
-      : m.revision === 'r4'
-        ? createUsageStageManifest()
-        : m.revision === 'r3'
-          ? createExternalManifest()
-          : m.revision === 'r2'
-            ? createManagementManifest()
-            : createSeedManifest();
   fields(m.planInput, Object.keys(PLAN_INPUT));
   fields(m.candidate, Object.keys(CANDIDATE));
+  const candidateArch = Object.hasOwn(CANDIDATES, m.candidate.arch) ? m.candidate.arch : 'amd64';
+  const expectedCandidate = CANDIDATES[candidateArch];
+  const trustedManifest =
+    m.revision === 'r5'
+      ? createExtensionManifest(candidateArch)
+      : m.revision === 'r4'
+        ? createUsageStageManifest(candidateArch)
+        : m.revision === 'r3'
+          ? createExternalManifest(candidateArch)
+          : m.revision === 'r2'
+            ? createManagementManifest(candidateArch)
+            : createSeedManifest(candidateArch);
   for (const key of ['operations', 'profiles', 'fixtures', 'cases']) list(m[key]);
   for (const op of m.operations) {
     fields(op, ['id', 'kind', 'surfaces']);
@@ -886,7 +919,7 @@ function validateManifest(m) {
   requireThat(
     sameFields(m.planInput, trustedManifest.planInput) &&
       m.cpampBaselineCommit === trustedManifest.cpampBaselineCommit &&
-      sameFields(m.candidate, CANDIDATE),
+      sameFields(m.candidate, expectedCandidate),
     'ARTIFACT_BINDING_INVALID'
   );
   for (const f of m.fixtures)

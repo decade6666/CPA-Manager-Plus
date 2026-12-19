@@ -96,15 +96,22 @@ export const ANTIGRAVITY_QUOTA_GROUPS: AntigravityQuotaGroupDefinition[] = [
 // Claude API configuration
 export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 
-export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage?cedar_ember=1';
+export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 
-export const CLAUDE_RESET_STATUS_URL = `${CLAUDE_USAGE_URL}&skip_spend=1`;
+// The cedar_ember reset program is opt-in and read by a separate request, so the
+// regular usage refresh keeps its original URL and headers.
+export const CLAUDE_RESET_STATUS_URL = `${CLAUDE_USAGE_URL}?cedar_ember=1&skip_spend=1`;
 
 export const CLAUDE_REQUEST_HEADERS = {
-  'User-Agent': 'claude-cli/2.1.280 (external, cli)',
   Authorization: 'Bearer $TOKEN$',
   'Content-Type': 'application/json',
   'anthropic-beta': 'oauth-2025-04-20',
+};
+
+// Only the reset-program read and redemption identify as the Claude CLI.
+export const CLAUDE_RESET_REQUEST_HEADERS = {
+  ...CLAUDE_REQUEST_HEADERS,
+  'User-Agent': 'claude-cli/2.1.280 (external, cli)',
 };
 
 export const CLAUDE_USAGE_WINDOW_KEYS = [
@@ -126,6 +133,13 @@ export const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 
 export const CODEX_RATE_LIMIT_RESET_CREDITS_URL =
   'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits';
+
+// Team / Business workspaces keep their paid credit balance outside `wham/usage`
+// (`credits.balance` is null there); the workspace-scoped read is authoritative.
+export const buildCodexRemainingBalanceUrl = (accountId: string): string =>
+  `https://chatgpt.com/backend-api/accounts/${encodeURIComponent(
+    accountId
+  )}/remaining_balance`;
 
 export const CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL =
   'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
@@ -152,11 +166,41 @@ export const XAI_CLI_CHAT_PROXY_BASE_URL = 'https://cli-chat-proxy.grok.com/v1';
 export const DEFAULT_XAI_INSPECTION_MODEL = 'grok-4.5';
 export const DEFAULT_XAI_INSPECTION_PROMPT = 'Reply with exactly OK.';
 // xAI chat-proxy rejects Grok CLI versions older than 1.0.13 with HTTP 426.
-// Keep these identity headers on one version source so future bumps stay synchronized.
-export const XAI_GROK_CLIENT_VERSION = '1.0.44';
+// Keep this single client version source synchronized with apps/manager-server/internal/model/codex_inspection.go.
+export const XAI_GROK_CLIENT_VERSION = '1.0.46';
 export const XAI_GROK_USER_AGENT =
   `grok-pager/${XAI_GROK_CLIENT_VERSION} grok-shell/${XAI_GROK_CLIENT_VERSION} (macos; aarch64)`;
 export const XAI_INFERENCE_USER_AGENT = `xai-grok-workspace/${XAI_GROK_CLIENT_VERSION}`;
+
+export const LEGACY_DEFAULT_XAI_INFERENCE_USER_AGENTS = [
+  'xai-grok-workspace/0.2.101',
+  'xai-grok-workspace/1.0.44',
+] as const;
+
+const LEGACY_DEFAULT_XAI_INFERENCE_USER_AGENT_SET = new Set<string>(
+  LEGACY_DEFAULT_XAI_INFERENCE_USER_AGENTS
+);
+
+export const isLegacyDefaultXaiInferenceUserAgent = (value: string): boolean =>
+  typeof value === 'string' && LEGACY_DEFAULT_XAI_INFERENCE_USER_AGENT_SET.has(value.trim());
+
+export const normalizeXaiInferenceUserAgent = (
+  value: unknown,
+  fallback: string = XAI_INFERENCE_USER_AGENT
+): string => {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) {
+    const trimmedFallback = typeof fallback === 'string' ? fallback.trim() : '';
+    if (!trimmedFallback || isLegacyDefaultXaiInferenceUserAgent(trimmedFallback)) {
+      return XAI_INFERENCE_USER_AGENT;
+    }
+    return trimmedFallback;
+  }
+  if (isLegacyDefaultXaiInferenceUserAgent(trimmed)) {
+    return XAI_INFERENCE_USER_AGENT;
+  }
+  return trimmed;
+};
 
 export const XAI_REQUEST_HEADERS = {
   Authorization: 'Bearer $TOKEN$',

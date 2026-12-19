@@ -31,7 +31,10 @@ vi.mock('react-i18next', async (importOriginal) => {
   };
 });
 
-const makeDetailView = (availableCount: number | null): AccountDetailViewModel =>
+const makeDetailView = (
+  availableCount: number | null,
+  resetCreditExpiries: AccountDetailViewModel['quota']['resetCreditExpiries'] = []
+): AccountDetailViewModel =>
   ({
     identity: {
       rowKey: 'codex.json\u0000auth-1',
@@ -44,7 +47,7 @@ const makeDetailView = (availableCount: number | null): AccountDetailViewModel =
     quota: {
       windows: [],
       resetCreditsAvailableCount: availableCount,
-      resetCreditExpiries: [],
+      resetCreditExpiries,
       cooldown: null,
     },
     history: null,
@@ -126,7 +129,10 @@ describe('AccountQuotaTab initial state', () => {
     act(() => renderer.unmount());
   });
 
-  it('keeps unknown Claude rights unknown rather than using another provider count', () => {
+  const renderClaudeTab = (
+    claudeResetStatus: ReturnType<typeof parseClaudeResetStatus>,
+    hasPendingResetIntent = false
+  ) => {
     const source = makeDetailView(9);
     const detailView = { ...source, identity: { ...source.identity, provider: 'claude' } };
     let renderer!: ReactTestRenderer;
@@ -140,16 +146,91 @@ describe('AccountQuotaTab initial state', () => {
           onRefreshHistory={vi.fn()}
           onResetQuota={vi.fn()}
           resetQuotaDisabled
-          claudeResetStatus={null}
-          claudeResetControl={<button>Reset Claude</button>}
+          hasPendingResetIntent={hasPendingResetIntent}
+          claudeResetStatus={claudeResetStatus}
+          claudeResetControl={<button data-test-claude-action="true">Reset Claude</button>}
         />
       );
     });
+    return renderer;
+  };
+  const claudeGrant = (overrides: Record<string, unknown> = {}) => ({
+    id: 'winter',
+    label: 'Winter',
+    resets_total: 3,
+    resets_left: 2,
+    usable_now: true,
+    ends_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+    ...overrides,
+  });
+  const readTabText = (renderer: ReactTestRenderer) => JSON.stringify(renderer.toJSON());
+
+  it('does not render an empty Claude reset-records card while rights are unknown', () => {
+    const renderer = renderClaudeTab(null);
     expect(renderer.root.findAllByProps({ 'data-quota-reset-count': 'true' })).toHaveLength(0);
     expect(
       renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
-    ).toHaveLength(1);
+    ).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-test-claude-action': 'true' })).toHaveLength(0);
     act(() => renderer.unmount());
+  });
+
+  it('keeps the Claude reset-records card for a pending recovery even with unknown rights', () => {
+    const renderer = renderClaudeTab(null, true);
+    expect(
+      renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+    ).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-quota-reset-count': 'true' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-test-claude-action': 'true' })).toHaveLength(1);
+    act(() => renderer.unmount());
+  });
+
+  it('lists per-grant counts, open-ended grants and paused grants for Claude', () => {
+    const renderer = renderClaudeTab(
+      parseClaudeResetStatus({
+        eligible: true,
+        at_limit: true,
+        grants: [
+          claudeGrant({ id: 'open_ended', label: 'Open', ends_at: null }),
+          claudeGrant({ id: 'paused_grant', label: 'Paused', paused: true }),
+          claudeGrant(),
+        ],
+      })
+    );
+    const rows = renderer.root
+      .findAll((node) => typeof node.type === 'string' && node.props['data-claude-reset-grant'])
+      .map((node) => node.props['data-claude-reset-grant']);
+    expect(rows).toEqual(['paused_grant', 'winter', 'open_ended']);
+    const count = renderer.root.findByProps({ 'data-quota-reset-count': 'true' });
+    expect(count.findByType('strong').children).toEqual(['4']);
+    const text = readTabText(renderer);
+    expect(text).toContain('claude_reset.count:left=2,total=3');
+    expect(text).toContain('claude_reset.no_expiry');
+    expect(renderer.root.findAllByProps({ 'data-claude-reset-paused': 'true' })).toHaveLength(1);
+    act(() => renderer.unmount());
+  });
+
+  it('explains an active Claude reset cooldown and an ineligible account', () => {
+    const cooldownUntil = new Date(Date.now() + 3600000).toISOString();
+    const cooling = renderClaudeTab(
+      parseClaudeResetStatus({
+        eligible: true,
+        at_limit: true,
+        cooldown_until: cooldownUntil,
+        grants: [claudeGrant()],
+      })
+    );
+    expect(cooling.root.findAllByProps({ 'data-claude-reset-cooldown': 'true' })).toHaveLength(1);
+    expect(readTabText(cooling)).toContain('claude_reset.cooldown_until');
+    act(() => cooling.unmount());
+
+    const ineligible = renderClaudeTab(
+      parseClaudeResetStatus({ eligible: false, at_limit: true, grants: [claudeGrant()] })
+    );
+    const count = ineligible.root.findByProps({ 'data-quota-reset-count': 'true' });
+    expect(count.findByType('strong').children).toEqual(['0']);
+    expect(readTabText(ineligible)).toContain('claude_reset.ineligible');
+    act(() => ineligible.unmount());
   });
 
   it('shows the initial no-quota state without inventing values from another account', () => {
@@ -173,6 +254,281 @@ describe('AccountQuotaTab initial state', () => {
     expect(output).not.toMatch(/\d+%/);
     expect(
       renderer.root.findAllByProps({ 'data-quota-reset-credit-expiry': 'credit-1' })
+    ).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('shows FEFO badge on item 0 when multiple credits exist and invokes onResetQuota(credit.id) on row click', () => {
+    const onResetQuota = vi.fn();
+    const detailView = makeDetailView(2, [
+      { id: 'cr_early', expiresAtMs: 1_000_000 + 86_400_000, title: 'Early Bonus' },
+      { id: 'cr_late', expiresAtMs: 1_000_000 + 5 * 86_400_000, title: 'Late Bonus' },
+    ]);
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={onResetQuota}
+          resetQuotaDisabled={false}
+        />
+      );
+    });
+
+    const fefoTags = renderer.root.findAllByProps({ 'data-quota-reset-fefo-tag': 'true' });
+    expect(fefoTags).toHaveLength(1);
+
+    const lateButton = renderer.root.findByProps({ 'data-quota-reset-credit-id': 'cr_late' });
+    expect(lateButton.type).toBe('button');
+    act(() => {
+      lateButton.props.onClick();
+    });
+    expect(onResetQuota).toHaveBeenCalledWith('cr_late');
+
+    const mainButton = renderer.root.findByProps({ 'data-quota-reset-action': 'true' });
+    act(() => {
+      mainButton.props.onClick();
+    });
+    expect(onResetQuota).toHaveBeenLastCalledWith();
+
+    act(() => renderer.unmount());
+  });
+
+  it('omits FEFO badge for single credit and renders a disabled button row when resetQuotaDisabled is true', () => {
+    const onResetQuota = vi.fn();
+    const detailView = makeDetailView(1, [
+      { id: 'cr_only', expiresAtMs: 1_000_000 + 86_400_000 },
+    ]);
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={onResetQuota}
+          resetQuotaDisabled
+        />
+      );
+    });
+
+    expect(renderer.root.findAllByProps({ 'data-quota-reset-fefo-tag': 'true' })).toHaveLength(0);
+    const row = renderer.root.findByProps({ 'data-quota-reset-credit-id': 'cr_only' });
+    expect(row.type).toBe('button');
+    expect(row.props.disabled).toBe(true);
+    act(() => {
+      row.props.onClick();
+    });
+    expect(onResetQuota).not.toHaveBeenCalled();
+
+    act(() => renderer.unmount());
+  });
+
+  it('labels item 0 as Earliest observed when credit list is truncated and renders reset action when hasPendingResetIntent is true', () => {
+    const onResetQuota = vi.fn();
+    const truncatedDetail = makeDetailView(4, [
+      { id: 'cr_obs_1', expiresAtMs: 1_000_000 + 86_400_000 },
+    ]);
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={truncatedDetail}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={onResetQuota}
+          resetQuotaDisabled={false}
+        />
+      );
+    });
+
+    const tag = renderer.root.findByProps({ 'data-quota-reset-fefo-tag': 'true' });
+    expect(tag.children.join('')).toContain('codex_quota.reset_card_earliest_observed_badge');
+    act(() => renderer.unmount());
+
+    const emptyDetail = makeDetailView(null, []);
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={emptyDetail}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={onResetQuota}
+          hasPendingResetIntent
+          resetQuotaDisabled={false}
+        />
+      );
+    });
+
+    const resetBtn = renderer.root.findByProps({ 'data-quota-reset-action': 'true' });
+    expect(resetBtn.props.disabled).toBe(false);
+    act(() => renderer.unmount());
+  });
+
+  it('folds pending_absent and inactive windows into a collapsed disclosure section at the bottom and expands on click', () => {
+    const makeWindow = (
+      overrides: Partial<AccountDetailViewModel['quota']['windows'][number]>
+    ): AccountDetailViewModel['quota']['windows'][number] => ({
+      key: 'w-default',
+      label: 'Daily',
+      kind: 'daily',
+      remainingPercent: 80,
+      usedPercent: 20,
+      resetLabel: '1h',
+      resetAtMs: null,
+      resetAccuracy: 'exact',
+      availability: 'active',
+      amountLabel: '80%',
+      limitWindowSeconds: 86400,
+      usage: null,
+      currentUsage: null,
+      previousUsage: null,
+      previousPeriod: null,
+      forecast: null,
+      modelScope: { kind: 'all', key: 'all', complete: true },
+      ...overrides,
+    });
+
+    const baseDetail = makeDetailView(null, []);
+    const detailView: AccountDetailViewModel = {
+      ...baseDetail,
+      selectionKey: 'acc-1',
+      quota: {
+        ...baseDetail.quota,
+        windows: [
+          makeWindow({ key: 'active-1', label: 'Daily Active', availability: 'active' }),
+          makeWindow({
+            key: 'pending-1',
+            label: 'Legacy Bucket',
+            availability: 'pending_absent',
+            remainingPercent: 0,
+          }),
+          makeWindow({
+            key: 'inactive-1',
+            label: 'Retired Bucket',
+            availability: 'inactive',
+            remainingPercent: 10,
+          }),
+        ],
+      },
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled={false}
+        />
+      );
+    });
+
+    const readText = (node: unknown): string => {
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(readText).join('');
+      if (node && typeof node === 'object' && 'children' in node) {
+        return readText((node as { children?: unknown }).children);
+      }
+      return '';
+    };
+
+    // Active group shows only active-1; unavailable windows are absent before expand
+    const standardGroup = renderer.root.findByProps({ 'data-quota-window-group': 'standard' });
+    expect(readText(standardGroup)).toContain('Daily Active');
+    expect(readText(standardGroup)).not.toContain('Legacy Bucket');
+
+    const disclosure = renderer.root.findByProps({ 'data-quota-unavailable-disclosure': 'true' });
+    expect(disclosure.props.open).toBe(false);
+    expect(
+      renderer.root.findByProps({ 'data-quota-unavailable-count': 'true' }).children.join('')
+    ).toBe('2');
+    expect(readText(disclosure)).not.toContain('Legacy Bucket');
+
+    // Clicking summary expands disclosure to render pending_absent and inactive windows
+    const summary = disclosure.findByType('summary');
+    act(() => {
+      summary.props.onClick({ preventDefault: vi.fn() });
+    });
+    const expandedDisclosure = renderer.root.findByProps({
+      'data-quota-unavailable-disclosure': 'true',
+    });
+    expect(expandedDisclosure.props.open).toBe(true);
+    expect(readText(expandedDisclosure)).toContain('Legacy Bucket');
+    expect(readText(expandedDisclosure)).toContain('Retired Bucket');
+    act(() => renderer.unmount());
+  });
+
+  it('renders a separate proxy cooldown card with its own clear action', () => {
+    const onClearProxyCooldown = vi.fn();
+    const detailView = makeDetailView(0);
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          proxyCooldown={{ recoverAtMs: Date.now() + 60_000 }}
+          clearProxyCooldown={{
+            onClick: onClearProxyCooldown,
+            loading: false,
+            disabled: false,
+          }}
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(1);
+    const proxyCard = renderer.root.findByProps({ 'data-account-proxy-cooldown': 'true' });
+    expect(proxyCard.props['data-account-detail-anchor']).toBe('proxy-cooldown');
+    const button = renderer.root.findByProps({ 'data-quota-clear-proxy-cooldown': 'true' });
+    act(() => {
+      button.props.onClick();
+    });
+    expect(onClearProxyCooldown).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain('accounts.proxy_cooldown_clear_button');
+    act(() => renderer.unmount());
+  });
+
+  it('hides the proxy cooldown card when no proxy cooldown is active', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={makeDetailView(0)}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
     ).toHaveLength(0);
     act(() => renderer.unmount());
   });

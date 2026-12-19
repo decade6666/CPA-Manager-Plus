@@ -9,8 +9,9 @@ The default Docker target/Compose still use v7.3.3; v8 requires the explicit
 > **Recorded run, not the current pin.** Everything below — the pinned source
 > commit, the archive/executable identity table, the emitted manifest and the
 > observed headers — is the recorded v8.0.13 bundle run and is kept as evidence
-> of that run. The current pin is v8.0.55 with
-> archive `4cd59325…` / executable `e48c85c7…`, documented in
+> of that run. The current pin is v8.1.29 with
+> `linux/amd64` archive `bcc6d6e4…` / executable `1f1c625f…` and
+> `linux/arm64` archive `2b292308…` / executable `27d3fc87…`, documented in
 > `bin/ci/runtime-v8-default-smoke.md`; current single-image invocation is
 > `python3 bin/ci/runtime-v8-bundle-smoke.py IMAGE NEW_EVIDENCE_DIRECTORY`.
 

@@ -9,16 +9,18 @@ import { generateSlotKeypair } from '../bin/release/cpamp-slot-sign.mjs';
 import { packageSlotArchive } from '../bin/release/package-cpamp-slot.mjs';
 import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
 import { expectedReleaseAssetNames } from '../bin/release/verify-published-release.mjs';
-import { publishUpdateIndex } from '../bin/release/publish-update-index.mjs';
+import { planV2ChannelEffects, publishUpdateIndex } from '../bin/release/publish-update-index.mjs';
 import {
   legacyRepository,
   repository,
   resolveChannels,
   v2DockerRoleTag,
+  v2LegacyPlatforms,
+  v2Platforms,
   v2SlotArchiveName,
   v2SlotRequiresAsset,
 } from '../bin/release/update-contract.mjs';
-
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 function scenario({
   tags = ['v1.14.7'],
   failImage = false,
@@ -333,11 +335,21 @@ const v2ComposeFor = (tag) => [
 ].join('\n');
 const v2ComposeDigest = sha256Of(v2ComposeFor(v2Tag));
 const v2Pairing = (tag) => ({
-  schema_version: 1,
+  schema_version: 2,
   version: tag,
   source_commit: v2Sha,
-  platform: 'linux/amd64',
-  cpa: { version: '8.0.55', artifact_id: sha256Of('cpa-artifact') },
+  platforms: ['linux/amd64', 'linux/arm64'],
+  cpa: {
+    version: '8.1.29',
+    artifacts: {
+      'linux/amd64': {
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
+      },
+      'linux/arm64': {
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
+      },
+    },
+  },
   fullweb: {
     manifest_sha256: sha256Of('fullweb-manifest'),
     index_html_sha256: sha256Of('management-html'),
@@ -357,9 +369,20 @@ const v2Pairing = (tag) => ({
         tag: v2DockerRoleTag(tag, role),
         image_ref: v2ImageRef(tag, role),
         manifest_digest: sha256Of(`${role}${tag}-manifest`),
-        image_config_digest: sha256Of(`${role}${tag}-config`),
-        binary_sha256: sha256Of(`${role}${tag}-binary`),
-        release_provenance_sha256: sha256Of(`${role}${tag}-provenance`),
+        platforms: {
+          'linux/amd64': {
+            manifest_digest: sha256Of(`${role}${tag}-amd64-manifest`),
+            image_config_digest: sha256Of(`${role}${tag}-amd64-config`),
+            binary_sha256: sha256Of(`${role}${tag}-amd64-binary`),
+            release_provenance_sha256: sha256Of(`${role}${tag}-amd64-provenance`),
+          },
+          'linux/arm64': {
+            manifest_digest: sha256Of(`${role}${tag}-arm64-manifest`),
+            image_config_digest: sha256Of(`${role}${tag}-arm64-config`),
+            binary_sha256: sha256Of(`${role}${tag}-arm64-binary`),
+            release_provenance_sha256: sha256Of(`${role}${tag}-arm64-provenance`),
+          },
+        },
       },
     ])
   ),
@@ -374,12 +397,19 @@ const v2Notes = (tag) =>
       minimum_direct_upgrade_version: 'v2.0.0-beta.1',
       upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
     },
-    compatibility: { minimum_cpa_version: 'v8.0.55' },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
   }) +
   '\n-->';
 const slotBytesCache = new Map();
-const getSignedSlotEntry = (tag) => {
-  if (slotBytesCache.has(tag)) return slotBytesCache.get(tag);
+const slotKeyCache = new Map();
+const getSlotKeyPair = (tag) => {
+  if (!slotKeyCache.has(tag)) slotKeyCache.set(tag, generateSlotKeypair('cpamp-dry-run-2026'));
+  return slotKeyCache.get(tag);
+};
+const getSignedSlotEntry = (tag, arch = 'amd64') => {
+  const cacheKey = `${tag}:${arch}`;
+  if (slotBytesCache.has(cacheKey)) return slotBytesCache.get(cacheKey);
+  const platform = `linux/${arch}`;
   const tempBase = mkdtempSync(path.join(tmpdir(), 'cpamp-idx-slot-'));
   try {
     const stageRoot = path.join(tempBase, 'stage');
@@ -395,7 +425,7 @@ const getSignedSlotEntry = (tag) => {
     writeMember('bin/cpamp-ingress', '#!/bin/sh\necho ingress\n', 0o755);
     writeMember(
       'share/cpamp/release/base-abi.json',
-      JSON.stringify({ schema_version: 1, base_epoch: 1, platform: 'linux/amd64' }) + '\n',
+      JSON.stringify({ schema_version: 1, base_epoch: 1, platform }) + '\n',
       0o444
     );
     writeMember('share/cpamp/release/fullweb-manifest.json', '{"schemaVersion":1}\n', 0o444);
@@ -403,14 +433,15 @@ const getSignedSlotEntry = (tag) => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     const outDir = path.join(tempBase, 'out');
-    const pair = generateSlotKeypair('cpamp-dry-run-2026');
+    mkdirSync(outDir, { recursive: true });
+    const pair = getSlotKeyPair(tag);
     const pkg = packageSlotArchive({
       root: stageRoot,
       version: tag,
       sourceCommit: v2Sha,
-      platform: 'linux/amd64',
+      platform,
       keyId: 'cpamp-dry-run-2026',
       privateKey: pair.privateKeyPem,
       publicKeyHex: pair.publicKeyHex,
@@ -421,33 +452,35 @@ const getSignedSlotEntry = (tag) => {
       publicKeyHex: pair.publicKeyHex,
       publicRecord: pair.publicRecord,
     };
-    slotBytesCache.set(tag, entry);
+    slotBytesCache.set(cacheKey, entry);
     return entry;
   } finally {
     rmSync(tempBase, { recursive: true, force: true });
   }
 };
-const getSignedSlotBytes = (tag) => getSignedSlotEntry(tag).bytes;
-const v2SlotFor = (tag) => {
-  const name = v2SlotArchiveName(tag, 'amd64');
-  const bytes = getSignedSlotBytes(tag);
-  return {
-    assets: [
-      {
-        name,
-        platform: 'linux/amd64',
-        sha256: sha256Of(bytes),
-        size: bytes.length,
-        min_base_epoch: 1,
-        schema_generation: 1,
-      },
-    ],
-  };
-};
-const makeV2Info = (tag = v2Tag, { includeSlot = v2SlotRequiresAsset(tag) } = {}) =>
+const getSignedSlotBytes = (tag, arch = 'amd64') => getSignedSlotEntry(tag, arch).bytes;
+const v2SlotFor = (tag) => ({
+  assets: ['amd64', 'arm64'].map((arch) => {
+    const name = v2SlotArchiveName(tag, arch);
+    const bytes = getSignedSlotBytes(tag, arch);
+    return {
+      name,
+      platform: `linux/${arch}`,
+      sha256: sha256Of(bytes),
+      size: bytes.length,
+      min_base_epoch: 1,
+      schema_generation: 1,
+    };
+  }),
+});
+const makeV2Info = (
+  tag = v2Tag,
+  { includeSlot = v2SlotRequiresAsset(tag), allowV2ChannelDryRun = false } = {}
+) =>
   generateReleaseInfo(tag, v2Sha, v2Notes(tag), {
     dryRun: true,
     allowV2Beta: true,
+    allowV2ChannelDryRun,
     pairing: v2Pairing(tag),
     ...(includeSlot ? { slot: v2SlotFor(tag) } : {}),
   });
@@ -461,17 +494,26 @@ afterEach(() => {
   for (const directory of temporaryCandidateDirectories.splice(0))
     rmSync(directory, { recursive: true, force: true });
 });
-const makeCandidateDirectory = (info) => {
+const makeCandidateDirectory = (info, { allowV2ChannelDryRun = false } = {}) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'cpamp-update-index-v2-'));
   temporaryCandidateDirectories.push(directory);
   const tag = info.release.version;
-  const slotName = v2SlotArchiveName(tag, 'amd64');
+  const slotNames = new Map([
+    [v2SlotArchiveName(tag, 'amd64'), 'amd64'],
+    [v2SlotArchiveName(tag, 'arm64'), 'arm64'],
+  ]);
   writeFileSync(path.join(directory, 'release-info.json'), JSON.stringify(info, null, 2));
   const checksumLines = [];
-  for (const name of expectedReleaseAssetNames(tag, { allowV2Beta: true })) {
+  for (const name of expectedReleaseAssetNames(tag, {
+    allowV2Beta: true,
+    allowV2ChannelDryRun,
+    dryRun: allowV2ChannelDryRun,
+  })) {
     if (name === 'checksums.txt') continue;
-    const relativePath = name.includes('_linux_amd64') ? `native/${name}` : name;
+    const relativePath =
+      name.includes('_linux_amd64') || name.includes('_linux_arm64') ? `native/${name}` : name;
     const target = path.join(directory, relativePath);
+    const slotArch = slotNames.get(name);
     const content =
       name === 'release-info.json'
         ? JSON.stringify(info, null, 2)
@@ -479,8 +521,8 @@ const makeCandidateDirectory = (info) => {
           ? JSON.stringify(v2Pairing(tag))
           : name === 'docker-compose.v2-embedded.yml'
             ? v2ComposeFor(tag)
-            : name === slotName
-              ? getSignedSlotBytes(tag)
+            : slotArch
+              ? getSignedSlotBytes(tag, slotArch)
               : `${name}\n`;
     if (name !== 'release-info.json') {
       mkdirSync(path.dirname(target), { recursive: true });
@@ -492,8 +534,17 @@ const makeCandidateDirectory = (info) => {
   return directory;
 };
 
-const publishedV2Assets = (tag, payload, composeDigest = v2ComposeDigest) =>
-  expectedReleaseAssetNames(tag, { allowV2Beta: true }).map((name) => ({
+const publishedV2Assets = (
+  tag,
+  payload,
+  composeDigest = v2ComposeDigest,
+  { allowV2ChannelDryRun = false } = {}
+) =>
+  expectedReleaseAssetNames(tag, {
+    allowV2Beta: true,
+    allowV2ChannelDryRun,
+    dryRun: allowV2ChannelDryRun,
+  }).map((name) => ({
     name,
     state: 'uploaded',
     size: name === 'release-info.json' ? Buffer.byteLength(payload) : 10,
@@ -504,11 +555,13 @@ const publishedV2Assets = (tag, payload, composeDigest = v2ComposeDigest) =>
           ? composeDigest
           : sha256Of(name),
   }));
-
 function v2Scenario({
   dryRun = true,
   allowV2Beta = true,
   allowV2BetaDryRun = false,
+  allowV2ChannelDryRun = false,
+  v2Channel = '',
+  planOutputPath,
   allowEphemeralSlotKey = false,
   slotPublicKeyHex,
   candidate = true,
@@ -517,6 +570,10 @@ function v2Scenario({
   existingV2Index = null,
   extraRelease,
   extraPayload,
+  extraReleases = [],
+  withdrawn = [],
+  withdraw = '',
+  restore = '',
   publishedCommit = v2Sha,
   candidateInfoPath,
   adjustImage = (inspection) => inspection,
@@ -526,8 +583,16 @@ function v2Scenario({
   const localInfo = localInfoPath
     ? JSON.parse(readFileSync(localInfoPath, 'utf8'))
     : candidate ? makeV2Info() : null;
-  const publishedInfo = extraPayload ? JSON.parse(extraPayload) : null;
-  const images = [localInfo, publishedInfo].flatMap((info) => info?.distribution?.docker?.images ?? []);
+  const publishedEntries = [
+    ...(extraRelease ? [{ release: extraRelease, payload: extraPayload }] : []),
+    ...extraReleases,
+  ];
+  const publishedInfos = publishedEntries
+    .map((entry) => (entry.payload ? JSON.parse(entry.payload) : null))
+    .filter(Boolean);
+  const images = [localInfo, ...publishedInfos].flatMap(
+    (info) => info?.distribution?.docker?.images ?? []
+  );
   const stableTag = 'v1.14.10';
   const sha = 'a'.repeat(40);
   const stableInfo = generateReleaseInfo(stableTag, sha, notesOneX(stableTag));
@@ -560,7 +625,7 @@ function v2Scenario({
     'update-index.json': oldIndex,
     ...(existingV2Index ? { 'update-index-v2.json': existingV2Index } : {}),
     'release-catalog.json': { [stableTag]: { info: stableInfo, digest: sha256Of(stableData) } },
-    'withdrawn.json': [],
+    'withdrawn.json': [...withdrawn],
   };
   const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
   const fetchImpl = async (url, options = {}) => {
@@ -574,18 +639,19 @@ function v2Scenario({
       return response({ content: Buffer.from(JSON.stringify(files[name])).toString('base64') });
     }
     if (url.includes('/releases?'))
-      return response([stableRelease, ...(extraRelease ? [extraRelease] : [])]);
+      return response([stableRelease, ...publishedEntries.map((entry) => entry.release)]);
     if (url.includes('/releases/download/')) {
       const tag = decodeURIComponent(new URL(url).pathname.split('/').at(-2));
       if (tag === stableTag) return new Response(stableData);
-      if (extraPayload && extraRelease && tag === extraRelease.tag_name)
-        return new Response(extraPayload);
+      const matched = publishedEntries.find((entry) => entry.release.tag_name === tag);
+      if (matched?.payload) return new Response(matched.payload);
       return new Response(v2StablePayload(tag));
     }
     if (url.endsWith('/git/commits/old-ref')) return response({ tree: { sha: 'original-tree' } });
     if (url.includes('/commits/')) {
       const tag = decodeURIComponent(new URL(url).pathname.split('/commits/')[1] || '');
-      return response({ sha: extraRelease && tag === extraRelease.tag_name ? publishedCommit : sha });
+      const matched = publishedEntries.find((entry) => entry.release.tag_name === tag);
+      return response({ sha: matched ? publishedCommit : sha });
     }
     // A plain 1.x maintenance run still advances Latest and commits the index.
     if (url.endsWith('/releases/latest')) return response(stableRelease);
@@ -629,19 +695,44 @@ function v2Scenario({
     const reference = args[3];
     const image = images.find(({ name, tag }) => reference === name + ':' + tag);
     if (image) {
-      return JSON.stringify(adjustImage({
-        manifest: { digest: image.digest },
-        image: {
-          os: 'linux',
-          architecture: 'amd64',
-          config: { Labels: {
-            'org.opencontainers.image.revision': v2Sha,
-            'org.opencontainers.image.version': image.tag.replace(/-full$/, ''),
-            'org.opencontainers.image.source': repository,
-            'io.cpamp.candidate.role': image.role,
-          } },
-        },
-      }, image, images));
+      const labels = {
+        'org.opencontainers.image.revision': v2Sha,
+        'org.opencontainers.image.version': image.tag.replace(/-full$/, ''),
+        'org.opencontainers.image.source': repository,
+        'io.cpamp.candidate.role': image.role,
+      };
+      if (JSON.stringify(image.platforms) === JSON.stringify(v2LegacyPlatforms)) {
+        return JSON.stringify(
+          adjustImage(
+            {
+              manifest: { digest: image.digest },
+              image: { os: 'linux', architecture: 'amd64', config: { Labels: { ...labels } } },
+            },
+            image,
+            images
+          )
+        );
+      }
+      return JSON.stringify(
+        adjustImage(
+          {
+            manifest: {
+              digest: image.digest,
+              manifests: ['amd64', 'arm64'].map((architecture) => ({
+                platform: { os: 'linux', architecture },
+              })),
+            },
+            image: Object.fromEntries(
+              ['amd64', 'arm64'].map((arch) => [
+                'linux/' + arch,
+                { config: { Labels: { ...labels } } },
+              ])
+            ),
+          },
+          image,
+          images
+        )
+      );
     }
     if (aliases.has(reference)) return inspectPayload(aliases.get(reference));
     if (!reference.endsWith(':' + stableTag)) throw new Error('Unexpected image: ' + reference);
@@ -654,14 +745,17 @@ function v2Scenario({
         env: {
           GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
           GITHUB_TOKEN: 'fixture',
-          WITHDRAW_RELEASE: '',
-          RESTORE_RELEASE: '',
+          WITHDRAW_RELEASE: withdraw,
+          RESTORE_RELEASE: restore,
         },
         fetchImpl,
         exec,
         dryRun,
         allowV2Beta,
         allowV2BetaDryRun,
+        allowV2ChannelDryRun,
+        v2Channel,
+        planOutputPath,
         allowEphemeralSlotKey,
         ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
         candidateInfoPath,
@@ -927,26 +1021,28 @@ describe('v2 beta update index rehearsal', () => {
     await expect(
       v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
     ).rejects.toThrow(/v2 Embedded/);
-    const rcPayload = v2StablePayload('v2.0.0-rc.1');
-    await expect(
-      v2Scenario({
-        candidate: false,
-        extraRelease: {
-          ...stableV2Release,
-          id: 778,
-          tag_name: 'v2.0.0-rc.1',
-          prerelease: true,
-          assets: [
-            {
-              name: 'release-info.json',
-              state: 'uploaded',
-              size: Buffer.byteLength(rcPayload),
-              digest: sha256Of(rcPayload),
-            },
-          ],
+  });
+
+  it('rejects a published v2 release tagged as stable in its release-info instead of treating it as a channel update', async () => {
+    const stableV2Release = {
+      id: 782,
+      tag_name: 'v2.0.0',
+      draft: false,
+      immutable: true,
+      prerelease: false,
+      published_at: '2026-11-06T00:00:00Z',
+      assets: [
+        {
+          name: 'release-info.json',
+          state: 'uploaded',
+          size: Buffer.byteLength(v2StablePayload('v2.0.0')),
+          digest: sha256Of(v2StablePayload('v2.0.0')),
         },
-      }).run()
-    ).rejects.toThrow(/only v2\.x\.y-beta\.N is enabled/);
+      ],
+    };
+    await expect(
+      v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
+    ).rejects.toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
   });
 
   it('fails before IO for legacy opt-in without dry-run or a candidate without opt-in', async () => {
@@ -1057,32 +1153,193 @@ describe('v2 beta update index rehearsal', () => {
     expect(s.calls.some((call) => call.method && call.method !== 'GET')).toBe(false);
   });
 
-  it.each(['wrong digest', 'wrong manifest role', 'wrong config role', 'missing config role'])(
-    'rejects the slim tag with %s before publication', async (failure) => {
-      const s = v2Scenario({
-        ...publishedBeta(),
-        dryRun: false,
-        candidate: false,
-        adjustImage: (inspection, record, images) => {
-          if (record.role !== 'slim') return inspection;
-          if (failure === 'wrong digest') {
-            inspection.manifest.digest = images.find(({ role }) => role === 'full').digest;
-          } else if (failure === 'wrong manifest role') {
-            inspection.manifest.labels = { 'io.cpamp.candidate.role': 'full' };
-          } else if (failure === 'missing config role') {
-            inspection.manifest.labels = { 'io.cpamp.candidate.role': record.role };
-            delete inspection.image.config.Labels['io.cpamp.candidate.role'];
-          } else {
-            inspection.image.config.Labels['io.cpamp.candidate.role'] = 'full';
-          }
-          return inspection;
+  it.each([
+    'wrong digest',
+    'wrong manifest role',
+    'wrong config role',
+    'missing config role',
+    'single arch manifest',
+    'wrong arm64 revision',
+  ])('rejects the slim tag with %s before publication', async (failure) => {
+    const s = v2Scenario({
+      ...publishedBeta(),
+      dryRun: false,
+      candidate: false,
+      adjustImage: (inspection, record, images) => {
+        if (record.role !== 'slim') return inspection;
+        if (failure === 'wrong digest') {
+          inspection.manifest.digest = images.find(({ role }) => role === 'full').digest;
+        } else if (failure === 'wrong manifest role') {
+          inspection.manifest.labels = { 'io.cpamp.candidate.role': 'full' };
+        } else if (failure === 'missing config role') {
+          inspection.manifest.labels = { 'io.cpamp.candidate.role': record.role };
+          delete inspection.image['linux/arm64'].config.Labels['io.cpamp.candidate.role'];
+        } else if (failure === 'single arch manifest') {
+          return {
+            manifest: { digest: record.digest },
+            image: {
+              os: 'linux',
+              architecture: 'amd64',
+              config: { Labels: { ...inspection.image['linux/amd64'].config.Labels } },
+            },
+          };
+        } else if (failure === 'wrong arm64 revision') {
+          inspection.image['linux/arm64'].config.Labels['org.opencontainers.image.revision'] =
+            'f'.repeat(40);
+        } else {
+          inspection.image['linux/arm64'].config.Labels['io.cpamp.candidate.role'] = 'full';
+        }
+        return inspection;
+      },
+    });
+    await expect(s.run()).rejects.toThrow(/Image does not match verified release/);
+    expect(s.calls.some((call) => call.method && call.method !== 'GET')).toBe(false);
+    expect(s.calls.some((call) => call.docker?.[2] === 'create')).toBe(false);
+  });
+
+  it('keeps legacy single-arch v2.0.0-beta.1 published releases valid alongside new dual-arch v2.0.0-beta.3 releases', async () => {
+    const legacyFixtureInfo = JSON.parse(
+      readFileSync(new URL('./fixtures/release-v2.0.0-beta.1-info.json', import.meta.url), 'utf8')
+    );
+    const legacyPayload = JSON.stringify(legacyFixtureInfo);
+    const dualBeta3Tag = 'v2.0.0-beta.3';
+    const dualBeta3Info = makeV2Info(dualBeta3Tag);
+    const dualBeta3Payload = JSON.stringify(dualBeta3Info);
+    expect(legacyFixtureInfo.compatibility.minimum_cpa_version).toBe('v8.0.55');
+    expect(dualBeta3Info.compatibility.minimum_cpa_version).toBe('v8.1.29');
+    const legacyImages = legacyFixtureInfo.distribution.docker.images;
+    const dualImages = dualBeta3Info.distribution.docker.images;
+    const legacyAssets = expectedReleaseAssetNames(v2Tag, {
+      allowV2Beta: true,
+      platforms: v2LegacyPlatforms,
+    }).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: name === 'release-info.json' ? Buffer.byteLength(legacyPayload) : 10,
+      browser_download_url: `https://github.com/cpamp-hq/cpamp/releases/download/${v2Tag}/${name}`,
+      digest:
+        name === 'release-info.json'
+          ? sha256Of(legacyPayload)
+          : name === 'docker-compose.v2-embedded.yml'
+            ? legacyFixtureInfo.distribution.compose.sha256
+            : sha256Of(name),
+    }));
+    const legacyRelease = {
+      id: 701,
+      tag_name: v2Tag,
+      draft: false,
+      immutable: true,
+      prerelease: true,
+      published_at: '2026-11-01T00:00:00Z',
+      assets: legacyAssets,
+    };
+    const dualRelease = {
+      id: 703,
+      tag_name: dualBeta3Tag,
+      draft: false,
+      immutable: true,
+      prerelease: true,
+      published_at: '2026-12-01T00:00:00Z',
+      assets: publishedV2Assets(
+        dualBeta3Tag,
+        dualBeta3Payload,
+        dualBeta3Info.distribution.compose.sha256
+      ).map((asset) => ({
+        ...asset,
+        browser_download_url: `https://github.com/cpamp-hq/cpamp/releases/download/${dualBeta3Tag}/${asset.name}`,
+      })),
+    };
+    const stableTag = 'v1.14.10';
+    const oldIndex = {
+      schema_version: 1,
+      revision: 7,
+      generated_at: '2026-10-01T00:00:00Z',
+      channels: {
+        stable: { version: stableTag },
+        rc: null,
+        beta: null,
+      },
+    };
+    const allImages = [...legacyImages, ...dualImages];
+    const inspectedRefs = [];
+    const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    const result = await publishUpdateIndex({
+      env: {
+        GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
+        GITHUB_TOKEN: 'fixture',
+        WITHDRAW_RELEASE: '',
+        RESTORE_RELEASE: '',
+      },
+      dryRun: true,
+      allowV2Beta: true,
+      fetchImpl: async (url) => {
+        if (url.includes('/git/ref/heads/')) return jsonResponse({ object: { sha: 'old-ref' } });
+        if (url.includes('/contents/update-index.json'))
+          return jsonResponse({ content: Buffer.from(JSON.stringify(oldIndex)).toString('base64') });
+        if (url.includes('/contents/update-index-v2.json')) return jsonResponse({}, 404);
+        if (url.includes('/contents/release-catalog.json'))
+          return jsonResponse({ content: Buffer.from(JSON.stringify({})).toString('base64') });
+        if (url.includes('/contents/withdrawn.json'))
+          return jsonResponse({ content: Buffer.from(JSON.stringify([])).toString('base64') });
+        if (url.includes('/releases?')) return jsonResponse([dualRelease, legacyRelease]);
+        if (url.endsWith(`/releases/download/${v2Tag}/release-info.json`))
+          return new Response(legacyPayload);
+        if (url.endsWith(`/releases/download/${dualBeta3Tag}/release-info.json`))
+          return new Response(dualBeta3Payload);
+        if (url.includes(`/commits/${v2Tag}`))
+          return jsonResponse({ sha: legacyFixtureInfo.release.source_commit });
+        if (url.includes(`/commits/${dualBeta3Tag}`)) return jsonResponse({ sha: v2Sha });
+        throw new Error(`Unexpected url: ${url}`);
+      },
+      exec: (_cmd, args) => {
+        const ref = args[3];
+        inspectedRefs.push(ref);
+        const img = allImages.find(({ name, tag }) => ref === `${name}:${tag}`);
+        if (!img) throw new Error(`Unexpected inspect ref: ${ref}`);
+        const sourceSha = img.tag.startsWith('2.0.0-beta.1')
+          ? legacyFixtureInfo.release.source_commit
+          : v2Sha;
+        const labels = {
+          'org.opencontainers.image.revision': sourceSha,
+          'org.opencontainers.image.version': img.tag.replace(/-full$/, ''),
+          'org.opencontainers.image.source': repository,
+          'io.cpamp.candidate.role': img.role,
+        };
+        if (JSON.stringify(img.platforms) === JSON.stringify(v2LegacyPlatforms)) {
+          return JSON.stringify({
+            manifest: { digest: img.digest },
+            image: { os: 'linux', architecture: 'amd64', config: { Labels: labels } },
+          });
+        }
+        return JSON.stringify({
+          manifest: {
+            digest: img.digest,
+            manifests: ['amd64', 'arm64'].map((architecture) => ({
+              platform: { os: 'linux', architecture },
+            })),
+          },
+          image: Object.fromEntries(
+            ['amd64', 'arm64'].map((arch) => [`linux/${arch}`, { config: { Labels: labels } }])
+          ),
+        });
+      },
+    });
+    expect(result).toMatchObject({
+      schema_version: 2,
+      revision: 1,
+      channels: {
+        stable: null,
+        rc: null,
+        beta: {
+          version: dualBeta3Tag,
+          schema_version: 2,
+          release_info_path: `releases/download/${dualBeta3Tag}/release-info.json`,
+          release_info_sha256: sha256Of(dualBeta3Payload),
         },
-      });
-      await expect(s.run()).rejects.toThrow(/Image does not match verified release/);
-      expect(s.calls.some((call) => call.method && call.method !== 'GET')).toBe(false);
-      expect(s.calls.some((call) => call.docker?.[2] === 'create')).toBe(false);
-    }
-  );
+      },
+    });
+    expect(inspectedRefs).toHaveLength(8);
+  });
 
   it('keeps a plain 1.x run working and preserves existing update-index-v2.json while a remote v2 Beta exists', async () => {
     const payload = JSON.stringify(makeV2Info());
@@ -1230,6 +1487,7 @@ describe('v2 beta update index rehearsal', () => {
               sha256: sha256Of(bitFlipBytes),
               size: bitFlipBytes.length,
             },
+            beta2Info.distribution.slot.assets[1],
           ],
         },
       },
@@ -1295,5 +1553,566 @@ describe('v2 beta update index rehearsal', () => {
       extraPayload: missingSlotPayload,
     });
     await expect(badPublished.run()).rejects.toThrow(/slot distribution is required/);
+  });
+
+  const makePublishedV2Entry = (
+    tag,
+    { id, prerelease = !/^v\d+\.\d+\.\d+$/.test(tag), allowV2ChannelDryRun = false } = {}
+  ) => {
+    const info = makeV2Info(tag, { allowV2ChannelDryRun });
+    const payload = JSON.stringify(info);
+    return {
+      info,
+      payload,
+      release: {
+        id,
+        tag_name: tag,
+        draft: false,
+        immutable: true,
+        prerelease,
+        published_at: '2026-12-10T00:00:00Z',
+        target_commitish: v2Sha,
+        body: `# ${tag}\n`,
+        assets: publishedV2Assets(tag, payload, sha256Of(v2ComposeFor(tag)), {
+          allowV2ChannelDryRun,
+        }),
+      },
+    };
+  };
+
+  it('supports live v2 Beta withdrawal and restore over base_tree while keeping 1.x update-index.json and stable-version.txt untouched', async () => {
+    const beta1 = makePublishedV2Entry('v2.0.0-beta.1', { id: 810 });
+    const beta2 = makePublishedV2Entry('v2.0.0-beta.2', { id: 811 });
+    const existingV2Index = {
+      schema_version: 2,
+      revision: 3,
+      generated_at: '2026-12-10T00:00:00Z',
+      channels: {
+        stable: null,
+        rc: null,
+        beta: {
+          version: 'v2.0.0-beta.2',
+          schema_version: 2,
+          release_info_path: 'releases/download/v2.0.0-beta.2/release-info.json',
+          release_info_sha256: sha256Of(beta2.payload),
+        },
+      },
+    };
+
+    // Withdraw v2.0.0-beta.2 -> safely falls back to v2.0.0-beta.1.
+    const withdrawScenario = v2Scenario({
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'beta',
+      candidate: false,
+      existingV2Index,
+      extraReleases: [beta1, beta2],
+      withdraw: 'v2.0.0-beta.2',
+    });
+    const afterWithdraw = await withdrawScenario.run();
+    expect(afterWithdraw.schema_version).toBe(2);
+    expect(afterWithdraw.revision).toBe(4);
+    expect(afterWithdraw.channels).toEqual({
+      stable: null,
+      rc: null,
+      beta: {
+        version: 'v2.0.0-beta.1',
+        schema_version: 2,
+        release_info_path: 'releases/download/v2.0.0-beta.1/release-info.json',
+        release_info_sha256: sha256Of(beta1.payload),
+      },
+    });
+    const treeWrite = withdrawScenario.calls.find((c) => c.url?.endsWith('/git/trees'));
+    expect(treeWrite.body.base_tree).toBe('original-tree');
+    const writtenFiles = Object.fromEntries(treeWrite.body.tree.map((e) => [e.path, e.content]));
+    expect(Object.keys(writtenFiles).sort()).toEqual([
+      'release-catalog.json',
+      'update-index-v2.json',
+      'withdrawn.json',
+    ]);
+    expect(JSON.parse(writtenFiles['withdrawn.json'])).toEqual(['v2.0.0-beta.2']);
+    expect(writtenFiles['update-index.json']).toBeUndefined();
+    expect(writtenFiles['stable-version.txt']).toBeUndefined();
+    expect(withdrawScenario.calls.some((c) => c.method === 'PATCH' && c.url?.includes('/releases/'))).toBe(false);
+    expect(withdrawScenario.calls.some((c) => c.docker?.[2] === 'create')).toBe(false);
+
+    // Restore v2.0.0-beta.2 -> advances channels.beta back to v2.0.0-beta.2.
+    const restoreScenario = v2Scenario({
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'beta',
+      candidate: false,
+      existingV2Index: afterWithdraw,
+      extraReleases: [beta1, beta2],
+      withdrawn: ['v2.0.0-beta.2'],
+      restore: 'v2.0.0-beta.2',
+    });
+    const afterRestore = await restoreScenario.run();
+    expect(afterRestore.revision).toBe(5);
+    expect(afterRestore.channels.beta.version).toBe('v2.0.0-beta.2');
+    const restoreTree = restoreScenario.calls.find((c) => c.url?.endsWith('/git/trees'));
+    expect(restoreTree.body.base_tree).toBe('original-tree');
+    const restoreFiles = Object.fromEntries(restoreTree.body.tree.map((e) => [e.path, e.content]));
+    expect(JSON.parse(restoreFiles['withdrawn.json'])).toEqual([]);
+    expect(restoreFiles['update-index.json']).toBeUndefined();
+    expect(restoreFiles['stable-version.txt']).toBeUndefined();
+  });
+
+  it('fails closed when v2 Beta withdrawal leaves no safe v2 successor and blocks cross-line or cross-channel withdrawals', async () => {
+    const beta1 = makePublishedV2Entry('v2.0.0-beta.1', { id: 812 });
+    const noSuccessor = v2Scenario({
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'beta',
+      candidate: false,
+      extraReleases: [beta1],
+      withdraw: 'v2.0.0-beta.1',
+    });
+    await expect(noSuccessor.run()).rejects.toThrow(/no safe v2 beta successor exists/);
+    // Must fail before any GitHub write or Docker alias creation; never rolls back to v1.14.10.
+    expect(noSuccessor.calls.filter((c) => c.method && c.method !== 'GET')).toEqual([]);
+    expect(noSuccessor.calls.some((c) => c.docker)).toBe(false);
+
+    // v2 recovery cannot change 1.x withdrawals or other v2 channels.
+    const crossMajor = v2Scenario({
+      dryRun: true,
+      allowV2Beta: true,
+      v2Channel: 'beta',
+      candidate: false,
+      extraReleases: [beta1],
+      withdraw: 'v1.14.10',
+    });
+    await expect(crossMajor.run()).rejects.toThrow(/cannot change 1\.x withdrawals/);
+    expect(crossMajor.calls).toEqual([]);
+
+    const crossChannel = v2Scenario({
+      dryRun: true,
+      allowV2Beta: true,
+      v2Channel: 'beta',
+      candidate: false,
+      extraReleases: [beta1],
+      withdraw: 'v2.0.0-rc.1',
+    });
+    await expect(crossChannel.run()).rejects.toThrow(/v2 beta channel recovery cannot change rc withdrawal/);
+    expect(crossChannel.calls).toEqual([]);
+  });
+
+  it('keeps live v2 Stable fail-closed, requires --allow-v2-beta for live RC, and rehearses RC/Stable dry-run plans and no-safe-successor checks', async () => {
+    // Live non-dry-run Stable MUST fail closed before any IO.
+    {
+      const liveDenied = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'stable',
+        candidate: false,
+      });
+      await expect(liveDenied.run()).rejects.toThrow(/fail-closed until GA-02 live gate unlock/);
+      expect(liveDenied.calls).toEqual([]);
+    }
+    // Live RC without the v2 prerelease opt-in stays fail-closed before any IO.
+    {
+      const noOptIn = v2Scenario({
+        dryRun: false,
+        allowV2Beta: false,
+        v2Channel: 'rc',
+        candidate: false,
+      });
+      await expect(noOptIn.run()).rejects.toThrow(
+        /v2 rc live publication\/recovery requires --allow-v2-beta/
+      );
+      expect(noOptIn.calls).toEqual([]);
+    }
+    for (const channel of ['rc', 'stable']) {
+      const flagDenied = v2Scenario({
+        dryRun: false,
+        allowV2Beta: false,
+        allowV2ChannelDryRun: true,
+        v2Channel: channel,
+        candidate: false,
+      });
+      await expect(flagDenied.run()).rejects.toThrow(/requires --dry-run/);
+      expect(flagDenied.calls).toEqual([]);
+    }
+
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 820, allowV2ChannelDryRun: true });
+    const rc1Info = makeV2Info('v2.0.0-rc.1', { allowV2ChannelDryRun: true });
+    const rc1Dir = makeCandidateDirectory(rc1Info, { allowV2ChannelDryRun: true });
+    const rc1Key = getSlotKeyPair('v2.0.0-rc.1').publicKeyHex;
+    const planDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-plan-'));
+    temporaryCandidateDirectories.push(planDir);
+    const rcPlanPath = path.join(planDir, 'rc-plan.json');
+
+    // RC dry-run: updates channels.rc, keeps channels.stable null, NO floating OCI aliases, NO stable-version.txt, NO GitHub Latest.
+    const rcDryRun = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      allowEphemeralSlotKey: true,
+      slotPublicKeyHex: rc1Key,
+      candidate: false,
+      candidateDir: rc1Dir,
+      extraReleases: [beta5],
+      planOutputPath: rcPlanPath,
+    });
+    const rcIndex = await rcDryRun.run();
+    expect(rcIndex.schema_version).toBe(2);
+    expect(rcIndex.channels.stable).toBeNull();
+    expect(rcIndex.channels.rc.version).toBe('v2.0.0-rc.1');
+    expect(rcDryRun.calls.filter((c) => c.method && c.method !== 'GET')).toEqual([]);
+    expect(rcDryRun.calls.some((c) => c.docker?.[2] === 'create')).toBe(false);
+    const rcPlan = JSON.parse(readFileSync(rcPlanPath, 'utf8'));
+    expect(rcPlan).toMatchObject({
+      channel: 'rc',
+      sourceRef: 'origin/main',
+      dispatchRef: 'refs/heads/main',
+      livePublishEnabled: true,
+      targetVersion: 'v2.0.0-rc.1',
+      touchesUpdateIndexV1: false,
+      advancesStableVersionTxt: false,
+      stableVersionTxt: null,
+      advancesGithubLatest: false,
+      githubLatestTag: null,
+      ociExactTags: { slim: '2.0.0-rc.1', full: '2.0.0-rc.1-full' },
+      ociAliases: { slim: [], full: [] },
+    });
+
+    // RC withdrawal with no safe RC successor (only beta.5 + 1.14.10 remain) fails closed.
+    const rc1Published = makePublishedV2Entry('v2.0.0-rc.1', { id: 821, allowV2ChannelDryRun: true });
+    const rcNoSuccessor = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1Published],
+      withdraw: 'v2.0.0-rc.1',
+    });
+    await expect(rcNoSuccessor.run()).rejects.toThrow(/No safe v2 rc successor exists/);
+
+    // RC withdrawal with a safe RC successor (v2.0.0-rc.2 -> v2.0.0-rc.1) succeeds in dry-run.
+    const rc2Published = makePublishedV2Entry('v2.0.0-rc.2', { id: 822, allowV2ChannelDryRun: true });
+    const rcRollback = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1Published, rc2Published],
+      withdraw: 'v2.0.0-rc.2',
+    });
+    const rcRollbackIndex = await rcRollback.run();
+    expect(rcRollbackIndex.channels.stable).toBeNull();
+    expect(rcRollbackIndex.channels.rc.version).toBe('v2.0.0-rc.1');
+
+    // Stable dry-run: advances channels.stable + plans stable-version.txt + GitHub Latest + :2/:2.0/:latest/:slim/:full without remote writes.
+    const stableInfo = makeV2Info('v2.0.0', { allowV2ChannelDryRun: true });
+    const stableDir = makeCandidateDirectory(stableInfo, { allowV2ChannelDryRun: true });
+    const stableKey = getSlotKeyPair('v2.0.0').publicKeyHex;
+    const stablePlanPath = path.join(planDir, 'stable-plan.json');
+    const stableDryRun = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      allowEphemeralSlotKey: true,
+      slotPublicKeyHex: stableKey,
+      candidate: false,
+      candidateDir: stableDir,
+      extraReleases: [beta5, rc1Published],
+      planOutputPath: stablePlanPath,
+    });
+    const stableIndex = await stableDryRun.run();
+    expect(stableIndex.schema_version).toBe(2);
+    expect(stableIndex.channels.stable.version).toBe('v2.0.0');
+    expect(stableDryRun.calls.filter((c) => c.method && c.method !== 'GET')).toEqual([]);
+    expect(stableDryRun.calls.some((c) => c.docker?.[2] === 'create')).toBe(false);
+    const stablePlan = JSON.parse(readFileSync(stablePlanPath, 'utf8'));
+    expect(stablePlan).toEqual(
+      planV2ChannelEffects(stableIndex, { v2Channel: 'stable' })
+    );
+    expect(stablePlan).toMatchObject({
+      channel: 'stable',
+      sourceRef: 'origin/main',
+      dispatchRef: 'refs/heads/main',
+      livePublishEnabled: false,
+      targetVersion: 'v2.0.0',
+      selectedBetaVersion: 'v2.0.0',
+      selectedBetaStage: 'stable',
+      touchesUpdateIndexV1: false,
+      advancesStableVersionTxt: true,
+      stableVersionTxt: 'v2.0.0\n',
+      advancesGithubLatest: true,
+      githubLatestTag: 'v2.0.0',
+      ociExactTags: { slim: '2.0.0', full: '2.0.0-full' },
+      ociAliases: { slim: ['latest', 'slim', '2', '2.0'], full: ['full'] },
+    });
+
+    // Stable withdrawal with no safe v2 stable successor (only rc.1 + 1.14.10 remain) fails closed.
+    const stablePublished = makePublishedV2Entry('v2.0.0', {
+      id: 823,
+      prerelease: false,
+      allowV2ChannelDryRun: true,
+    });
+    const stableNoSuccessor = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      candidate: false,
+      extraReleases: [beta5, rc1Published, stablePublished],
+      withdraw: 'v2.0.0',
+    });
+    await expect(stableNoSuccessor.run()).rejects.toThrow(/No safe v2 stable successor exists/);
+  });
+
+  it('publishes a live v2 RC publication end-to-end: channels.rc and channels.beta advance together, 1.x/GitHub Latest/Docker aliases stay untouched, and the plan output keeps ociAliases empty', async () => {
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 830 });
+    const rc1 = makePublishedV2Entry('v2.0.0-rc.1', { id: 831 });
+    const planDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-rc-live-plan-'));
+    const planPath = path.join(planDir, 'rc-live-plan.json');
+    try {
+      const liveRc = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'rc',
+        candidate: false,
+        extraReleases: [beta5, rc1],
+        planOutputPath: planPath,
+      });
+      const index = await liveRc.run();
+      expect(index.schema_version).toBe(2);
+      expect(index.channels.stable).toBeNull();
+      expect(index.channels.rc.version).toBe('v2.0.0-rc.1');
+      expect(index.channels.beta.version).toBe('v2.0.0-rc.1');
+      expect(index.channels.rc.release_info_sha256).toBe(sha256Of(rc1.payload));
+      expect(index.channels.beta.release_info_sha256).toBe(sha256Of(rc1.payload));
+
+      // Only the v2 metadata tree/commit/ref write happens; 1.x update-index.json,
+      // stable-version.txt, GitHub Latest and Docker aliases are never touched.
+      const writes = liveRc.calls.filter((call) => ['POST', 'PATCH'].includes(call.method));
+      expect(
+        writes.map((call) => [
+          call.method,
+          new URL(call.url).pathname.split('/repos/cpamp-hq/cpamp')[1],
+        ])
+      ).toEqual([
+        ['POST', '/git/trees'],
+        ['POST', '/git/commits'],
+        ['PATCH', '/git/refs/heads/update-channel'],
+      ]);
+      const tree = writes[0].body;
+      expect(tree.base_tree).toBe('original-tree');
+      const writtenFiles = Object.fromEntries(
+        tree.tree.map((file) => [file.path, file.content])
+      );
+      expect(Object.keys(writtenFiles).sort()).toEqual([
+        'release-catalog.json',
+        'update-index-v2.json',
+      ]);
+      expect(writtenFiles['update-index.json']).toBeUndefined();
+      expect(writtenFiles['stable-version.txt']).toBeUndefined();
+      expect(JSON.parse(writtenFiles['update-index-v2.json'])).toEqual(index);
+      expect(
+        liveRc.calls.some(
+          (call) =>
+            call.url?.includes('/releases/latest') ||
+            (call.method === 'PATCH' && call.url?.includes('/releases/'))
+        )
+      ).toBe(false);
+      expect(liveRc.calls.filter((call) => call.docker?.[2] === 'create')).toEqual([]);
+
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      expect(plan).toMatchObject({
+        channel: 'rc',
+        targetVersion: 'v2.0.0-rc.1',
+        selectedBetaVersion: 'v2.0.0-rc.1',
+        selectedBetaStage: 'rc',
+        touchesUpdateIndexV1: false,
+        advancesStableVersionTxt: false,
+        stableVersionTxt: null,
+        advancesGithubLatest: false,
+        githubLatestTag: null,
+        ociExactTags: { slim: '2.0.0-rc.1', full: '2.0.0-rc.1-full' },
+        ociAliases: { slim: [], full: [] },
+      });
+      expect(plan.channels).toEqual({
+        stable: null,
+        rc: 'v2.0.0-rc.1',
+        beta: 'v2.0.0-rc.1',
+      });
+    } finally {
+      rmSync(planDir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes selectedBetaVersion to --plan-output across live v2 Beta withdrawal and restore for alias reconciliation', async () => {
+    const beta1 = makePublishedV2Entry('v2.0.0-beta.1', { id: 831 });
+    const beta2 = makePublishedV2Entry('v2.0.0-beta.2', { id: 832 });
+    const withdrawPlanDir = mkdtempSync(path.join(tmpdir(), 'cpamp-beta-withdraw-plan-'));
+    const restorePlanDir = mkdtempSync(path.join(tmpdir(), 'cpamp-beta-restore-plan-'));
+    const withdrawPlanPath = path.join(withdrawPlanDir, 'plan.json');
+    const restorePlanPath = path.join(restorePlanDir, 'plan.json');
+    try {
+      const withdrawRun = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'beta',
+        candidate: false,
+        extraReleases: [beta1, beta2],
+        withdraw: 'v2.0.0-beta.2',
+        planOutputPath: withdrawPlanPath,
+      });
+      const withdrawnIndex = await withdrawRun.run();
+      expect(withdrawnIndex.channels.beta.version).toBe('v2.0.0-beta.1');
+      const withdrawPlan = JSON.parse(readFileSync(withdrawPlanPath, 'utf8'));
+      expect(withdrawPlan.selectedBetaVersion).toBe('v2.0.0-beta.1');
+      expect(withdrawPlan.selectedBetaStage).toBe('beta');
+      expect(withdrawPlan.targetVersion).toBe('v2.0.0-beta.1');
+      expect(withdrawPlan.channels.beta).toBe('v2.0.0-beta.1');
+      expect(withdrawPlan.files).toContain('withdrawn.json');
+
+      const restoreRun = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'beta',
+        candidate: false,
+        extraReleases: [beta1, beta2],
+        withdrawn: ['v2.0.0-beta.2'],
+        restore: 'v2.0.0-beta.2',
+        planOutputPath: restorePlanPath,
+      });
+      const restoredIndex = await restoreRun.run();
+      expect(restoredIndex.channels.beta.version).toBe('v2.0.0-beta.2');
+      const restorePlan = JSON.parse(readFileSync(restorePlanPath, 'utf8'));
+      expect(restorePlan.selectedBetaVersion).toBe('v2.0.0-beta.2');
+      expect(restorePlan.selectedBetaStage).toBe('beta');
+      expect(restorePlan.targetVersion).toBe('v2.0.0-beta.2');
+      expect(restorePlan.channels.beta).toBe('v2.0.0-beta.2');
+      expect(restorePlan.files).toContain('withdrawn.json');
+    } finally {
+      rmSync(withdrawPlanDir, { recursive: true, force: true });
+      rmSync(restorePlanDir, { recursive: true, force: true });
+    }
+  });
+
+  it('emits explicit selectedBetaStage across Beta/RC/Stable channel promotion, withdrawal, and restore without altering stageAllowed rules (T08 / F04)', async () => {
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 841 });
+    const rc1 = makePublishedV2Entry('v2.0.0-rc.1', { id: 842, allowV2ChannelDryRun: true });
+    const rc2 = makePublishedV2Entry('v2.0.0-rc.2', { id: 843, allowV2ChannelDryRun: true });
+    const stable0 = makePublishedV2Entry('v2.0.0', {
+      id: 844,
+      prerelease: false,
+      allowV2ChannelDryRun: true,
+    });
+    const stable1 = makePublishedV2Entry('v2.0.1', {
+      id: 845,
+      prerelease: false,
+      allowV2ChannelDryRun: true,
+    });
+
+    // Null beta channel emits selectedBetaVersion=null and selectedBetaStage=null.
+    const emptyPlan = planV2ChannelEffects(
+      { channels: { stable: null, rc: null, beta: null } },
+      { v2Channel: 'beta' }
+    );
+    expect(emptyPlan.selectedBetaVersion).toBeNull();
+    expect(emptyPlan.selectedBetaStage).toBeNull();
+
+    // RC promotion propagates to channels.beta per stageAllowed, explicitly tagging selectedBetaStage='rc' and keeping ociAliases empty.
+    const rcPromote = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+    });
+    const rcPromoteIndex = await rcPromote.run();
+    const rcPromotePlan = planV2ChannelEffects(rcPromoteIndex, { v2Channel: 'rc' });
+    expect(rcPromoteIndex.channels.rc.version).toBe('v2.0.0-rc.2');
+    expect(rcPromoteIndex.channels.beta.version).toBe('v2.0.0-rc.2');
+    expect(rcPromotePlan.selectedBetaVersion).toBe('v2.0.0-rc.2');
+    expect(rcPromotePlan.selectedBetaStage).toBe('rc');
+    expect(rcPromotePlan.ociAliases).toEqual({ slim: [], full: [] });
+
+    // Withdrawing rc.2 rolls BOTH channels.rc and channels.beta back to rc.1 (selectedBetaStage='rc'); restoring rc.2 moves both back.
+    const rcWithdraw = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+      withdraw: 'v2.0.0-rc.2',
+    });
+    const rcWithdrawIndex = await rcWithdraw.run();
+    const rcWithdrawPlan = planV2ChannelEffects(rcWithdrawIndex, {
+      v2Channel: 'rc',
+      withdraw: 'v2.0.0-rc.2',
+    });
+    expect(rcWithdrawIndex.channels.rc.version).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawIndex.channels.beta.version).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawPlan.selectedBetaVersion).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawPlan.selectedBetaStage).toBe('rc');
+
+    const rcRestore = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+      withdrawn: ['v2.0.0-rc.2'],
+      restore: 'v2.0.0-rc.2',
+    });
+    const rcRestoreIndex = await rcRestore.run();
+    expect(rcRestoreIndex.channels.rc.version).toBe('v2.0.0-rc.2');
+    expect(rcRestoreIndex.channels.beta.version).toBe('v2.0.0-rc.2');
+    expect(planV2ChannelEffects(rcRestoreIndex, { v2Channel: 'rc', restore: 'v2.0.0-rc.2' }).selectedBetaStage).toBe('rc');
+
+    // Stable promotion propagates to channels.stable, channels.rc, and channels.beta with selectedBetaStage='stable'; withdrawing 2.0.1 moves all three to 2.0.0 and restoring moves all three back.
+    const stableWithdraw = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      candidate: false,
+      extraReleases: [beta5, rc1, stable0, stable1],
+      withdraw: 'v2.0.1',
+    });
+    const stableWithdrawIndex = await stableWithdraw.run();
+    const stableWithdrawPlan = planV2ChannelEffects(stableWithdrawIndex, {
+      v2Channel: 'stable',
+      withdraw: 'v2.0.1',
+    });
+    expect(stableWithdrawIndex.channels.stable.version).toBe('v2.0.0');
+    expect(stableWithdrawIndex.channels.rc.version).toBe('v2.0.0');
+    expect(stableWithdrawIndex.channels.beta.version).toBe('v2.0.0');
+    expect(stableWithdrawPlan.selectedBetaVersion).toBe('v2.0.0');
+    expect(stableWithdrawPlan.selectedBetaStage).toBe('stable');
+    expect(stableWithdrawPlan.ociAliases).toEqual({
+      slim: ['latest', 'slim', '2', '2.0'],
+      full: ['full'],
+    });
+
+    const stableRestore = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      candidate: false,
+      extraReleases: [beta5, rc1, stable0, stable1],
+      withdrawn: ['v2.0.1'],
+      restore: 'v2.0.1',
+    });
+    const stableRestoreIndex = await stableRestore.run();
+    expect(stableRestoreIndex.channels.stable.version).toBe('v2.0.1');
+    expect(stableRestoreIndex.channels.rc.version).toBe('v2.0.1');
+    expect(stableRestoreIndex.channels.beta.version).toBe('v2.0.1');
+    expect(
+      planV2ChannelEffects(stableRestoreIndex, { v2Channel: 'stable', restore: 'v2.0.1' })
+        .selectedBetaStage
+    ).toBe('stable');
   });
 });

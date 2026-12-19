@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -396,6 +399,92 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 		ingEnv["CPAMP_INGRESS_CONTROL_ADDR"] != "127.0.0.1:9082" ||
 		ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] != "1m30s" {
 		t.Fatalf("unexpected ingress env: %#v", ingEnv)
+	}
+}
+
+func TestBuildSupervisorChildEnvForwardsOnlyStandardProxyVars(t *testing.T) {
+	prepared := &PreparedRuntime{
+		DataDir:                 "/data",
+		RuntimeRoot:             "/data/runtime",
+		JournalPath:             "/data/runtime/supervisor/operations.sqlite",
+		GatewayDir:              "/data/runtime/gateway",
+		TokenFile:               "/data/runtime-secret/token",
+		RuntimeToken:            strings.Repeat("b", 64),
+		CPAUID:                  10001,
+		CPAGID:                  10001,
+		ManagerUID:              10002,
+		ManagerGID:              10002,
+		IngressUID:              10003,
+		IngressGID:              10003,
+		RuntimeAddr:             "127.0.0.1:9081",
+		RuntimeIdentity:         "embedded-default",
+		CPAExecutablePath:       "/usr/local/bin/cli-proxy-api",
+		CPAArtifactManifestPath: "/usr/local/share/cpamp/runtime/cpa-artifact.json",
+		RuntimeCPAAddr:          "127.0.0.1:8317",
+	}
+	containerEnv := map[string]string{
+		"PATH":                       "/usr/local/bin:/usr/bin:/bin",
+		"HTTP_PROXY":                 "http://10.0.0.2:3128",
+		"HTTPS_PROXY":                "http://10.0.0.2:3129",
+		"NO_PROXY":                   "localhost,127.0.0.1,.internal.example",
+		"http_proxy":                 "http://10.0.0.3:3128",
+		"https_proxy":                "socks5h://127.0.0.1:1080",
+		"no_proxy":                   ".corp.example",
+		"ALL_PROXY":                  "socks5://127.0.0.1:1080",
+		"EXAMPLE_AMBIENT_SECRET":     "must-not-forward",
+		"CPAMP_LAUNCHER_TOKEN":       "launcher-secret-token",
+		"CPAMP_LAUNCHER_CONTROL_URL": "http://127.0.0.1:9083",
+		"CPAMP_LAUNCHER_TOKEN_FILE":  "/data/runtime-secret/launcher-token",
+		"CPAMP_STORAGE_ID":           "cpamp-storage-0123456789abcdef0123456789abcdef",
+		"CPAMP_TRIAL_HOLD":           "1",
+	}
+
+	supEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, containerEnv))
+	wantProxyVars := map[string]string{
+		"HTTP_PROXY":  "http://10.0.0.2:3128",
+		"HTTPS_PROXY": "http://10.0.0.2:3129",
+		"NO_PROXY":    "localhost,127.0.0.1,.internal.example",
+		"http_proxy":  "http://10.0.0.3:3128",
+		"https_proxy": "socks5h://127.0.0.1:1080",
+		"no_proxy":    ".corp.example",
+	}
+	for k, want := range wantProxyVars {
+		if got := supEnv[k]; got != want {
+			t.Fatalf("supervisor env %s = %q, want %q", k, got, want)
+		}
+	}
+	for _, forbidden := range []string{
+		"ALL_PROXY",
+		"EXAMPLE_AMBIENT_SECRET",
+		"CPAMP_LAUNCHER_TOKEN",
+		"CPAMP_LAUNCHER_CONTROL_URL",
+		"CPAMP_LAUNCHER_TOKEN_FILE",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_TRIAL_HOLD",
+	} {
+		if val, exists := supEnv[forbidden]; exists {
+			t.Fatalf("supervisor env must not forward %s (got %q)", forbidden, val)
+		}
+	}
+
+	// Empty or whitespace-only proxy variables are omitted rather than forwarded.
+	emptyProxySupEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, map[string]string{
+		"HTTPS_PROXY": "   ",
+		"HTTP_PROXY":  "",
+		"NO_PROXY":    "",
+	}))
+	for k := range wantProxyVars {
+		if _, exists := emptyProxySupEnv[k]; exists {
+			t.Fatalf("whitespace/empty %s must not be forwarded", k)
+		}
+	}
+
+	// Ingress loopback reverse proxy never receives proxy environment variables.
+	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	for k := range wantProxyVars {
+		if _, exists := ingEnv[k]; exists {
+			t.Fatalf("ingress env must not receive %s", k)
+		}
 	}
 }
 
@@ -1397,5 +1486,1007 @@ func TestShutdownBoundedWithBlockedOutputWriter(t *testing.T) {
 	}
 	if strings.Join(sigtermOrder, ",") != "ingress,manager,supervisor" {
 		t.Fatalf("sigterm order=%v, want [ingress manager supervisor]", sigtermOrder)
+	}
+}
+
+func TestUpgradeWorkerDegradedFallbackStopsWorkerBeforeStartingManagerAndIngress(t *testing.T) {
+	t.Run("repeated_failures_stop_respawn_loop_before_manager_starts", func(t *testing.T) {
+		eventFile := filepath.Join(t.TempDir(), "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-stop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(
+			t,
+			"upgrade-worker",
+			"CPAMP_TEST_EVENT_FILE="+eventFile,
+			"CPAMP_TEST_EXIT_AFTER_MS=10",
+		)
+		timings := fastTimings()
+		timings.InitialBackoff = 15 * time.Millisecond
+		timings.MaxBackoff = 30 * time.Millisecond
+		timings.UpgradeWorkerReadyTimeout = 2 * time.Second
+		timings.UpgradeWorkerMaxInitialFailures = 3
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["manager"] && roles["ingress"]
+		})
+
+		// Allow several restart backoff windows to elapse so any lingering
+		// upgrade-worker supervision loop would visibly respawn while Manager runs.
+		time.Sleep(160 * time.Millisecond)
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+
+		events := parseEvents(t, eventFile)
+		managerStartIdx := -1
+		for i, e := range events {
+			if e.Role == "manager" && e.Kind == "start" {
+				managerStartIdx = i
+				break
+			}
+		}
+		if managerStartIdx < 0 {
+			t.Fatalf("manager never started; events=%v", events)
+		}
+		for _, e := range events[managerStartIdx+1:] {
+			if e.Role == "upgrade-worker" {
+				t.Fatalf("upgrade-worker emitted %s after manager started (events=%v)", e.Kind, events)
+			}
+		}
+		if !strings.Contains(stderrBuf.String(), "stopped upgrade worker") {
+			t.Fatalf("expected degraded-mode stop log in stderr, got:\n%s", stderrBuf.String())
+		}
+	})
+
+	t.Run("unresponsive_worker_is_terminated_before_manager_starts", func(t *testing.T) {
+		eventFile := filepath.Join(t.TempDir(), "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-stop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(t, "upgrade-worker", "CPAMP_TEST_EVENT_FILE="+eventFile)
+		timings := fastTimings()
+		timings.UpgradeWorkerReadyTimeout = 100 * time.Millisecond
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		events := waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["upgrade-worker"] && roles["manager"] && roles["ingress"]
+		})
+
+		workerPID := 0
+		for _, e := range events {
+			if e.Role == "upgrade-worker" && e.Kind == "start" {
+				workerPID = e.PID
+			}
+		}
+		if workerPID == 0 {
+			t.Fatalf("upgrade-worker PID not recorded; events=%v", events)
+		}
+		// Before launcher shutdown begins, the timed-out upgrade worker must already be exited.
+		if err := syscall.Kill(workerPID, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("timed-out upgrade-worker pid %d is still alive after manager/ingress started: kill(0)=%v", workerPID, err)
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+
+		finalEvents := parseEvents(t, eventFile)
+		workerExitIdx := -1
+		managerStartIdx := -1
+		for i, e := range finalEvents {
+			if e.Role == "upgrade-worker" && e.Kind == "exit" {
+				workerExitIdx = i
+			}
+			if e.Role == "manager" && e.Kind == "start" && managerStartIdx < 0 {
+				managerStartIdx = i
+			}
+		}
+		if workerExitIdx < 0 || managerStartIdx < 0 || workerExitIdx > managerStartIdx {
+			t.Fatalf("expected upgrade-worker exit before manager start; workerExitIdx=%d managerStartIdx=%d events=%v",
+				workerExitIdx, managerStartIdx, finalEvents)
+		}
+	})
+}
+
+// TestDegradedUpgradeFallbackWaitsForWorkerExitBoundedByShutdown covers the two
+// failure shapes of the degraded-mode hand-off: a worker that exits promptly and
+// must be observed as gone before Manager starts, and a worker that ignores
+// SIGTERM and therefore outlives the stop call. In both cases startup must not
+// be released for a worker process that is still alive, and a shutdown request
+// that arrives while the worker is being stopped must still finish.
+func TestDegradedUpgradeFallbackWaitsForWorkerExitBoundedByShutdown(t *testing.T) {
+	run := func(t *testing.T, workerEnv []string, expectRecordedWorkerExit bool) []recordedEvent {
+		t.Helper()
+		dir := t.TempDir()
+		eventFile := filepath.Join(dir, "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-bounded-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(t, "upgrade-worker", append([]string{
+			"CPAMP_TEST_EVENT_FILE=" + eventFile,
+		}, workerEnv...)...)
+		timings := fastTimings()
+		timings.UpgradeWorkerReadyTimeout = 100 * time.Millisecond
+		timings.UpgradeWorkerMaxInitialFailures = 2
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		events := waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["upgrade-worker"] && roles["manager"] && roles["ingress"]
+		})
+		if !strings.Contains(stderrBuf.String(), "stopped upgrade worker") {
+			t.Fatalf("expected degraded-mode hand-off log, got:\n%s", stderrBuf.String())
+		}
+
+		managerStart := -1
+		workerExit := -1
+		for i, e := range events {
+			switch {
+			case e.Role == "manager" && e.Kind == "start" && managerStart < 0:
+				managerStart = i
+			case e.Role == "upgrade-worker" && (e.Kind == "exit" || e.Kind == "crash"):
+				workerExit = i
+			}
+		}
+		if managerStart < 0 {
+			t.Fatalf("manager never started; events=%v", events)
+		}
+		if expectRecordedWorkerExit && (workerExit < 0 || workerExit > managerStart) {
+			t.Fatalf("worker exit (idx %d) was not observed before manager start (idx %d); events=%v", workerExit, managerStart, events)
+		}
+
+		// The worker process the launcher spawned must not still be alive once
+		// Manager is released to take the upgrade socket over.
+		if pid, ok := lastWorkerPID(events); ok {
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("upgrade-worker pid %d is still alive after manager started: kill(0)=%v", pid, err)
+			}
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+		return parseEvents(t, eventFile)
+	}
+
+	t.Run("worker_that_exits_on_sigterm_is_gone_before_manager", func(t *testing.T) {
+		run(t, nil, true)
+	})
+
+	t.Run("worker_ignoring_sigterm_does_not_block_shutdown", func(t *testing.T) {
+		// The worker ignores SIGTERM, so the stop path has to escalate and the
+		// hand-off wait has to stay bounded; startup still must not be released
+		// while the worker process is alive.
+		final := run(t, []string{"CPAMP_TEST_IGNORE_SIGTERM=1"}, false)
+		managerStart := -1
+		for i, e := range final {
+			if e.Role == "manager" && e.Kind == "start" && managerStart < 0 {
+				managerStart = i
+			}
+		}
+		if managerStart < 0 {
+			t.Fatalf("manager never started; events=%v", final)
+		}
+	})
+}
+
+// lastWorkerPID returns the most recently started upgrade-worker process id.
+func lastWorkerPID(events []recordedEvent) (int, bool) {
+	pid := 0
+	for _, e := range events {
+		if e.Role == "upgrade-worker" && e.Kind == "start" {
+			pid = e.PID
+		}
+	}
+	return pid, pid != 0
+}
+
+func TestStopUpgradeWorkerFailsClosedWithinBoundedReapDeadlineWhenChildUnreaped(t *testing.T) {
+	timings := fastTimings()
+	timings.ManagerShutdownTimeout = 20 * time.Millisecond
+	timings.SIGKILLReapWait = 20 * time.Millisecond
+	timings.ChildIODrainTimeout = 20 * time.Millisecond
+
+	t.Run("direct_stopUpgradeWorkerService_returns_error_on_blocked_exitCh", func(t *testing.T) {
+		upgradeSvc := newManagedService(ChildSpec{Name: "upgrade-worker"})
+		ioDone := make(chan struct{})
+		close(ioDone)
+		upgradeSvc.current = &runningChild{
+			spec:   ChildSpec{Name: "upgrade-worker"},
+			pid:    -1,
+			pgid:   -1,
+			exitCh: make(chan struct{}), // permanently blocked to simulate unreaped child
+			ioDone: ioDone,
+		}
+		loopDone := make(chan struct{}) // never closed because child.exitCh never closes
+		var stderrBuf bytes.Buffer
+		stderrW := &syncLineWriter{dst: &stderrBuf}
+
+		start := time.Now()
+		err := stopUpgradeWorkerService(context.Background(), upgradeSvc, nil, loopDone, nil, timings, stderrW)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected stopUpgradeWorkerService to fail closed when child remains unreaped")
+		}
+		if !strings.Contains(err.Error(), "not reaped") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("stopUpgradeWorkerService took %s, expected bounded return well under 2s", elapsed)
+		}
+	})
+
+	t.Run("RunSupervisor_refuses_manager_startup_when_upgrade_worker_remains_unreaped", func(t *testing.T) {
+		dir := t.TempDir()
+		eventFile := filepath.Join(dir, "events.log")
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-unreaped-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		var (
+			releaseMu sync.Mutex
+			releases  []func()
+		)
+		prevHook := shouldHoldReapForTest
+		shouldHoldReapForTest = func(spec ChildSpec, _ int, release func()) bool {
+			if spec.Name != "upgrade-worker" {
+				return false
+			}
+			releaseMu.Lock()
+			releases = append(releases, release)
+			releaseMu.Unlock()
+			return true
+		}
+		t.Cleanup(func() {
+			shouldHoldReapForTest = prevHook
+			releaseMu.Lock()
+			pending := releases
+			releases = nil
+			releaseMu.Unlock()
+			for _, fn := range pending {
+				fn()
+			}
+		})
+
+		runTimings := timings
+		runTimings.UpgradeWorkerReadyTimeout = 35 * time.Millisecond
+		worker := helperChildSpec(t, "upgrade-worker", "CPAMP_TEST_EVENT_FILE="+eventFile)
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           runTimings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		// Pass an uncancelled context to prove RunSupervisor returns on the
+		// bounded reap deadline rather than waiting indefinitely on opCtx.Done().
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+		}()
+
+		select {
+		case runErr := <-done:
+			if runErr == nil {
+				t.Fatal("expected RunSupervisor to fail closed when upgrade worker remains unreaped")
+			}
+			if !strings.Contains(runErr.Error(), "not reaped") && !strings.Contains(runErr.Error(), "survived") {
+				t.Fatalf("unexpected RunSupervisor error: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("RunSupervisor hung waiting on unreaped upgrade worker")
+		}
+
+		for _, ev := range parseEvents(t, eventFile) {
+			if (ev.Role == "manager" || ev.Role == "ingress") && ev.Kind == "start" {
+				t.Fatalf("expected Manager/Ingress startup to be refused, saw event: %+v", ev)
+			}
+		}
+	})
+}
+
+// TestCentralReaperFallbackIntervalAndImmediateChildWakeUp guards the low-spec
+// reaping design: the fallback ticker must stay at 500ms (not 15ms), while a
+// supervised child that exits immediately must still be reaped promptly through
+// SIGCHLD wake-up rather than waiting for the fallback tick.
+func TestCentralReaperFallbackIntervalAndImmediateChildWakeUp(t *testing.T) {
+	if centralReaperFallbackInterval != 500*time.Millisecond {
+		t.Fatalf("centralReaperFallbackInterval = %s, want 500ms", centralReaperFallbackInterval)
+	}
+
+	reaper := newCentralReaper()
+	defer reaper.stop()
+
+	// /bin/sh exits immediately and is not instrumented, so the child exits in
+	// a few milliseconds even under -race. The 250ms budget is well below the
+	// 500ms fallback tick, so only a SIGCHLD wake-up can satisfy it.
+	spec := ChildSpec{
+		Name:       "reaper-fast-exit",
+		Prefix:     "[reaper-fast-exit] ",
+		Executable: "/bin/sh",
+		Args:       []string{"-c", "exit 0"},
+		Dir:        t.TempDir(),
+		Env:        []string{"PATH=/bin:/usr/bin"},
+	}
+	reapedCh := make(chan syscall.WaitStatus, 1)
+	started := time.Now()
+	child, err := reaper.startChild(spec, false, nil, nil, func(status syscall.WaitStatus) {
+		reapedCh <- status
+	})
+	if err != nil {
+		t.Fatalf("startChild: %v", err)
+	}
+
+	const promptReapBudget = 250 * time.Millisecond
+	select {
+	case status := <-reapedCh:
+		if elapsed := time.Since(started); elapsed >= promptReapBudget {
+			t.Fatalf("immediate child exit was reaped after %s, want well under %s (fallback tick is %s)", elapsed, promptReapBudget, centralReaperFallbackInterval)
+		}
+		if !status.Exited() && !status.Signaled() {
+			t.Fatalf("unexpected wait status for immediate child exit: %#v", status)
+		}
+	case <-time.After(promptReapBudget):
+		t.Fatalf("immediate child exit was not reaped via SIGCHLD within %s (fallback tick is %s)", promptReapBudget, centralReaperFallbackInterval)
+	}
+
+	select {
+	case <-child.exitCh:
+	default:
+		t.Fatal("expected child.exitCh to be closed after reaping")
+	}
+}
+
+func newFakeRunningServiceForTrialTest(t *testing.T) *managedService {
+	t.Helper()
+	return &managedService{
+		spec:       ChildSpec{Name: "test"},
+		starts:     1,
+		current:    &runningChild{exitCh: make(chan struct{})},
+		exitNotify: make(chan struct{}, 1),
+	}
+}
+
+func TestWaitForTrialEmbeddedReadiness(t *testing.T) {
+	const launcherTok = "launcher-trial-token-123"
+	runCheck := func(t *testing.T, timeout time.Duration, trialDeadline time.Time, handler http.HandlerFunc) string {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		supSvc := newFakeRunningServiceForTrialTest(t)
+		mgrSvc := newFakeRunningServiceForTrialTest(t)
+		ingSvc := newFakeRunningServiceForTrialTest(t)
+		cfg := SupervisorConfig{
+			ManagerHealthURL: srv.URL + "/health",
+			Timings: TimingConfig{
+				ReadinessPollInterval:          10 * time.Millisecond,
+				TrialEmbeddedReadyTimeout:      timeout,
+				TrialEmbeddedReadyPollInterval: 10 * time.Millisecond,
+			},
+			Trial: &TrialWatchdogConfig{
+				LauncherToken: launcherTok,
+				ManagerAddr:   addr,
+			},
+		}
+		var stderr lockedBuffer
+		return waitForTrialEmbeddedReadiness(
+			t.Context(),
+			t.Context(),
+			cfg,
+			trialDeadline,
+			nil,
+			supSvc,
+			mgrSvc,
+			ingSvc,
+			make(chan error),
+			func() string { return "" },
+			&stderr,
+		)
+	}
+
+	t.Run("waits_until_runtime_ready_with_bearer_token", func(t *testing.T) {
+		var polls int
+		var mu sync.Mutex
+		code := runCheck(t, time.Second, time.Now().UTC().Add(5*time.Second), func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/internal/v1/trial/readiness" || r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer "+launcherTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			polls++
+			n := polls
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if n < 3 {
+				_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":false,"reason":"runtime_starting"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`))
+		})
+		if code != "" {
+			t.Fatalf("code = %q, want empty", code)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if polls < 3 {
+			t.Fatalf("polls = %d, want >= 3", polls)
+		}
+	})
+
+	t.Run("allows_404_backward_compatibility_and_not_required_modes", func(t *testing.T) {
+		code404 := runCheck(t, time.Second, time.Time{}, func(w http.ResponseWriter, _ *http.Request) {
+			http.NotFound(w, nil)
+		})
+		if code404 != "" {
+			t.Fatalf("404 code = %q, want empty", code404)
+		}
+		for _, reason := range []string{"external_mode", "setup_incomplete", "desired_stopped"} {
+			reason := reason
+			code := runCheck(t, time.Second, time.Time{}, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"required":false,"ready":true,"failed":false,"reason":%q}`, reason)
+			})
+			if code != "" {
+				t.Fatalf("reason=%s code = %q, want empty", reason, code)
+			}
+		}
+	})
+
+	t.Run("fails_fast_on_terminal_failure_and_bounds_by_trial_budget", func(t *testing.T) {
+		failCode := runCheck(t, time.Second, time.Time{}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":true,"reason":"manual_intervention"}`))
+		})
+		if failCode != FailureCodeEmbeddedRuntimeFailed {
+			t.Fatalf("failed code = %q, want %q", failCode, FailureCodeEmbeddedRuntimeFailed)
+		}
+
+		timeoutCode := runCheck(t, 10*time.Second, time.Now().UTC().Add(45*time.Millisecond), func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":false,"reason":"runtime_starting"}`))
+		})
+		if timeoutCode != FailureCodeTrialTimeout {
+			t.Fatalf("timeout code = %q, want %q", timeoutCode, FailureCodeTrialTimeout)
+		}
+	})
+
+	t.Run("soak_fails_when_embedded_runtime_loses_readiness", func(t *testing.T) {
+		var calls int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			if r.URL.Path == "/internal/v1/trial/readiness" {
+				mu.Lock()
+				calls++
+				n := calls
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if n == 1 {
+					_, _ = w.Write([]byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":false,"reason":"runtime_starting"}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		cfg := SupervisorConfig{
+			ManagerHealthURL: srv.URL + "/health",
+			Timings: TimingConfig{
+				ReadinessPollInterval:    10 * time.Millisecond,
+				TrialStabilizationWindow: 200 * time.Millisecond,
+			},
+			Trial: &TrialWatchdogConfig{
+				LauncherToken: launcherTok,
+				ManagerAddr:   addr,
+			},
+		}
+		supSvc := newFakeRunningServiceForTrialTest(t)
+		mgrSvc := newFakeRunningServiceForTrialTest(t)
+		ingSvc := newFakeRunningServiceForTrialTest(t)
+		code := runTrialStabilizationSoak(
+			t.Context(),
+			t.Context(),
+			cfg,
+			nil,
+			supSvc,
+			mgrSvc,
+			ingSvc,
+			make(chan error),
+			func() string { return "" },
+		)
+		if code != FailureCodeEmbeddedRuntimeFailed {
+			t.Fatalf("soak fail code = %q, want %q", code, FailureCodeEmbeddedRuntimeFailed)
+		}
+	})
+
+	t.Run("rejects_missing_fields_and_failed_precedence_and_404_downgrade", func(t *testing.T) {
+		malformedPayloads := []struct {
+			name string
+			body string
+		}{
+			{name: "empty_json", body: `{}`},
+			{name: "missing_failed_field", body: `{"required":false,"ready":false}`},
+			{name: "not_required_but_not_ready", body: `{"required":false,"ready":false,"failed":false}`},
+		}
+		for _, tc := range malformedPayloads {
+			t.Run("pre_soak_rejects_"+tc.name, func(t *testing.T) {
+				code := runCheck(t, 60*time.Millisecond, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/internal/v1/trial/readiness" {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.body))
+				})
+				if code != FailureCodeTrialTimeout {
+					t.Fatalf("pre-soak %s code = %q, want %q", tc.name, code, FailureCodeTrialTimeout)
+				}
+			})
+			t.Run("soak_rejects_"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/health" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"ok":true}`))
+						return
+					}
+					if r.URL.Path == "/internal/v1/trial/readiness" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(tc.body))
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				defer srv.Close()
+				cfg := SupervisorConfig{
+					ManagerHealthURL: srv.URL + "/health",
+					Timings: TimingConfig{
+						ReadinessPollInterval:    10 * time.Millisecond,
+						TrialStabilizationWindow: 80 * time.Millisecond,
+					},
+					Trial: &TrialWatchdogConfig{
+						LauncherToken: launcherTok,
+						ManagerAddr:   strings.TrimPrefix(srv.URL, "http://"),
+					},
+				}
+				code := runTrialStabilizationSoak(
+					t.Context(),
+					t.Context(),
+					cfg,
+					nil,
+					newFakeRunningServiceForTrialTest(t),
+					newFakeRunningServiceForTrialTest(t),
+					newFakeRunningServiceForTrialTest(t),
+					make(chan error),
+					func() string { return "" },
+				)
+				if code != FailureCodeEmbeddedRuntimeFailed {
+					t.Fatalf("soak %s code = %q, want %q", tc.name, code, FailureCodeEmbeddedRuntimeFailed)
+				}
+			})
+		}
+
+		failedPrecedence := []struct {
+			name string
+			body string
+		}{
+			{name: "required_ready_and_failed", body: `{"required":true,"ready":true,"failed":true}`},
+			{name: "not_required_not_ready_and_failed", body: `{"required":false,"ready":false,"failed":true}`},
+		}
+		for _, tc := range failedPrecedence {
+			t.Run("pre_soak_fails_first_on_"+tc.name, func(t *testing.T) {
+				code := runCheck(t, time.Second, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/internal/v1/trial/readiness" {
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.body))
+				})
+				if code != FailureCodeEmbeddedRuntimeFailed {
+					t.Fatalf("pre-soak %s code = %q, want %q", tc.name, code, FailureCodeEmbeddedRuntimeFailed)
+				}
+			})
+			t.Run("soak_fails_first_on_"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/health" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"ok":true}`))
+						return
+					}
+					if r.URL.Path == "/internal/v1/trial/readiness" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(tc.body))
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				defer srv.Close()
+				cfg := SupervisorConfig{
+					ManagerHealthURL: srv.URL + "/health",
+					Timings: TimingConfig{
+						ReadinessPollInterval:    10 * time.Millisecond,
+						TrialStabilizationWindow: 80 * time.Millisecond,
+					},
+					Trial: &TrialWatchdogConfig{
+						LauncherToken: launcherTok,
+						ManagerAddr:   strings.TrimPrefix(srv.URL, "http://"),
+					},
+				}
+				code := runTrialStabilizationSoak(
+					t.Context(),
+					t.Context(),
+					cfg,
+					nil,
+					newFakeRunningServiceForTrialTest(t),
+					newFakeRunningServiceForTrialTest(t),
+					newFakeRunningServiceForTrialTest(t),
+					make(chan error),
+					func() string { return "" },
+				)
+				if code != FailureCodeEmbeddedRuntimeFailed {
+					t.Fatalf("soak %s code = %q, want %q", tc.name, code, FailureCodeEmbeddedRuntimeFailed)
+				}
+			})
+		}
+
+		t.Run("404_after_supported_required_gate_fails_in_pre_soak_and_soak", func(t *testing.T) {
+			var prePolls atomic.Int32
+			code := runCheck(t, time.Second, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/internal/v1/trial/readiness" {
+					http.NotFound(w, r)
+					return
+				}
+				if prePolls.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":false,"reason":"runtime_starting"}`))
+					return
+				}
+				http.NotFound(w, r)
+			})
+			if code != FailureCodeEmbeddedRuntimeFailed {
+				t.Fatalf("pre-soak 404-after-supported code = %q, want %q", code, FailureCodeEmbeddedRuntimeFailed)
+			}
+
+			var phaseCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"ok":true}`))
+					return
+				}
+				if r.URL.Path == "/internal/v1/trial/readiness" {
+					if phaseCalls.Add(1) == 1 {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`))
+						return
+					}
+					http.NotFound(w, r)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+			cfg := SupervisorConfig{
+				ManagerHealthURL: srv.URL + "/health",
+				Timings: TimingConfig{
+					ReadinessPollInterval:          10 * time.Millisecond,
+					TrialEmbeddedReadyTimeout:      time.Second,
+					TrialEmbeddedReadyPollInterval: 10 * time.Millisecond,
+					TrialStabilizationWindow:       120 * time.Millisecond,
+				},
+				Trial: &TrialWatchdogConfig{
+					LauncherToken: launcherTok,
+					ManagerAddr:   strings.TrimPrefix(srv.URL, "http://"),
+				},
+			}
+			var gateObserved atomic.Bool
+			var stderr lockedBuffer
+			supSvc := newFakeRunningServiceForTrialTest(t)
+			mgrSvc := newFakeRunningServiceForTrialTest(t)
+			ingSvc := newFakeRunningServiceForTrialTest(t)
+			preCode := waitForTrialEmbeddedReadinessWithGate(t.Context(), t.Context(), cfg, time.Time{}, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &stderr, &gateObserved)
+			if preCode != "" {
+				t.Fatalf("preCode = %q, want empty", preCode)
+			}
+			soakCode := runTrialStabilizationSoakWithGate(t.Context(), t.Context(), cfg, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &gateObserved)
+			if soakCode != FailureCodeEmbeddedRuntimeFailed {
+				t.Fatalf("soak 404-after-supported code = %q, want %q", soakCode, FailureCodeEmbeddedRuntimeFailed)
+			}
+		})
+	})
+
+	t.Run("bounds_slow_in_flight_requests_on_initial_and_subsequent_polls", func(t *testing.T) {
+		t.Run("slow_initial_poll", func(t *testing.T) {
+			start := time.Now()
+			code := runCheck(t, 50*time.Millisecond, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(400 * time.Millisecond):
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`))
+				}
+			})
+			elapsed := time.Since(start)
+			if code != FailureCodeTrialTimeout {
+				t.Fatalf("slow initial poll code = %q, want %q", code, FailureCodeTrialTimeout)
+			}
+			if elapsed >= 250*time.Millisecond {
+				t.Fatalf("slow initial poll was not bounded by waitCtx deadline: elapsed=%s", elapsed)
+			}
+		})
+
+		t.Run("slow_subsequent_poll", func(t *testing.T) {
+			var polls atomic.Int32
+			start := time.Now()
+			code := runCheck(t, 60*time.Millisecond, time.Time{}, func(w http.ResponseWriter, r *http.Request) {
+				if polls.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"required":true,"ready":false,"failed":false,"reason":"runtime_starting"}`))
+					return
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(400 * time.Millisecond):
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`))
+				}
+			})
+			elapsed := time.Since(start)
+			if code != FailureCodeTrialTimeout {
+				t.Fatalf("slow subsequent poll code = %q, want %q", code, FailureCodeTrialTimeout)
+			}
+			if elapsed >= 250*time.Millisecond {
+				t.Fatalf("slow subsequent poll was not bounded by waitCtx deadline: elapsed=%s", elapsed)
+			}
+		})
+	})
+}
+
+func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
+	var handshakeCalls atomic.Int32
+	supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/runtime/handshake" {
+			handshakeCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer runtime-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"protocolVersion":"v1"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer supSrv.Close()
+
+	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mgrSrv.Close()
+
+	runtimeAddr := strings.TrimPrefix(supSrv.URL, "http://")
+	var pidsMu sync.Mutex
+	childPIDs := map[string]int{"supervisor": os.Getpid()}
+	var cfg SupervisorConfig
+	cfg.ManagerHealthURL = mgrSrv.URL + "/health"
+	cfg.Timings = TimingConfig{
+		ReadinessPollInterval:    10 * time.Millisecond,
+		TrialStabilizationWindow: 250 * time.Millisecond,
+	}
+	configureNativeSupervisorReadiness(
+		&cfg,
+		runtimeAddr,
+		"runtime-tok",
+		newLoopbackNoProxyHTTPClient(250*time.Millisecond),
+		&pidsMu,
+		childPIDs,
+	)
+	if cfg.SupervisorTCPAddr != runtimeAddr {
+		t.Fatalf("SupervisorTCPAddr = %q, want %q", cfg.SupervisorTCPAddr, runtimeAddr)
+	}
+	if cfg.SupervisorReadyFunc == nil {
+		t.Fatal("expected SupervisorReadyFunc to be configured")
+	}
+
+	// Close the supervisor HTTP/TCP listener after initial soak probe while the
+	// supervisor managedService process remains alive.
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		supSrv.Close()
+	}()
+
+	supSvc := newFakeRunningServiceForTrialTest(t)
+	mgrSvc := newFakeRunningServiceForTrialTest(t)
+	ingSvc := newFakeRunningServiceForTrialTest(t)
+	code := runTrialStabilizationSoak(
+		t.Context(),
+		t.Context(),
+		cfg,
+		nil,
+		supSvc,
+		mgrSvc,
+		ingSvc,
+		make(chan error),
+		func() string { return "" },
+	)
+	if code != FailureCodeSupervisorStartupFailed {
+		t.Fatalf("soak code after supervisor listener loss = %q, want %q", code, FailureCodeSupervisorStartupFailed)
 	}
 }

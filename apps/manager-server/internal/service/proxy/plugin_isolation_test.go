@@ -2,88 +2,95 @@ package proxy
 
 import (
 	"net/http"
-	"strings"
+	"net/http/httptest"
 	"testing"
 )
 
 func TestPluginResourceFetchMetadataIsFailClosed(t *testing.T) {
-	header := func(values ...string) http.Header {
-		h := http.Header{}
-		for index := 0; index+1 < len(values); index += 2 {
-			h.Set(values[index], values[index+1])
-		}
-		return h
-	}
 	cases := []struct {
 		name   string
-		header http.Header
+		method string
+		header map[string]string
 		want   bool
 	}{
-		// A Control document framing, navigating to, or drawing a plugin resource
-		// never executes plugin code with admin authority, so these are admitted.
-		{"same-origin iframe", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "iframe"), true},
-		{"same-origin document", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "document"), true},
-		{"same-origin image", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "image"), true},
-		// The exact bug this policy exists to stop: the admin document pulling a
-		// plugin path as an executing subresource.
-		{"same-origin script", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "script"), false},
-		{"same-origin worker", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "worker"), false},
-		{"same-origin sharedworker", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "sharedworker"), false},
-		{"same-origin serviceworker", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "serviceworker"), false},
-		{"same-origin style", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "style"), false},
-		{"same-origin font", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "font"), false},
-		{"same-origin object", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "object"), false},
-		{"same-origin embed", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "embed"), false},
-		{"same-origin fetch", header("Sec-Fetch-Site", "same-origin", "Sec-Fetch-Dest", "empty"), false},
-		{"same-origin missing dest", header("Sec-Fetch-Site", "same-origin"), false},
-		// A sandboxed plugin document is an opaque origin, so the browser marks its
-		// own subresource requests cross-site and the sandbox CSP keeps it opaque.
-		{"cross-site plugin asset", header("Sec-Fetch-Site", "cross-site", "Sec-Fetch-Dest", "script"), true},
-		{"same-site plugin asset", header("Sec-Fetch-Site", "same-site", "Sec-Fetch-Dest", "image"), true},
-		{"user navigation", header("Sec-Fetch-Site", "none", "Sec-Fetch-Dest", "document"), true},
-		// Fail closed: a client that cannot prove a browser sandbox context never
-		// receives plugin content, so the private profile cannot be reached by a
-		// proxy or an old browser that omits the header.
-		{"no fetch metadata", http.Header{}, false},
-		{"empty site", header("Sec-Fetch-Site", "", "Sec-Fetch-Dest", "iframe"), false},
-		{"whitespace site", header("Sec-Fetch-Site", "   ", "Sec-Fetch-Dest", "iframe"), false},
-		{"unknown site", header("Sec-Fetch-Site", "bogus", "Sec-Fetch-Dest", "iframe"), true},
+		// Same-origin plugin iframe + subresources are admitted (GET/HEAD and same-origin writes).
+		{"same-origin iframe", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}, true},
+		{"same-origin document", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "document"}, true},
+		{"same-origin image", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "image"}, true},
+		{"same-origin script", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "script"}, true},
+		{"same-origin worker", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "worker"}, true},
+		{"same-origin style", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "style"}, true},
+		{"same-origin font", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "font"}, true},
+		{"same-origin fetch", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "empty"}, true},
+		{"same-origin missing dest", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin"}, true},
+		{"same-origin post", http.MethodPost, map[string]string{"Sec-Fetch-Site": "same-origin"}, true},
+		{"same-origin trace rejected", http.MethodTrace, map[string]string{"Sec-Fetch-Site": "same-origin"}, false},
+		// Same-site, direct none, and non-HTTPS absent Sec-Fetch-Site admit GET/HEAD only.
+		{"same-site read", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "image"}, true},
+		{"same-site write rejected", http.MethodPost, map[string]string{"Sec-Fetch-Site": "same-site"}, false},
+		{"none navigation", http.MethodGet, map[string]string{"Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "document"}, true},
+		{"none write rejected", http.MethodPost, map[string]string{"Sec-Fetch-Site": "none"}, false},
+		{"no fetch metadata read admitted for non-https", http.MethodGet, nil, true},
+		{"no fetch metadata write rejected", http.MethodPost, nil, false},
+		// Cross-site admits ONLY top-level GET/HEAD document navigation; all subresources and writes fail closed.
+		{"cross-site top-level document", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}, true},
+		{"cross-site top-level head document", http.MethodHead, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}, true},
+		{"cross-site document post rejected", http.MethodPost, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}, false},
+		{"cross-site iframe rejected", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"}, false},
+		{"cross-site script rejected", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "script"}, false},
+		{"cross-site image rejected", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"}, false},
+		{"cross-site fetch rejected", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"}, false},
+		{"cross-site missing dest rejected", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site"}, false},
+		// Unknown or multi-valued Fetch Metadata headers fail closed.
+		{"unknown site", http.MethodGet, map[string]string{"Sec-Fetch-Site": "bogus", "Sec-Fetch-Dest": "iframe"}, false},
+		{"multi-valued site", http.MethodGet, map[string]string{"Sec-Fetch-Site": "same-origin, cross-site", "Sec-Fetch-Dest": "iframe"}, false},
+		{"multi-valued dest", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document, script"}, false},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			if got := pluginResourceFetchMetadataAllowed(testCase.header); got != testCase.want {
+			req := httptest.NewRequest(testCase.method, "/v0/resource/plugins/demo/index.html", nil)
+			for k, v := range testCase.header {
+				req.Header.Set(k, v)
+			}
+			if got := pluginResourceRequestAllowed(req); got != testCase.want {
 				t.Fatalf("allowed = %v, want %v", got, testCase.want)
 			}
 		})
 	}
 }
 
-func TestPluginResourceSandboxHeadersOverridePluginResponse(t *testing.T) {
+func TestPluginResourceHardeningHeadersOverridePluginResponse(t *testing.T) {
 	header := http.Header{}
-	// A plugin tries to grant itself same-origin authority, plant a credential and
-	// opt out of sniffing. Every one of these must be replaced or removed.
 	header.Set("Content-Security-Policy", "sandbox allow-scripts allow-same-origin allow-top-navigation")
 	header.Set("Set-Cookie", "cpamp_admin=stolen; Path=/")
 	header.Add("Set-Cookie", "second=also-stolen; Path=/")
 	header.Set("X-Content-Type-Options", "sniff")
-	header.Set("Access-Control-Allow-Origin", "https://evil.example")
+	header.Set("Access-Control-Allow-Origin", "*")
+	header.Set("Access-Control-Allow-Credentials", "true")
+	header.Set("Referrer-Policy", "unsafe-url")
+	header.Set("X-Frame-Options", "ALLOW-FROM https://evil.example")
 
-	applyPluginResourceSandboxHeaders(header)
-
-	if got := header.Get("Content-Security-Policy"); got != pluginResourceSandboxCSP {
-		t.Fatalf("policy = %q, want %q", got, pluginResourceSandboxCSP)
-	}
-	if strings.Contains(header.Get("Content-Security-Policy"), "allow-same-origin") {
-		t.Fatal("sandbox policy retained allow-same-origin")
+	applyPluginResourceResponseHeaders(header)
+	if got := header.Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("unexpected Content-Security-Policy: %q", got)
 	}
 	if cookies := header.Values("Set-Cookie"); len(cookies) != 0 {
-		t.Fatalf("Set-Cookie survived isolation: %v", cookies)
+		t.Fatalf("Set-Cookie survived hardening: %v", cookies)
 	}
 	if got := header.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("nosniff = %q", got)
 	}
-	if got := header.Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Fatalf("allow-origin = %q, want *", got)
+	if got := header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("Access-Control-Allow-Origin survived hardening: %q", got)
+	}
+	if got := header.Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Fatalf("Access-Control-Allow-Credentials survived hardening: %q", got)
+	}
+	if got := header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("referrer-policy = %q, want no-referrer", got)
+	}
+	if got := header.Values("X-Frame-Options"); len(got) != 1 || got[0] != "SAMEORIGIN" {
+		t.Fatalf("X-Frame-Options = %v, want [SAMEORIGIN]", got)
 	}
 }
 
@@ -151,10 +158,9 @@ func TestPluginResourceRequestPrefixIsPerPlugin(t *testing.T) {
 // A plugin response must not be able to set directives that act on the whole
 // Control origin, nor grant the Control origin's credentials to another origin.
 // The allowlist keeps the document's own representation and drops everything
-// else, then the sandbox headers are written on top.
-func TestPluginResourceSandboxDropsOriginWideDirectives(t *testing.T) {
+// else, then non-sandbox hardening headers are applied.
+func TestPluginResourceHardeningDropsOriginWideDirectives(t *testing.T) {
 	header := http.Header{}
-	// The document's own representation survives.
 	header.Set("Content-Type", "text/html; charset=utf-8")
 	header.Set("Content-Length", "128")
 	header.Set("Content-Encoding", "gzip")
@@ -168,7 +174,6 @@ func TestPluginResourceSandboxDropsOriginWideDirectives(t *testing.T) {
 	header.Set("Accept-Ranges", "bytes")
 	header.Set("Content-Range", "bytes 0-127/128")
 
-	// Origin-wide directives and credential grants must not survive.
 	dropped := []string{
 		"Clear-Site-Data",
 		"NEL",
@@ -177,6 +182,7 @@ func TestPluginResourceSandboxDropsOriginWideDirectives(t *testing.T) {
 		"Strict-Transport-Security",
 		"Alt-Svc",
 		"Access-Control-Allow-Credentials",
+		"Access-Control-Allow-Origin",
 		"Set-Cookie",
 		"Set-Cookie2",
 		"Permissions-Policy",
@@ -184,18 +190,22 @@ func TestPluginResourceSandboxDropsOriginWideDirectives(t *testing.T) {
 		"Service-Worker-Allowed",
 		"Link",
 		"Refresh",
-		"X-Frame-Options",
+		"Content-Security-Policy",
 	}
 	for _, name := range dropped {
 		header.Set(name, "default")
 	}
+	header.Set("X-Frame-Options", "DENY")
 
-	applyPluginResourceSandboxHeaders(header)
+	applyPluginResourceResponseHeaders(header)
 
 	for _, name := range dropped {
 		if values := header.Values(name); len(values) != 0 {
-			t.Fatalf("%s survived isolation: %v", name, values)
+			t.Fatalf("%s survived hardening: %v", name, values)
 		}
+	}
+	if values := header.Values("X-Frame-Options"); len(values) != 1 || values[0] != "SAMEORIGIN" {
+		t.Fatalf("X-Frame-Options = %v, want [SAMEORIGIN]", values)
 	}
 	for _, name := range []string{
 		"Content-Type", "Content-Length", "Content-Encoding", "Content-Language",
@@ -206,23 +216,34 @@ func TestPluginResourceSandboxDropsOriginWideDirectives(t *testing.T) {
 			t.Fatalf("%s was dropped from the document representation", name)
 		}
 	}
-	// An in-prefix redirect target survives, because the proxy validated it
-	// before this rewrite. Without it a validated redirect would be dropped and
-	// the plugin's own navigation would silently stop working.
 	header.Set("Location", "/v0/resource/plugins/demo/next.js")
-	applyPluginResourceSandboxHeaders(header)
+	applyPluginResourceResponseHeaders(header)
 	if got := header.Get("Location"); got != "/v0/resource/plugins/demo/next.js" {
 		t.Fatalf("validated Location was dropped: %q", got)
 	}
-	// The sandbox headers are added after the allowlist, so an allowlisted name
-	// can never reintroduce a plugin-chosen value.
-	if got := header.Get("Content-Security-Policy"); got != pluginResourceSandboxCSP {
-		t.Fatalf("policy = %q", got)
-	}
-	if got := header.Get("Access-Control-Allow-Origin"); got != pluginResourceAllowOrigin {
-		t.Fatalf("allow-origin = %q", got)
+	header.Add("Location", "/console/")
+	applyPluginResourceResponseHeaders(header)
+	if got := header.Values("Location"); len(got) != 0 {
+		t.Fatalf("multi-valued Location survived defensive hardening: %v", got)
 	}
 	if got := header.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("nosniff = %q", got)
+	}
+	if got := header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("referrer-policy = %q, want no-referrer", got)
+	}
+}
+
+func TestPluginResourceRequestAllowedNilAndNonCanonicalGuards(t *testing.T) {
+	if pluginResourceRequestAllowed(nil) {
+		t.Fatal("nil request must fail closed")
+	}
+	if pluginResourceRequestAllowed(&http.Request{Method: http.MethodGet}) {
+		t.Fatal("nil URL/header map must fail closed")
+	}
+	nonCanon := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/demo/%2e%2e/index.html", nil)
+	nonCanon.Header.Set("Sec-Fetch-Site", "same-origin")
+	if pluginResourceRequestAllowed(nonCanon) {
+		t.Fatal("non-canonical path must fail closed")
 	}
 }

@@ -6,12 +6,15 @@ import { createConnectionFingerprint } from '@/utils/connectionFingerprint';
 import type { AuthFileItem, Config, QuotaModelScope } from '@/types';
 import {
   CODEX_INSPECTION_AUTO_ACTION_MODES,
+  CODEX_INSPECTION_QUOTA_WINDOW_MODES,
   CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clearCodexInspectionConfigurableSettings,
   loadCodexInspectionConfigurableSettings,
+  mergeXaiInferenceUserAgent,
   normalizeAutoActionMode,
   normalizeConfigurableSettings,
+  normalizeQuotaWindowMode,
   readConfigurableSettingsFromConfig,
   readString,
   saveCodexInspectionConfigurableSettings,
@@ -43,6 +46,8 @@ import {
 
 export {
   CODEX_INSPECTION_AUTO_ACTION_MODES,
+  CODEX_INSPECTION_QUOTA_WINDOW_MODES,
+  normalizeQuotaWindowMode,
   CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clearCodexInspectionConfigurableSettings,
@@ -76,6 +81,7 @@ export type CodexInspectionExecutionAction = Extract<
 export type CodexInspectionExecutionStatus = 'success' | 'failed' | 'skipped' | 'needs_review';
 export type CodexInspectionProgressStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'completed';
 export type CodexInspectionAutoActionMode = 'none' | 'enable' | 'disable' | 'delete';
+export type CodexInspectionQuotaWindowMode = 'either' | 'five_hour' | 'long';
 export type CodexInspectionStoredActionFilter =
   | 'all'
   | 'delete'
@@ -110,6 +116,7 @@ export interface CodexInspectionSettings {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
 }
 
@@ -126,6 +133,7 @@ export interface CodexInspectionConfigurableSettings {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -361,9 +369,14 @@ export const resolveCodexInspectionSettings = (
   settingsOverride?: Partial<CodexInspectionConfigurableSettings> | null
 ): CodexInspectionSettings => {
   const clean = config?.clean ?? null;
+  const configSettings = readConfigurableSettingsFromConfig(config);
   const configurable = normalizeConfigurableSettings({
-    ...readConfigurableSettingsFromConfig(config),
+    ...configSettings,
     ...(settingsOverride ?? {}),
+    xaiInferenceUserAgent: mergeXaiInferenceUserAgent(
+      settingsOverride?.xaiInferenceUserAgent,
+      configSettings.xaiInferenceUserAgent
+    ),
   });
 
   return {
@@ -381,6 +394,7 @@ export const resolveCodexInspectionSettings = (
     xaiInferenceModel: configurable.xaiInferenceModel,
     xaiInferencePrompt: configurable.xaiInferencePrompt,
     usedPercentThreshold: configurable.usedPercentThreshold,
+    quotaWindowMode: configurable.quotaWindowMode,
     sampleSize: configurable.sampleSize,
   };
 };

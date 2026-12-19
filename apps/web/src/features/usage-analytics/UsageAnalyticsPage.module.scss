@@ -52,6 +52,12 @@
   max-width: 100%;
 }
 
+.controlTimeRange {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .refreshControls {
   display: flex;
   align-items: center;
@@ -62,8 +68,7 @@
   min-width: 0;
 }
 
-.refreshControls :global(.btn),
-.customRangeRow :global(.btn) {
+.refreshControls :global(.btn) {
   height: var(--control-height-sm);
   min-height: var(--control-height-sm);
   padding-top: 0;
@@ -211,15 +216,6 @@
   min-width: 0;
 }
 
-.customRangeRow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.customRangeRow input,
 .advancedGrid input {
   min-height: var(--control-height-sm);
   min-width: 0;
@@ -348,9 +344,14 @@
         box-shadow 0.14s ease;
     }
 
-    &:hover {
+    &:hover:not(:disabled) {
       border-color: color-mix(in srgb, var(--metric-color, var(--primary-color)) 38%, var(--border-color));
       color: var(--text-primary);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
   }
 
@@ -922,6 +923,11 @@
   font: inherit;
   font-weight: 700;
   cursor: pointer;
+
+  &:disabled {
+    color: var(--text-tertiary);
+    cursor: not-allowed;
+  }
 }
 
 .monoCell {
@@ -2220,11 +2226,11 @@
     align-items: start;
   }
 
-  .controlBar .controlSegmented:first-child {
+  .controlBar .controlTimeRange {
     grid-column: 1 / -1;
   }
 
-  .controlBar .controlSegmented:nth-child(2) {
+  .controlBar .controlSegmented {
     grid-column: 1;
   }
 
@@ -2278,7 +2284,7 @@
   }
 
   .filterMeta,
-  .controlBar > .controlSegmented:nth-child(2),
+  .controlBar > .controlSegmented,
   .controlBar > .refreshControls,
   .filterBar > .filterGrid,
   .advancedPanel {

@@ -1307,18 +1307,23 @@ func TestStatusFirstReadOfALargeSourceFitsTheScaledBudgetAndPollsAreCached(t *te
 			info.Size(), first, upgradeservice.CredentialVerifyMaxBudget)
 	}
 
-	// A poll reuses the verdict for the source state it described: the only work
-	// left is describing the source again. The comparison is relative — four
-	// times faster than the read that had to copy the file — because the absolute
-	// cost of a stat belongs to the machine, not to this contract.
+	// A poll reuses the verdict for the source state it described. When the
+	// source opened directly via mode=ro&immutable=1 (WAL-free), both the first
+	// read and cached polls complete in milliseconds without copying the 512 MiB
+	// file; when the first read took longer (fallback copy), polls stay at least
+	// four times faster.
 	for index := range 3 {
 		pollStarted := time.Now()
 		_, body = request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusOK)
 		poll := time.Since(pollStarted)
 		t.Logf("cached poll %d on the %d-byte source: %s", index, info.Size(), poll)
-		if poll*4 >= first {
+		if first >= 50*time.Millisecond && poll*4 >= first {
 			t.Fatalf("poll %d after the first read took %s against a %s first read; the verified source was not reused (%s)",
 				index, poll, first, body)
+		}
+		if poll >= 200*time.Millisecond {
+			t.Fatalf("cached poll %d on the %d-byte source took %s, expected cached sub-200ms response (%s)",
+				index, info.Size(), poll, body)
 		}
 	}
 }
@@ -2521,5 +2526,136 @@ func TestActionFailureStatusMapsTransientVerifyCodesTo503(t *testing.T) {
 				t.Fatalf("actionFailureStatus(%v) = %d, want %d", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestActionFailureStatusMapsNewLockAndCPAImportCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{
+			name: "store_permission_denied",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStorePermissionDenied, "permission denied", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "store_lock_invalid",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStoreLockInvalid, "lock invalid", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "cpa_import_credential_conflict",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportCredentialConflict, "credential conflict", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "cpa_import_verify_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportVerifyFailed, "verify failed", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "store_lock_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStoreLockFailed, "lock failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			name: "cpa_import_upload_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportUploadFailed, "upload failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			name: "cpa_import_readback_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportReadbackFailed, "readback failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			// Nothing answered at the destination URL. The CLI keeps this code
+			// out of its refusal table (exit 2), so the HTTP answer must not be
+			// the 409 that tells the operator the request was wrong.
+			name: "cpa_import_target_unreachable",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportTargetUnreachable, "nothing answered", nil),
+			want: http.StatusServiceUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := actionFailureStatus(tc.err); got != tc.want {
+				t.Fatalf("actionFailureStatus(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatusSurfacesScrubbedWorkerExecutionDetailWhenRowHasNone(t *testing.T) {
+	database := managerStoreWithOperation(t, testAdminKey, model.UpgradeOperation{
+		Stage:          model.UpgradeStageCPAImport,
+		DomainsDone:    []string{model.UpgradeDomainSourceCopy},
+		SourceKind:     "upgraded-legacy",
+		ManualItems:    []string{},
+		Reconciliation: json.RawMessage(`{}`),
+	})
+	h := &Handler{
+		LegacyRoot: func() string { return "" },
+		Database:   func() string { return database },
+		Execution: func() upgradeworker.Execution {
+			return upgradeworker.Execution{
+				Available: true,
+				Running:   false,
+				Action:    "cpa-import",
+				Code:      string(upgradeservice.UpgradeErrorCPAImportVerifyFailed),
+			}
+		},
+		ExecutionDetail: func() string {
+			return "stage=cpa_import migrated=2 manual=0 failed=1 reason=verify_mismatch: manual inspection or retry required"
+		},
+	}
+	_, body := request(t, h, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusOK)
+	var doc statusDocument
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if doc.Execution == nil || doc.Execution.Code != string(upgradeservice.UpgradeErrorCPAImportVerifyFailed) {
+		t.Fatalf("status execution = %+v, want code %q", doc.Execution, upgradeservice.UpgradeErrorCPAImportVerifyFailed)
+	}
+	if !strings.Contains(doc.ErrorDetail, "migrated=2") || !strings.Contains(doc.ErrorDetail, "verify_mismatch") {
+		t.Fatalf("status errorDetail = %q, want scrubbed execution detail", doc.ErrorDetail)
+	}
+}
+
+func TestPreflightResponseIncludesScrubbedBoundedUnexpectedTables(t *testing.T) {
+	root := legacySourceDir(t)
+	db, err := sql.Open("sqlite", filepath.Join(root, "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	// Add 25 long unexpected tables so Check.Detail exceeds maxDetailLine (600)
+	// and prove UnexpectedTables is surfaced cleanly without truncation.
+	for i := range 25 {
+		name := fmt.Sprintf("custom_external_plugin_table_%02d_long_suffix", i)
+		if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE "%s" (id INTEGER PRIMARY KEY)`, name)); err != nil {
+			_ = db.Close()
+			t.Fatalf("create table %s: %v", name, err)
+		}
+	}
+	_ = db.Close()
+
+	database := filepath.Join(t.TempDir(), "target.sqlite")
+	handler := newHandler(root, database)
+	_, body := request(t, handler, http.MethodGet, testPrefix+PreflightSuffix, bearer(testAdminKey), http.StatusOK)
+	var doc preflightDocument
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decode preflight response: %v (body=%s)", err, body)
+	}
+	if doc.Ready {
+		t.Fatalf("expected Ready=false with unexpected tables: %+v", doc)
+	}
+	if len(doc.UnexpectedTables) != 25 {
+		t.Fatalf("len(UnexpectedTables) = %d, want 25 (bypassing 600-char detail line cap): %v", len(doc.UnexpectedTables), doc.UnexpectedTables)
+	}
+	if doc.UnexpectedTables[0] != "custom_external_plugin_table_00_long_suffix" ||
+		doc.UnexpectedTables[24] != "custom_external_plugin_table_24_long_suffix" {
+		t.Fatalf("UnexpectedTables first/last mismatch: %q .. %q", doc.UnexpectedTables[0], doc.UnexpectedTables[24])
 	}
 }

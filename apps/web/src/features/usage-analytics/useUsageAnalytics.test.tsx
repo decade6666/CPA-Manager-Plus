@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,7 +7,15 @@ import {
   type UseMonitoringAnalyticsParams,
   type UseMonitoringAnalyticsReturn,
 } from '@/features/monitoring/hooks/useMonitoringAnalytics';
-import type { ApiKeyAlias, MonitoringAnalyticsApiKeyStatRow } from '@/services/api/usageService';
+import type {
+  ApiKeyAlias,
+  MonitoringAnalyticsApiKeyStatRow,
+  MonitoringAnalyticsCoverage,
+  MonitoringAnalyticsProviderStatRow,
+  MonitoringAnalyticsResponse,
+} from '@/services/api/usageService';
+import { USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
+import { USAGE_ANALYTICS_UI_STATE_STORAGE_KEY } from './usageAnalyticsUiState';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
@@ -52,6 +60,17 @@ const useMonitoringAnalyticsMock = vi.mocked(useMonitoringAnalytics);
 const emptyAnalyticsResponse = {
   generated_at_ms: 1,
   granularity: 'hour',
+};
+const archivedCoverage: MonitoringAnalyticsCoverage = {
+  scope: 'time_range',
+  mode: 'raw',
+  raw_complete: true,
+  core_aggregate_used: false,
+  raw_event_count: 10,
+  raw_deleted_event_count: 0,
+  min_deleted_timestamp_ms: 0,
+  max_deleted_timestamp_ms: 0,
+  fidelity_limitations: [],
 };
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -101,7 +120,30 @@ describe('useUsageAnalytics request orchestration', () => {
   let auxiliaryScopeStale = false;
   let apiKeyTimelineAvailable = true;
   let mainTimelineBucketCalls = 5;
+  let mainCoverage: MonitoringAnalyticsCoverage = archivedCoverage;
+  let heatmapDateResponses: Record<string, MonitoringAnalyticsResponse> = {};
   let apiKeyStats: MonitoringAnalyticsApiKeyStatRow[] = [createApiKeyStatRow()];
+  let credentialStats: NonNullable<MonitoringAnalyticsResponse['credential_stats']> = [
+    {
+      id: 'credential-a.json',
+      auth_file_snapshot: 'credential-a.json',
+      auth_index: 'auth-a',
+      calls: 10,
+      success_calls: 9,
+      failure_calls: 1,
+      success_rate: 0.9,
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      total_tokens: 150,
+      cost: 1,
+      average_latency_ms: 100,
+      last_seen_ms: 1,
+    },
+  ];
+  let providerStats: MonitoringAnalyticsProviderStatRow[] | undefined;
   const mainRefresh = vi.fn();
   const selectorRefresh = vi.fn();
   const auxiliaryRefresh = vi.fn();
@@ -111,35 +153,29 @@ describe('useUsageAnalytics request orchestration', () => {
     const main = Boolean(params.include?.summary);
     const credentialTimeline = Boolean(params.include?.credential_timeline);
     const apiKeyTimeline = Boolean(params.include?.api_key_timeline);
+    const heatmapOnly = Boolean(params.include?.heatmap && !main);
     const mainTimelineStartMs =
       typeof params.fromMs === 'number' ? localHourStartMs(params.fromMs) : 0;
+    let heatmapDateScope = '';
+    if (heatmapOnly && params.dataScopeKey) {
+      const parsed: unknown = JSON.parse(params.dataScopeKey);
+      if (parsed && typeof parsed === 'object' && 'date' in parsed) {
+        const dateObj = parsed.date;
+        if (dateObj && typeof dateObj === 'object' && 'key' in dateObj && typeof dateObj.key === 'string') {
+          heatmapDateScope = dateObj.key;
+        }
+      }
+    }
     const mainData = params.include?.credential_stats
       ? {
           ...emptyAnalyticsResponse,
-          credential_stats: [
-            {
-              id: 'credential-a.json',
-              auth_file_snapshot: 'credential-a.json',
-              auth_index: 'auth-a',
-              calls: 10,
-              success_calls: 9,
-              failure_calls: 1,
-              success_rate: 0.9,
-              input_tokens: 100,
-              output_tokens: 50,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 150,
-              cost: 1,
-              average_latency_ms: 100,
-              last_seen_ms: 1,
-            },
-          ],
+          coverage: mainCoverage,
+          credential_stats: credentialStats,
         }
       : params.include?.api_key_stats
         ? {
             ...emptyAnalyticsResponse,
+            coverage: mainCoverage,
             timeline: [
               {
                 bucket_ms: mainTimelineStartMs,
@@ -159,8 +195,9 @@ describe('useUsageAnalytics request orchestration', () => {
               },
             ],
             api_key_stats: apiKeyStats,
+            ...(providerStats ? { provider_stats: providerStats } : {}),
           }
-        : emptyAnalyticsResponse;
+        : { ...emptyAnalyticsResponse, coverage: mainCoverage };
     return {
       enabled: Boolean(params.fromMs && params.toMs),
       loading: credentialTimeline ? credentialTimelineLoading : false,
@@ -218,7 +255,9 @@ describe('useUsageAnalytics request orchestration', () => {
                     },
                   ],
                 }
-              : null,
+              : heatmapOnly && heatmapDateScope && heatmapDateResponses[heatmapDateScope]
+                ? heatmapDateResponses[heatmapDateScope]
+                : null,
       dataStale: !main && !selectors && auxiliaryScopeStale,
       lastRefreshedAt: null,
       serviceBase: 'http://manager.local',
@@ -240,19 +279,80 @@ describe('useUsageAnalytics request orchestration', () => {
     return null;
   }
 
+  let latestLocationSearch = '';
+  let navigateTo: ((to: string | { pathname: string; search?: string }) => void) | null = null;
+  function LocationBridge() {
+    const navigate = useNavigate();
+    const location = useLocation();
+    useEffect(() => {
+      latestLocationSearch = location.search;
+      navigateTo = (to: string | { pathname: string; search?: string }) => navigate(to);
+    }, [location.search, navigate]);
+    return null;
+  }
+
+  const stubLocalStorage = (initial: Record<string, string> = {}) => {
+    const store = new Map<string, string>(Object.entries(initial));
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    });
+    return store;
+  };
+
   beforeEach(() => {
+    // Pin the wall clock to local noon so the default "today" range always
+    // spans at least three hourly buckets regardless of runner timezone or
+    // UTC midnight timing.
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date(2026, 5, 15, 12, 0, 0, 0),
+    });
     authMocks.apiBase = 'https://a.test';
     authMocks.managementKey = 'key-a';
     usageDataMocks.apiKeyAliases = [];
     usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliasesError = false;
+    latestLocationSearch = '';
+    navigateTo = null;
     selectorError = '';
     credentialTimelineError = '';
     credentialTimelineLoading = false;
     emptyAuxiliarySnapshot = false;
     auxiliaryScopeStale = false;
     apiKeyTimelineAvailable = true;
+    mainCoverage = archivedCoverage;
+    heatmapDateResponses = {};
     mainTimelineBucketCalls = 5;
     apiKeyStats = [createApiKeyStatRow()];
+    credentialStats = [
+      {
+        id: 'credential-a.json',
+        auth_file_snapshot: 'credential-a.json',
+        auth_index: 'auth-a',
+        calls: 10,
+        success_calls: 9,
+        failure_calls: 1,
+        success_rate: 0.9,
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 150,
+        cost: 1,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+    ];
+    providerStats = undefined;
     latestResult = null;
     mainRefresh.mockReset();
     selectorRefresh.mockReset();
@@ -273,6 +373,8 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer?.unmount();
     });
     renderer = null;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   const renderHook = async (initialEntry = '/usage-analytics') => {
@@ -281,6 +383,7 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer = create(
         <MemoryRouter initialEntries={[initialEntry]}>
           <Harness />
+          <LocationBridge />
         </MemoryRouter>
       );
       await Promise.resolve();
@@ -300,6 +403,7 @@ describe('useUsageAnalytics request orchestration', () => {
       timeline: true,
       model_stats: true,
       channel_share: true,
+      provider_stats: true,
       api_key_stats: true,
       anomaly_points: true,
       granularity: 'hour',
@@ -997,5 +1101,537 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult?.filters.apiKeyId).toBe('key_unknown');
     expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
     expect(latestResult?.filters.apiKeyHashes).toEqual(['__no_matching_api_key_id__']);
+  });
+
+  it('populates providerModel matrix from provider_stats when credential_stats is not loaded on overview', async () => {
+    apiKeyStats = [
+      createApiKeyStatRow({
+        auth_provider_snapshot: 'codex',
+        calls: 2,
+        cost: 10,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 1,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 9,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 9,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      }),
+    ];
+    providerStats = [
+      {
+        provider: 'codex',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 9,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 9,
+        cost: 9,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 9,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 9,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+      {
+        provider: 'antigravity',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 1,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 1,
+        cost: 1,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 1,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+    ];
+
+    await renderHook();
+    await act(async () => {
+      latestResult?.setMatrixDimension('providerModel');
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.matrix.dimension).toBe('providerModel');
+    expect(latestResult?.matrix.cells).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          rowId: 'provider:codex',
+          rowLabel: 'codex',
+          columnLabel: 'gpt6-astra',
+          requestCount: 1,
+        }),
+        expect.objectContaining({
+          rowId: 'provider:antigravity',
+          rowLabel: 'antigravity',
+          columnLabel: 'gemini',
+          requestCount: 1,
+        }),
+      ])
+    );
+    expect(
+      latestResult?.matrix.cells.find(
+        (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'gemini'
+      )
+    ).toBeUndefined();
+  });
+
+  it('passes pricingUnavailable to buildKeyAnomalies for keyAnomalies and credentialAnomalies', async () => {
+    mainCoverage = {
+      ...archivedCoverage,
+      pricing_unavailable: true,
+      fidelity_limitations: ['pricing_metrics_unavailable'],
+    };
+    apiKeyStats = [
+      createApiKeyStatRow({
+        id: 'healthy-key',
+        api_key_hash: 'healthy-key',
+        calls: 50,
+        success_calls: 50,
+        failure_calls: 0,
+        success_rate: 1,
+        total_tokens: 9000,
+        cost: 0,
+      }),
+      createApiKeyStatRow({
+        id: 'failing-key',
+        api_key_hash: 'failing-key',
+        calls: 20,
+        success_calls: 18,
+        failure_calls: 2,
+        success_rate: 0.9,
+        total_tokens: 1000,
+        cost: 0,
+      }),
+    ];
+    credentialStats = [
+      {
+        id: 'healthy-cred.json',
+        auth_file_snapshot: 'healthy-cred.json',
+        auth_index: 'auth-healthy',
+        calls: 50,
+        success_calls: 50,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 7000,
+        output_tokens: 2000,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 9000,
+        cost: 0,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+      {
+        id: 'failing-cred.json',
+        auth_file_snapshot: 'failing-cred.json',
+        auth_index: 'auth-failing',
+        calls: 20,
+        success_calls: 18,
+        failure_calls: 2,
+        success_rate: 0.9,
+        input_tokens: 800,
+        output_tokens: 200,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 1000,
+        cost: 0,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+    ];
+
+    await renderHook('/usage-analytics?tab=apiKeys');
+    expect(latestResult?.keyAnomalies.map((row) => row.id)).toEqual(['failing-key']);
+    expect(latestResult?.keyAnomalies[0]?.reasonKey).toBe(
+      'usage_analytics.anomaly_reason_error_rate'
+    );
+
+    await act(async () => {
+      latestResult?.setActiveTab('credentials');
+      await Promise.resolve();
+    });
+    expect(latestResult?.credentialAnomalies.map((row) => row.id)).toEqual(['failing-cred.json']);
+    expect(latestResult?.credentialAnomalies[0]?.reasonKey).toBe(
+      'usage_analytics.anomaly_reason_error_rate'
+    );
+  });
+
+  it('scopes selected-date heatmap pricing degradation to the active date without leaking across dates', async () => {
+    mainCoverage = {
+      ...archivedCoverage,
+      pricing_unavailable: false,
+    };
+    await renderHook(
+      '/usage-analytics?tab=heatmap&time_range=custom&from_ms=1780272000000&to_ms=1780444800000'
+    );
+    const firstDate = latestResult?.heatmapDateOptions[0];
+    const secondDate = latestResult?.heatmapDateOptions[1];
+    expect(firstDate).toBeDefined();
+    expect(secondDate).toBeDefined();
+    if (!firstDate || !secondDate) return;
+
+    heatmapDateResponses = {
+      [firstDate.key]: {
+        ...emptyAnalyticsResponse,
+        coverage: {
+          ...archivedCoverage,
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'pricing_rollup_incomplete',
+        },
+        heatmap: [
+          {
+            weekday: 1,
+            hour: 9,
+            calls: 5,
+            success: 5,
+            failure: 0,
+            tokens: 500,
+            cost: 0,
+            failure_rate: 0,
+          },
+        ],
+      },
+      [secondDate.key]: {
+        ...emptyAnalyticsResponse,
+        coverage: {
+          ...archivedCoverage,
+          pricing_unavailable: false,
+        },
+        heatmap: [
+          {
+            weekday: 1,
+            hour: 9,
+            calls: 5,
+            success: 5,
+            failure: 0,
+            tokens: 500,
+            cost: 1.25,
+            failure_rate: 0,
+          },
+        ],
+      },
+    };
+
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDateCoverage).toBeNull();
+
+    await act(async () => {
+      latestResult?.selectHeatmapDate(firstDate.key);
+      await Promise.resolve();
+    });
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(true);
+    expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(true);
+
+    await act(async () => {
+      latestResult?.selectHeatmapDate(secondDate.key);
+      await Promise.resolve();
+    });
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(false);
+  });
+
+  it('restores and persists usage display preferences without clobbering filters or tab', async () => {
+    const stored = {
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' } as Record<
+        string,
+        unknown
+      >,
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byWeekday',
+        selectedMetrics: ['totalTokens'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: true,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(stored),
+    });
+
+    await renderHook('/usage-analytics');
+
+    expect(latestResult?.activeTab).toBe('trends');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: 'custom' });
+    expect(latestResult?.filters.customRange).toMatchObject({
+      startMs: expect.any(Number),
+      endMs: expect.any(Number),
+    });
+    expect(latestResult?.trendMetric).toBe('totalTokens');
+    expect(latestResult?.heatmapMetric).toBe('failureRate');
+    expect(latestResult?.heatmapScaleMode).toBe('byWeekday');
+
+    await act(async () => {
+      latestResult?.setTrendMetric('estimatedCost');
+      latestResult?.setHeatmapMetric('estimatedCost');
+      latestResult?.setHeatmapScaleMode('byHour');
+    });
+
+    let persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted).toMatchObject({
+      activeTab: 'trends',
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        model: 'gpt-4o',
+        timeRange: 'custom',
+        customRange: expect.objectContaining({
+          startMs: expect.any(Number),
+          endMs: expect.any(Number),
+        }),
+      },
+      display: {
+        ...stored.display,
+        trendMetric: 'estimatedCost',
+        heatmapMetric: 'estimatedCost',
+        heatmapScaleMode: 'byHour',
+      },
+    });
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'failed' });
+    });
+
+    persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted.filters).toMatchObject({ model: 'gpt-4o', status: 'failed' });
+    expect(persisted.display).toMatchObject({
+      trendMetric: 'estimatedCost',
+      heatmapMetric: 'estimatedCost',
+      heatmapScaleMode: 'byHour',
+      selectedMetrics: ['totalTokens'],
+      showAllModels: true,
+      credentialWarningsForSelectionOnly: true,
+      advancedOpen: true,
+    });
+  });
+
+  it('does not overwrite persisted ui state on deep-link mount and persists after user mutation', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d', model: 'gpt-4o' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+
+    await renderHook(
+      '/usage-analytics?tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&model=claude&status=failed'
+    );
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters).toMatchObject({
+      timeRange: 'custom',
+      customRange: { startMs: 1000, endMs: 2000 },
+      model: 'claude',
+      status: 'failed',
+    });
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'success' });
+    });
+
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual({
+      activeTab: 'apiKeys',
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        timeRange: 'custom',
+        customRange: { startMs: 1000, endMs: 2000 },
+        model: 'claude',
+        status: 'success',
+      },
+      display: persistedInitial.display,
+    });
+  });
+
+  it('does not overwrite persisted ui state when resolving an ?apiKeyId deep link', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        trendMetric: 'requestCount',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['requestCount', 'totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: false,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+    ];
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('hash-active');
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+  });
+
+  it('re-syncs filters from external URL changes instead of overwriting the URL', async () => {
+    await renderHook('/usage-analytics?time_range=7d&model=gpt-4o');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: 'custom' });
+    expect(latestResult?.filters.customRange).toMatchObject({
+      startMs: expect.any(Number),
+      endMs: expect.any(Number),
+    });
+
+    await act(async () => {
+      navigateTo?.({
+        pathname: '/usage-analytics',
+        search: '?time_range=custom&from_ms=1000&to_ms=2000&model=claude',
+      });
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.filters).toMatchObject({
+      model: 'claude',
+      timeRange: 'custom',
+      customRange: { startMs: 1000, endMs: 2000 },
+    });
+    expect(latestLocationSearch).toContain('time_range=custom');
+    expect(latestLocationSearch).toContain('from_ms=1000');
+    expect(latestLocationSearch).toContain('to_ms=2000');
+    expect(latestLocationSearch).toContain('model=claude');
+
+    await act(async () => {
+      latestResult?.setFilters({ model: 'gemini' });
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toContain('time_range=custom');
+    expect(latestLocationSearch).toContain('from_ms=1000');
+    expect(latestLocationSearch).toContain('to_ms=2000');
+    expect(latestLocationSearch).toContain('model=gemini');
+  });
+
+  it('settles ?apiKeyId resolution on alias error without blocking URL sync or persistence', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = false;
+    usageDataMocks.apiKeyAliasesError = true;
+    usageDataMocks.apiKeyAliases = [];
+    const store = stubLocalStorage();
+    useMonitoringAnalyticsMock.mockClear();
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.error).toBeTruthy();
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
+
+    const activeMainCalls = useMonitoringAnalyticsMock.mock.calls
+      .map(([arg]) => arg)
+      .filter(
+        (arg) => arg?.fromMs !== undefined && arg?.toMs !== undefined && arg?.include?.summary
+      );
+    expect(activeMainCalls.length).toBeGreaterThan(0);
+    for (const callArg of activeMainCalls) {
+      expect(callArg.filters?.api_key_hashes).toEqual(['__no_matching_api_key_id__']);
+    }
+
+    await act(async () => {
+      latestResult?.setActiveTab('trends');
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toContain('tab=trends');
+    expect(
+      JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}').activeTab
+    ).toBe('trends');
   });
 });

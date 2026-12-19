@@ -30,11 +30,19 @@ describe('login error text', () => {
     expect(english).not.toMatch(/(login|usage_service_errors)\./);
     expect(russian).not.toMatch(/(login|usage_service_errors)\./);
 
-    const rejectedKey = toLoginError({ status: 401 });
+    const rejectedKey = toLoginError({ name: 'UsageServiceApiError', status: 401 });
     const rejectedEnglish = formatLoginError(rejectedKey, translator('en'));
     const rejectedRussian = formatLoginError(rejectedKey, translator('ru'));
     expect(rejectedEnglish.startsWith('HTTP')).toBe(false);
     expect(rejectedRussian).not.toBe(rejectedEnglish);
+
+    const cpaUnauthorized = toLoginError({ name: 'ApiError', status: 401 });
+    expect(cpaUnauthorized).toEqual({
+      key: 'login.error_unauthorized',
+      httpStatus: 401,
+      backendDetail: undefined,
+    });
+    expect(formatLoginError(cpaUnauthorized, translator('en')).startsWith('HTTP 401: ')).toBe(true);
   });
 
   it('keeps the backend detail outside the translated sentence', () => {
@@ -82,5 +90,24 @@ describe('login error text', () => {
       httpStatus: 400,
       backendDetail: undefined,
     });
+  });
+
+  it('classifies upstream reverse-proxy redirect errors distinctly from generic network errors in all locales', () => {
+    const flagged = toLoginError({
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+      proxyRedirect: true,
+    });
+    expect(flagged).toEqual({ key: 'login.error_proxy_redirect' });
+
+    const redirectMsg = toLoginError(new TypeError('Failed to fetch because redirect mode is error'));
+    expect(redirectMsg).toEqual({ key: 'login.error_proxy_redirect' });
+
+    for (const lng of ['en', 'ru', 'zh-CN'] as const) {
+      const text = formatLoginError(flagged, translator(lng));
+      expect(text).not.toMatch(/(login|usage_service_errors)\./);
+      expect(text).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      expect(text).toContain('Cloudflare Access');
+    }
   });
 });

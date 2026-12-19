@@ -24,12 +24,17 @@ const { readOwnedFile } = await import(
   pathToFileURL(path.join(HERE, 'cpa-v8-stage-fixtures.mjs')).href
 );
 const {
+  CANDIDATE_BINARY_SHA256,
   createManagementManifest,
   createExternalManifest,
   createUsageStageManifest,
   createExtensionManifest,
   validateEvidence,
 } = await import(pathToFileURL(path.join(HERE, 'validate-cpa-v8-evidence.mjs')).href);
+const RUNTIME_TO_CANDIDATE_ARCH = new Map([
+  ['x64', 'amd64'],
+  ['arm64', 'arm64'],
+]);
 const MANAGEMENT = '/v8/management';
 const MODEL = 'aq02-model';
 const NAME = 'aq02-synthetic.json';
@@ -179,6 +184,42 @@ export function boundedRequest({
   });
 }
 
+const WATCHER_READY_MARKER = 'file watcher started';
+const WATCHER_TAIL_LEN = WATCHER_READY_MARKER.length - 1;
+
+export function waitForWatcherReady(child, timeoutMs, signal) {
+  if (signal?.aborted) return Promise.reject(new Fault('CANCELLED'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const settle = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onAbort = () => settle(new Fault('CANCELLED'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    timer = setTimeout(() => settle(new Fault('TIMEOUT')), timeoutMs);
+    Promise.resolve(child.watcherReady).then(
+      (outcome) => {
+        if (outcome === 'ready') settle(null, 'ready');
+        else settle(new Fault('SETUP_FAILED'));
+      },
+      () => settle(new Fault('SETUP_FAILED'))
+    );
+  });
+}
+
 export function spawnOwned(
   executable,
   args,
@@ -196,7 +237,18 @@ export function spawnOwned(
     size = 0,
     forced = false,
     stopped = false,
-    forceTimer;
+    forceTimer,
+    watcherResolved = false,
+    resolveWatcher;
+  const watcherTails = new Map();
+  const watcherReady = new Promise((resolve) => {
+    resolveWatcher = (outcome) => {
+      if (watcherResolved) return;
+      watcherResolved = true;
+      watcherTails.clear();
+      resolve(outcome);
+    };
+  });
   const chunks = [];
   const groupAlive = () => {
     if (!child.pid) return false;
@@ -224,11 +276,13 @@ export function spawnOwned(
   const closed = new Promise((resolve) => {
     child.once('error', () => {
       fault = 'SETUP_FAILED';
+      resolveWatcher('exited');
     });
     child.once('close', (code) => {
       exited = true;
       clearTimeout(forceTimer);
       signal?.removeEventListener('abort', abort);
+      resolveWatcher('exited');
       resolve(code);
     });
   });
@@ -238,13 +292,27 @@ export function spawnOwned(
       if (size > outputLimit) {
         fault = 'INPUT_LIMIT';
         kill('SIGKILL');
-      } else if (capture && stream === child.stdout) chunks.push(bytes);
+      } else {
+        if (!watcherResolved) {
+          const combined = (watcherTails.get(stream) ?? '') + bytes.toString('utf8');
+          if (combined.includes(WATCHER_READY_MARKER)) {
+            resolveWatcher('ready');
+          } else {
+            watcherTails.set(
+              stream,
+              WATCHER_TAIL_LEN > 0 ? combined.slice(-WATCHER_TAIL_LEN) : ''
+            );
+          }
+        }
+        if (capture && stream === child.stdout) chunks.push(bytes);
+      }
     });
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
   return {
     child,
     closed,
+    watcherReady,
     get stopped() {
       return stopped;
     },
@@ -454,11 +522,13 @@ export function fixtureConfig({ port, stubPort, authDir, managementKey, clientKe
 
 // The Docker inspect document is a host-created, read-only execution input.
 // It is cross-checked here; independent acceptance still inspects it on the host.
-export function checkIsolation(inspect, runtime) {
+export function checkIsolation(inspect, runtime, expectedCandidateArch) {
   const host = inspect?.HostConfig;
+  const candidateArch = RUNTIME_TO_CANDIDATE_ARCH.get(runtime?.arch);
   insist(
     runtime.platform === 'linux' &&
-      runtime.arch === 'x64' &&
+      Boolean(candidateArch) &&
+      (expectedCandidateArch === undefined || candidateArch === expectedCandidateArch) &&
       runtime.uid > 0 &&
       runtime.nodeMajor === 24 &&
       runtime.libc &&
@@ -488,7 +558,7 @@ export function checkIsolation(inspect, runtime) {
   );
   const mounts = inspect.Mounts ?? [];
   const expected = [
-    '/input/' + createManagementManifest().candidate.assetName,
+    '/input/' + createManagementManifest(candidateArch).candidate.assetName,
     '/run/aq02-isolation.json',
     '/run/aq02-manifest.json',
     '/work',
@@ -641,6 +711,7 @@ export async function openFixture(work, spec, binary, binaryHash, signal) {
               r.json?.oauth?.['auth-dir'] === authDir &&
               same(r.json?.access?.['api-keys'], config.access['api-keys'])
           );
+        await waitForWatcherReady(child, 1500, startupSignal);
       } catch (error) {
         if (startup.signal.aborted && !signal?.aborted) throw new Fault('TIMEOUT');
         throw error;
@@ -1560,8 +1631,13 @@ export function reportExit(report, validation) {
 async function execute(options, manifest, manifestBytes) {
   // Never attempt a host fallback. The only writable mount is a newly allocated
   // private output parent, inspected on the host before this process starts.
+  const runtime = runtimeIsolation();
+  const runtimeArch = RUNTIME_TO_CANDIDATE_ARCH.get(runtime.arch);
   insist(
     process.platform === 'linux' &&
+      Boolean(runtimeArch) &&
+      manifest.candidate.arch === runtimeArch &&
+      manifest.candidate.version === 'v8.1.29' &&
       options.outputParent === '/work' &&
       options.archive === '/input/' + manifest.candidate.assetName &&
       options.manifest === '/run/aq02-manifest.json'
@@ -1569,7 +1645,7 @@ async function execute(options, manifest, manifestBytes) {
   ownedDirectory('/work');
   insist(readdirSync('/work').length === 0);
   const inspection = JSON.parse(readOwnedFile('/run/aq02-isolation.json', MiB));
-  const isolated = checkIsolation(inspection, runtimeIsolation());
+  const isolated = checkIsolation(inspection, runtime, manifest.candidate.arch);
   const identity = JSON.parse(readOwnedFile('/opt/aq02/tool-identity.json', 4096, 0));
   insist(
     /^[a-f0-9]{40}$/.test(identity.runnerCommit) &&
@@ -1624,6 +1700,8 @@ async function execute(options, manifest, manifestBytes) {
           '-I',
           '-B',
           path.join(HERE, 'prepare-cpa-v8-artifact.py'),
+          '--arch',
+          runtimeArch,
           options.archive,
           path.join(privateRoot, 'artifact'),
         ],
@@ -1642,14 +1720,17 @@ async function execute(options, manifest, manifestBytes) {
     }
     const observed = JSON.parse(helper.output());
     insist(
-      Object.keys(observed).length === 2 &&
+      Object.keys(observed).length === 3 &&
+        observed.architecture === runtimeArch &&
         observed.observedArchiveSha256 === manifest.candidate.declaredSha256 &&
+        observed.observedBinarySha256 === CANDIDATE_BINARY_SHA256[runtimeArch] &&
         /^[a-f0-9]{64}$/.test(observed.observedBinarySha256)
     );
     report.artifactObservation = {
       candidateRef: manifest.candidate.id,
       provenance: 'locally-verified',
-      ...observed,
+      observedArchiveSha256: observed.observedArchiveSha256,
+      observedBinarySha256: observed.observedBinarySha256,
     };
     report.run.setupState = 'ready';
     for (let i = 0; i < selected.length; i++) {
@@ -1815,17 +1896,19 @@ export async function runCli(argv) {
       return { exitCode: 1, summary: validation };
     const bytes = readOwnedFile(path.resolve(options.manifest));
     const manifest = JSON.parse(bytes);
+    const manifestArch = manifest?.candidate?.arch;
     insist(
-      ['r2', 'r3', 'r4', 'r5'].includes(manifest.revision) &&
+      ['amd64', 'arm64'].includes(manifestArch) &&
+        ['r2', 'r3', 'r4', 'r5'].includes(manifest.revision) &&
         same(
           manifest,
           manifest.revision === 'r5'
-            ? createExtensionManifest()
+            ? createExtensionManifest(manifestArch)
             : manifest.revision === 'r4'
-              ? createUsageStageManifest()
+              ? createUsageStageManifest(manifestArch)
               : manifest.revision === 'r3'
-                ? createExternalManifest()
-                : createManagementManifest()
+                ? createExternalManifest(manifestArch)
+                : createManagementManifest(manifestArch)
         )
     );
     if (!options.run) return { exitCode: 0, summary: validation };

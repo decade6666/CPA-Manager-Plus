@@ -14,14 +14,25 @@ import json
 import os
 import re
 import shlex
+import stat
 import struct
 import subprocess
 import sys
+import zipfile
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
 ROLES = ("slim", "full")
+PLATFORMS = ("linux/amd64", "linux/arm64")
+PLATFORM_ARCH = {
+    "linux/amd64": "amd64",
+    "linux/arm64": "arm64",
+}
+ELF_MACHINE = {
+    "linux/amd64": 62,
+    "linux/arm64": 183,
+}
 SHA = re.compile(r"^sha256:[0-9a-f]{64}$")
 BUILD_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SOURCE = "https://github.com/cpamp-hq/cpamp"
@@ -29,9 +40,12 @@ CANDIDATE_VERSION = "2.0.0-r1candidate"
 evidence_spec = importlib.util.spec_from_file_location("image_evidence", Path(__file__).with_name("image-evidence.py"))
 image_evidence = importlib.util.module_from_spec(evidence_spec)
 evidence_spec.loader.exec_module(image_evidence)
-CPA_SHA = "e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7"
+CPA_VERSION = "8.1.29"
+CPA_SHA = "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+CPA_ARM64_SHA = "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
 CPA_LICENSE_SHA = "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
-CPA_ARCHIVE_SHA = "4cd593251db85e50c820f42e6ea5cecdd05f902201d3dbdb025671d4f306a123"
+CPA_ARCHIVE_SHA = "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77"
+CPA_ARM64_ARCHIVE_SHA = "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9"
 LICENSE = "/usr/local/share/licenses/cpamp/LICENSE"
 NOTICE = "/usr/local/share/cpamp/release/third-party-inventory.txt"
 WEB_MANIFEST = "/usr/local/share/cpamp/release/fullweb-manifest.json"
@@ -86,14 +100,44 @@ STARTUP = {
     "slim": ([LAUNCHER_ENTRYPOINT], None),
     "full": ([LAUNCHER_ENTRYPOINT], None),
 }
+INDEX_TYPE = "application/vnd.oci.image.index.v1+json"
 MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 CONFIG_TYPE = "application/vnd.oci.image.config.v1+json"
 LAYER_GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
 LAYER_TAR = "application/vnd.oci.image.layer.v1.tar"
 
 
+def expected_cpa_sha(platform):
+    if platform == "linux/amd64":
+        return CPA_SHA
+    if platform == "linux/arm64":
+        return CPA_ARM64_SHA
+    raise ValueError("unsupported CPA platform: " + str(platform))
+
+
+def expected_cpa_archive_sha(platform):
+    if platform == "linux/amd64":
+        return CPA_ARCHIVE_SHA
+    if platform == "linux/arm64":
+        return CPA_ARM64_ARCHIVE_SHA
+    raise ValueError("unsupported CPA platform: " + str(platform))
+
+
 def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def sha256_file_streaming(path, chunk_size=1024 * 1024):
+    hasher = hashlib.sha256()
+    total_size = 0
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total_size += len(chunk)
+    return "sha256:" + hasher.hexdigest(), total_size
 
 
 def require(condition, message):
@@ -108,7 +152,13 @@ def json_object(data, label):
 
 
 def read_member(archive, name, limit=MAX_BLOB):
-    item = archive.getmember(name)
+    try:
+        item = archive.getmember(name)
+    except KeyError:
+        if not name.startswith("./"):
+            item = archive.getmember("./" + name)
+        else:
+            raise
     require(item.isfile() and item.size <= limit, "invalid archive member " + name)
     return archive.extractfile(item).read()
 
@@ -118,7 +168,6 @@ def read_blob(archive, identifier):
     data = read_member(archive, "blobs/sha256/" + identifier[7:])
     require(digest(data) == identifier, "OCI blob digest mismatch: " + identifier)
     return data
-
 
 
 def read_descriptor(archive, descriptor, allowed_types):
@@ -153,13 +202,15 @@ def canonical_path(value):
     return "/" + "/".join(parts)
 
 
-def check_amd64_elf(data, name):
-    # Only the linux/amd64 ELF64 format required by R1-1; no generic ELF parser.
+def check_elf(data, name, platform="linux/amd64"):
+    # Only the linux/amd64 and linux/arm64 ELF64 formats required by R1-1; no generic ELF parser.
+    require(platform in ELF_MACHINE, "unsupported ELF platform: " + str(platform))
+    expected_machine = ELF_MACHINE[platform]
     require(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01",
             "invalid ELF64 header: " + name)
     elf_type, machine, version = struct.unpack_from("<HHI", data, 16)
-    require(elf_type in (2, 3) and machine == 62 and version == 1,
-            "binary is not linux/amd64 ELF: " + name)
+    require(elf_type in (2, 3) and machine == expected_machine and version == 1,
+            f"binary is not {platform} ELF: " + name)
     entry, phoff = struct.unpack_from("<QQ", data, 24)
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     require(phnum > 0 and phnum <= 256 and phentsize >= 56 and
@@ -179,6 +230,242 @@ def check_amd64_elf(data, name):
     require(executable_load, "ELF has no executable entry segment: " + name)
 
 
+def check_amd64_elf(data, name):
+    check_elf(data, name, "linux/amd64")
+
+
+MACHO_CPUTYPE = {
+    "darwin/amd64": 0x01000007,  # CPU_TYPE_X86_64
+    "darwin/arm64": 0x0100000C,  # CPU_TYPE_ARM64
+}
+
+
+def check_macho(data, name, platform="darwin/arm64"):
+    require(platform in MACHO_CPUTYPE, "unsupported Mach-O platform: " + str(platform))
+    require(len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe",
+            "invalid Mach-O 64-bit header: " + name)
+    magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = (
+        struct.unpack_from("<IIIIIIII", data, 0)
+    )
+    require(magic == 0xFEEDFACF and cputype == MACHO_CPUTYPE[platform] and filetype == 2,
+            f"binary is not {platform} Mach-O executable: " + name)
+    require(ncmds > 0 and 32 + sizeofcmds <= len(data),
+            "invalid Mach-O load commands: " + name)
+
+
+PE_MACHINE = {
+    "windows/amd64": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    "windows/arm64": 0xAA64,  # IMAGE_FILE_MACHINE_ARM64
+}
+
+
+def check_pe(data, name, platform="windows/amd64"):
+    require(platform in PE_MACHINE, "unsupported PE platform: " + str(platform))
+    require(len(data) >= 64 and data[:2] == b"MZ", "invalid PE DOS header: " + name)
+    (pe_offset,) = struct.unpack_from("<I", data, 0x3C)
+    require(pe_offset + 26 <= len(data) and data[pe_offset:pe_offset + 4] == b"PE\x00\x00",
+            "invalid PE signature: " + name)
+    (machine,) = struct.unpack_from("<H", data, pe_offset + 4)
+    require(machine == PE_MACHINE[platform], f"binary is not {platform} PE executable: " + name)
+    (opt_magic,) = struct.unpack_from("<H", data, pe_offset + 24)
+    require(opt_magic == 0x20B, "binary is not PE32+ (64-bit) executable: " + name)
+
+
+def check_binary_format(data, name, platform):
+    if platform in ELF_MACHINE:
+        check_elf(data, name, platform)
+    elif platform in MACHO_CPUTYPE:
+        check_macho(data, name, platform)
+    elif platform in PE_MACHINE:
+        check_pe(data, name, platform)
+    else:
+        raise ValueError("unsupported binary platform: " + str(platform))
+
+
+NATIVE_BINARIES = (
+    "cpamp",
+    "cpamp-ingress",
+    "cpamp-runtime-supervisor",
+    "cpamp-launcher",
+    "cli-proxy-api",
+)
+
+
+def _normalize_archive_member_path(raw_name):
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("empty archive member path")
+    if raw_name.startswith("/") or raw_name.startswith("\\") or "\\" in raw_name:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if len(raw_name) >= 2 and raw_name[0].isalpha() and raw_name[1] == ":":
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if ".." in raw_name.split("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    rel = raw_name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel == "." or rel.startswith("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    windows_reserved = {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+    for seg in parts:
+        if ":" in seg or seg.endswith(".") or seg.endswith(" "):
+            raise ValueError("unsafe Windows archive member segment: " + raw_name)
+        stem = seg.split(".", 1)[0].lower()
+        if stem in windows_reserved:
+            raise ValueError("reserved Windows device name in archive path: " + raw_name)
+    return "/".join(parts)
+
+def _read_native_archive_entries(archive_path, archive_format):
+    entries = {}
+    seen_ci = set()
+    dir_paths_ci = set()
+    file_paths_ci = set()
+
+    def _record_dir(rel):
+        parts = rel.split("/")
+        for idx in range(1, len(parts) + 1):
+            prefix_ci = "/".join(parts[:idx]).lower()
+            if prefix_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(prefix_ci)
+
+    def _record_file(rel):
+        if rel in entries:
+            raise ValueError("duplicate archive member path: " + rel)
+        lower = rel.lower()
+        if lower in seen_ci:
+            raise ValueError("case-insensitive duplicate archive member path: " + rel)
+        if lower in dir_paths_ci:
+            raise ValueError("archive file/directory path conflict: " + rel)
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            anc_ci = "/".join(parts[:idx]).lower()
+            if anc_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(anc_ci)
+        seen_ci.add(lower)
+        file_paths_ci.add(lower)
+
+    if archive_format == "tar.gz":
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    if member.name not in (".", "./"):
+                        _record_dir(_normalize_archive_member_path(member.name.rstrip("/")))
+                    continue
+                if not member.isreg():
+                    raise ValueError("unsupported non-regular archive member: " + member.name)
+                rel = _normalize_archive_member_path(member.name)
+                _record_file(rel)
+                extracted = tf.extractfile(member)
+                require(extracted is not None, "unreadable archive member: " + member.name)
+                entries[rel] = extracted.read()
+    elif archive_format == "zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                    raise ValueError("unsupported symlink archive member: " + info.filename)
+                if info.is_dir():
+                    if info.filename not in (".", "./"):
+                        _record_dir(_normalize_archive_member_path(info.filename.rstrip("/")))
+                    continue
+                rel = _normalize_archive_member_path(info.filename)
+                _record_file(rel)
+                entries[rel] = zf.read(info)
+    else:
+        raise ValueError("unsupported native archive format: " + str(archive_format))
+    if entries:
+        top_dirs = {PurePosixPath(k).parts[0] for k in entries if len(PurePosixPath(k).parts) > 1}
+        has_root_files = any(len(PurePosixPath(k).parts) == 1 for k in entries)
+        if not has_root_files and len(top_dirs) == 1:
+            prefix = next(iter(top_dirs)) + "/"
+            entries = {k[len(prefix):]: v for k, v in entries.items()}
+    return entries
+
+
+def verify_native_archive(archive_path, platform, pins_file=None, root_license=None, expected_source=None):
+    pins_path = Path(pins_file) if pins_file is not None else (Path(__file__).resolve().parent / "cpa-v8-pins.json")
+    pins = json_object(pins_path.read_bytes(), "CPA v8 pins")
+    platforms = pins.get("platforms")
+    require(isinstance(platforms, dict) and platform in platforms,
+            "unsupported native archive platform: " + str(platform))
+    pin = platforms[platform]
+    archive_format = pin.get("archiveFormat")
+    entries = _read_native_archive_entries(Path(archive_path), archive_format)
+    is_windows = platform.startswith("windows/")
+    ext = ".exe" if is_windows else ""
+    for binary in NATIVE_BINARIES:
+        rel = f"bin/{binary}{ext}"
+        require(rel in entries, "missing native binary: " + rel)
+        check_binary_format(entries[rel], rel, platform)
+    cpa_rel = f"bin/{pin['executableName']}"
+    cpa_sha = hashlib.sha256(entries[cpa_rel]).hexdigest()
+    require(cpa_sha == pin["executableSha256"],
+            f"CPA binary sha256 mismatch for {platform}: expected {pin['executableSha256']}, got {cpa_sha}")
+    artifact_rel = "share/cpamp/runtime/cpa-artifact.json"
+    require(artifact_rel in entries, "missing " + artifact_rel)
+    artifact = json_object(entries[artifact_rel], artifact_rel)
+    require(
+        artifact.get("schemaVersion") == 1
+        and artifact.get("engine") == pins.get("engine")
+        and artifact.get("version") == pins.get("version")
+        and artifact.get("artifactId") == "sha256:" + pin["executableSha256"],
+        "cpa-artifact.json does not match CPA v8 pin for " + platform,
+    )
+    # CPAMP's own MIT license is always checked against the repository LICENSE;
+    # the CPA component license below is independently checked against its pin
+    # (Windows uses CRLF, so neither hash can substitute for the other).
+    if root_license is None:
+        root_license = (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes()
+    expected_cpamp_sha = hashlib.sha256(root_license).hexdigest()
+    for cpamp_license_rel in ("LICENSE", "share/licenses/cpamp/LICENSE"):
+        require(cpamp_license_rel in entries, "missing " + cpamp_license_rel)
+        cpamp_license_sha = hashlib.sha256(entries[cpamp_license_rel]).hexdigest()
+        require(cpamp_license_sha == expected_cpamp_sha,
+                f"CPAMP LICENSE sha256 mismatch at {cpamp_license_rel} for {platform}: expected {expected_cpamp_sha}, got {cpamp_license_sha}")
+    license_rel = "share/licenses/cli-proxy-api/LICENSE"
+    require(license_rel in entries, "missing " + license_rel)
+    license_sha = hashlib.sha256(entries[license_rel]).hexdigest()
+    require(license_sha == pin["licenseSha256"],
+            f"CPA LICENSE sha256 mismatch for {platform}: expected {pin['licenseSha256']}, got {license_sha}")
+    cpamp_license_sha_matches_cpa = expected_cpamp_sha == pin["licenseSha256"]
+    require(not cpamp_license_sha_matches_cpa,
+            f"CPAMP and CPA LICENSE pins must remain independent for {platform}")
+    inventory_rel = "share/cpamp/release/third-party-inventory.txt"
+    source_inventory_rel = "share/cpamp/release/source-dependency-inventory.json"
+    require(inventory_rel in entries, "missing " + inventory_rel)
+    require(source_inventory_rel in entries, "missing " + source_inventory_rel)
+    inventory = json_object(entries[inventory_rel], inventory_rel)
+    # The shipped source ledger must be byte-identical to the checked source
+    # ledger; a stale or stripped copy in the archive is never release evidence.
+    if expected_source is None:
+        expected_source = (Path(__file__).resolve().parents[2] /
+                           "bin/release/embedded-third-party-inventory.txt").read_bytes()
+
+    def read_native_file(rel):
+        require(rel in entries, "missing native archive file: " + rel)
+        return entries[rel]
+
+    image_evidence.validate_inventory(inventory, "native", read_native_file,
+                                      expected_source=expected_source)
+    control_rel = "cpampctl.ps1" if is_windows else "cpampctl"
+    require(control_rel in entries and len(entries[control_rel]) > 0,
+            "missing native control script: " + control_rel)
+    return {
+        "platform": platform,
+        "archive": str(archive_path),
+        "cpaVersion": pins["version"],
+        "cpaExecutableSha256": cpa_sha,
+        "cpampLicenseSha256": cpamp_license_sha,
+        "cpaLicenseSha256": license_sha,
+        "controlScript": control_rel,
+    }
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 
 
@@ -245,9 +532,11 @@ def check_startup_config(config, role):
                 "final image Entrypoint/Cmd mismatch: " + role)
 
 
-def check_go_binary(data, role, source_sha, expected_version=CANDIDATE_VERSION):
+def check_go_binary(data, role, source_sha, expected_version=CANDIDATE_VERSION, platform="linux/amd64"):
     # 'go version -m' reads compiled Go buildinfo without running the candidate.
     # The module/path are derived from the ELF, not OCI labels or file names.
+    require(platform in PLATFORM_ARCH, "unsupported Go platform: " + str(platform))
+    expected_arch = PLATFORM_ARCH[platform]
     with tempfile.TemporaryDirectory(prefix="cpamp-r1-go-meta-") as directory:
         file = Path(directory) / "candidate"
         file.write_bytes(data)
@@ -272,32 +561,31 @@ def check_go_binary(data, role, source_sha, expected_version=CANDIDATE_VERSION):
     require(parsed.get("mod") == module and
             parsed.get("path") == module + "/" + command,
             "Go compiled module/entrypoint mismatch: " + role)
-    require(options.get("GOOS") == "linux" and options.get("GOARCH") == "amd64" and
+    require(options.get("GOOS") == "linux" and options.get("GOARCH") == expected_arch and
             options.get("CGO_ENABLED") == "0",
-            "Go compiled target mismatch: " + role)
+            f"Go compiled target mismatch: {role} ({platform})")
     if role == "manager":
         check_manager_linker_identity(options.get("-ldflags", ""), module, source_sha,
                                       expected_version=expected_version)
     return {"module": module, "entrypoint": parsed["path"],
-            "goTarget": "linux/amd64",
+            "goTarget": platform,
             "managerCompiledSourceClaim": source_sha if role == "manager" else None}
 
-def check_go_binaries(files, source_sha, expected_version=CANDIDATE_VERSION):
+def check_go_binaries(files, source_sha, expected_version=CANDIDATE_VERSION, platform="linux/amd64"):
     expected_version = validate_expected_version(expected_version)
     components = {
         component: check_go_binary(files[path], component, source_sha,
-                                   expected_version=expected_version)
+                                   expected_version=expected_version, platform=platform)
         for component, path in GO_BINARIES.items()
     }
     manager_identity = components["manager"]
     return {
         "module": manager_identity["module"],
         "entrypoint": manager_identity["entrypoint"],
-        "goTarget": "linux/amd64",
+        "goTarget": platform,
         "managerCompiledSourceClaim": manager_identity["managerCompiledSourceClaim"],
         "components": components,
     }
-
 
 verify_go_build_identity = check_go_binaries
 
@@ -342,141 +630,202 @@ def final_files(archive, layers, diff_ids, wanted, forbidden=()):
     require(set(wanted) <= set(result), "missing packaged files: " +
             ", ".join(sorted(set(wanted) - set(result))))
     return result, permissions
+def read_multiarch_index(archive):
+    layout = json_object(read_member(archive, "oci-layout", 4096), "oci-layout")
+    require(layout.get("imageLayoutVersion") == "1.0.0", "not an OCI layout")
+    raw_index = read_member(archive, "index.json", 1024 * 1024)
+    index = json_object(raw_index, "index")
+    require(index.get("schemaVersion") == 2, "invalid OCI index schema")
+    top_descriptors = index.get("manifests")
+    require(isinstance(top_descriptors, list) and len(top_descriptors) == 1,
+            "candidate must contain exactly one top-level multi-arch OCI image index descriptor")
+    index_descriptor = top_descriptors[0]
+    raw_image_index = read_descriptor(archive, index_descriptor, (INDEX_TYPE,))
+    image_index_digest = index_descriptor["digest"]
+    image_index = json_object(raw_image_index, "OCI image index")
+    require(image_index.get("schemaVersion") == 2 and
+            image_index.get("mediaType", INDEX_TYPE) == INDEX_TYPE,
+            "invalid multi-arch OCI image index schema or mediaType")
+    platform_descriptors = image_index.get("manifests")
+    require(isinstance(platform_descriptors, list), "missing platform manifests in OCI image index")
+    # Multi-arch R1-1 exports exactly linux/amd64 and linux/arm64 without provenance side manifests.
+    require(len(platform_descriptors) == len(PLATFORMS),
+            "candidate must contain exactly linux/amd64 and linux/arm64 manifests")
+    by_platform = {}
+    for desc in platform_descriptors:
+        require(type(desc) is dict, "missing platform descriptor in OCI image index")
+        plat_obj = desc.get("platform")
+        require(type(plat_obj) is dict, "missing platform object in OCI image index descriptor")
+        os_name = plat_obj.get("os")
+        arch_name = plat_obj.get("architecture")
+        variant = plat_obj.get("variant")
+        plat_key = f"{os_name}/{arch_name}"
+        require(plat_key in PLATFORM_ARCH, "unsupported platform in OCI image index: " + plat_key)
+        if arch_name == "arm64":
+            require(variant in (None, "v8"), "unexpected arm64 platform variant: " + str(variant))
+        else:
+            require(variant is None, "unexpected platform variant: " + str(variant))
+        require(plat_key not in by_platform, "duplicate platform manifest in OCI image index: " + plat_key)
+        by_platform[plat_key] = desc
+    require(set(by_platform) == set(PLATFORMS),
+            "candidate must contain both linux/amd64 and linux/arm64 manifests")
+    require(len({d.get("digest") for d in by_platform.values()}) == len(PLATFORMS),
+            "platform manifests in OCI image index must have distinct digests")
+    return raw_index, image_index_digest, by_platform
+
+
 def inspect(path, role, source_sha, event, root_license, seed, expected_version=CANDIDATE_VERSION):
     expected_version = validate_expected_version(expected_version)
     require(path.is_file(), "missing OCI archive: " + str(path))
+    cpa_bundled = role == "full"
     with tarfile.open(path, mode="r:*") as archive:
-        layout = json_object(read_member(archive, "oci-layout", 4096), "oci-layout")
-        require(layout.get("imageLayoutVersion") == "1.0.0", "not an OCI layout")
-        raw_index = read_member(archive, "index.json", 1024 * 1024)
-        index = json_object(raw_index, "index")
-        require(index.get("schemaVersion") == 2, "invalid OCI index schema")
-        descriptors = index.get("manifests")
-        require(isinstance(descriptors, list), "missing OCI index descriptors")
-        matches = [m for m in descriptors if type(m) is dict and
-                   type(m.get("platform")) is dict and
-                   m["platform"].get("os") == "linux" and
-                   m["platform"].get("architecture") == "amd64"]
-        # R1-1 exports one platform without provenance side manifests.
-        require(len(matches) == 1 and len(descriptors) == 1,
-                "candidate must contain exactly one linux/amd64 manifest")
-        descriptor = matches[0]
-        manifest_id = descriptor.get("digest")
-        manifest = json_object(read_descriptor(archive, descriptor, (MANIFEST_TYPE,)), "manifest")
-        require(manifest.get("schemaVersion") == 2 and
-                manifest.get("mediaType", MANIFEST_TYPE) == MANIFEST_TYPE,
-                "invalid OCI manifest schema or mediaType")
-        config_descriptor = manifest.get("config")
-        config = json_object(read_descriptor(archive, config_descriptor, (CONFIG_TYPE,)), "config")
-        config_id = config_descriptor["digest"]
-        require(config.get("os") == "linux" and config.get("architecture") == "amd64",
-                "image config architecture mismatch")
-        check_startup_config(config, role)
-        layers = manifest.get("layers")
-        require(isinstance(layers, list) and len(layers) > 0, "missing image layers")
-        rootfs = config.get("rootfs")
-        require(type(rootfs) is dict and rootfs.get("type") == "layers" and
-                isinstance(rootfs.get("diff_ids"), list) and
-                len(rootfs["diff_ids"]) == len(layers) and
-                all(isinstance(d, str) and SHA.fullmatch(d) for d in rootfs["diff_ids"]),
-                "OCI config rootfs.diff_ids missing or invalid")
-        labels = (config.get("config") or {}).get("Labels") or {}
-        require(labels.get("org.opencontainers.image.revision") == source_sha,
-                "source identity label mismatch")
-        require(labels.get("org.opencontainers.image.source") == SOURCE,
-                "source repository mismatch")
-        require(labels.get("org.opencontainers.image.version") == expected_version,
-                "candidate version identity mismatch")
-        require(labels.get("io.cpamp.candidate.event") == event and
-                labels.get("io.cpamp.candidate.role") == role,
-                "candidate build event or role mismatch")
-        files, modes = final_files(archive, layers, rootfs["diff_ids"], WANTED[role], FORBIDDEN[role])
-        require(files[LICENSE] == root_license, "CPAMP LICENSE differs from source")
-        inventory = json_object(files[NOTICE], "third-party inventory")
-        provenance = json_object(files[image_evidence.PROVENANCE], "component provenance")
-        cpa_bundled = role == "full"
-        require(provenance.get("role") == "cpamp",
-                "component provenance role mismatch: " + role)
-        require(provenance.get("cpaBundled", True) is cpa_bundled,
-                "component provenance cpaBundled mismatch: " + role)
-        image_evidence.validate_inventory(
-            inventory, "cpamp", files.__getitem__, cpa_bundled=cpa_bundled
-        )
-        image_evidence.validate_provenance(
-            provenance, "cpamp", expected_version, source_sha, files.__getitem__,
-            cpa_bundled=cpa_bundled,
-        )
-        require(provenance["platform"] == "linux/amd64", "provenance platform mismatch")
-        for path_ in WANTED[role]:
-            if path_.startswith("/usr/local/bin/"):
-                require(modes[path_] & 0o111 and not modes[path_] & 0o6000,
-                        "final image file is not safely executable: " + path_)
-                check_amd64_elf(files[path_], path_)
-        compiled_identity = check_go_binaries(files, source_sha, expected_version=expected_version)
-        if cpa_bundled:
-            require(hashlib.sha256(files["/usr/local/bin/cli-proxy-api"]).hexdigest() == CPA_SHA,
-                    "official CPA v8.0.55 executable hash mismatch")
-            require(hashlib.sha256(files["/usr/local/share/licenses/cli-proxy-api/LICENSE"]).hexdigest()
-                    == CPA_LICENSE_SHA, "official CPA license mismatch")
-        manifest_file = json_object(files["/usr/local/share/cpamp/runtime/cpa-artifact.json"],
-                                    "CPA artifact")
-        if cpa_bundled:
+        raw_index, image_index_digest, by_platform = read_multiarch_index(archive)
+        platform_records = {}
+        fullweb_summary = None
+        api_summary = None
+        for plat in PLATFORMS:
+            arch = PLATFORM_ARCH[plat]
+            descriptor = by_platform[plat]
+            manifest_id = descriptor.get("digest")
+            manifest = json_object(read_descriptor(archive, descriptor, (MANIFEST_TYPE,)), "manifest")
+            require(manifest.get("schemaVersion") == 2 and
+                    manifest.get("mediaType", MANIFEST_TYPE) == MANIFEST_TYPE,
+                    "invalid OCI manifest schema or mediaType")
+            config_descriptor = manifest.get("config")
+            config = json_object(read_descriptor(archive, config_descriptor, (CONFIG_TYPE,)), "config")
+            config_id = config_descriptor["digest"]
+            require(config.get("os") == "linux" and config.get("architecture") == arch,
+                    f"image config architecture mismatch for {plat}")
+            check_startup_config(config, role)
+            layers = manifest.get("layers")
+            require(isinstance(layers, list) and len(layers) > 0, "missing image layers")
+            rootfs = config.get("rootfs")
+            require(type(rootfs) is dict and rootfs.get("type") == "layers" and
+                    isinstance(rootfs.get("diff_ids"), list) and
+                    len(rootfs["diff_ids"]) == len(layers) and
+                    all(isinstance(d, str) and SHA.fullmatch(d) for d in rootfs["diff_ids"]),
+                    "OCI config rootfs.diff_ids missing or invalid")
+            labels = (config.get("config") or {}).get("Labels") or {}
+            require(labels.get("org.opencontainers.image.revision") == source_sha,
+                    "source identity label mismatch")
+            require(labels.get("org.opencontainers.image.source") == SOURCE,
+                    "source repository mismatch")
+            require(labels.get("org.opencontainers.image.version") == expected_version,
+                    "candidate version identity mismatch")
+            require(labels.get("io.cpamp.candidate.event") == event and
+                    labels.get("io.cpamp.candidate.role") == role,
+                    "candidate build event or role mismatch")
+            files, modes = final_files(archive, layers, rootfs["diff_ids"], WANTED[role], FORBIDDEN[role])
+            require(files[LICENSE] == root_license, "CPAMP LICENSE differs from source")
+            inventory = json_object(files[NOTICE], "third-party inventory")
+            provenance = json_object(files[image_evidence.PROVENANCE], "component provenance")
+            require(provenance.get("role") == "cpamp",
+                    "component provenance role mismatch: " + role)
+            require(provenance.get("cpaBundled", True) is cpa_bundled,
+                    "component provenance cpaBundled mismatch: " + role)
+            image_evidence.validate_inventory(
+                inventory, "cpamp", files.__getitem__, cpa_bundled=cpa_bundled
+            )
+            image_evidence.validate_provenance(
+                provenance, "cpamp", expected_version, source_sha, files.__getitem__,
+                cpa_bundled=cpa_bundled,
+            )
+            require(provenance["platform"] == plat, f"provenance platform mismatch for {plat}")
+            for path_ in WANTED[role]:
+                if path_.startswith("/usr/local/bin/"):
+                    require(modes[path_] & 0o111 and not modes[path_] & 0o6000,
+                            "final image file is not safely executable: " + path_)
+                    check_elf(files[path_], path_, platform=plat)
+            compiled_identity = check_go_binaries(files, source_sha, expected_version=expected_version,
+                                                  platform=plat)
+            plat_cpa_sha = expected_cpa_sha(plat)
+            if cpa_bundled:
+                require(hashlib.sha256(files["/usr/local/bin/cli-proxy-api"]).hexdigest() == plat_cpa_sha,
+                        f"official CPA v{CPA_VERSION} executable hash mismatch for {plat}")
+                require(hashlib.sha256(files["/usr/local/share/licenses/cli-proxy-api/LICENSE"]).hexdigest()
+                        == CPA_LICENSE_SHA, "official CPA license mismatch")
+            manifest_file = json_object(files["/usr/local/share/cpamp/runtime/cpa-artifact.json"],
+                                        "CPA artifact")
             require(manifest_file == {"schemaVersion": 1, "engine": "cpa",
-                                     "version": "8.0.55", "artifactId": "sha256:" + CPA_SHA},
-                    "CPA artifact identity mismatch")
-        else:
-            require(manifest_file.get("schemaVersion") == 1 and
-                    manifest_file.get("engine") == "cpa" and
-                    manifest_file.get("version") == "8.0.55" and
-                    isinstance(manifest_file.get("artifactId"), str) and
-                    SHA.fullmatch(manifest_file["artifactId"]) is not None,
-                    "CPA artifact identity mismatch")
-        require(files["/usr/local/share/cpamp/runtime/config.seed.yaml"] == seed,
-                "official v8 default seed mismatch")
-        api_contract = json_object(files[API_CONTRACT], "Public API transport contract")
-        require(api_contract.get("schemaVersion") == 1 and
-                api_contract.get("qualification") == API_CONTRACT_QUALIFICATION and
-                api_contract.get("apiSuffix") == "/api/v2" and
-                api_contract.get("expectedPath") == "/phase4-test/api/v2/technical",
-                "unqualified or mismatched Web/API transport contract")
-        fullweb = json_object(files[WEB_MANIFEST], "Full Web file-set manifest")
-        require(fullweb.get("schemaVersion") == 1 and
-                isinstance(fullweb.get("files"), list) and len(fullweb["files"]) > 0,
-                "missing complete Full Web evidence")
-        names = [item.get("path") for item in fullweb["files"] if isinstance(item, dict)]
-        require(len(names) == len(fullweb["files"]) and len(set(names)) == len(names) and
-                any(n == "index.html" for n in names) and
-                all(isinstance(item.get("sha256"), str) and SHA.fullmatch(item["sha256"])
-                    for item in fullweb["files"]),
-                "invalid Full Web file-set evidence")
-        index_html = next(item["sha256"] for item in fullweb["files"]
-                          if item["path"] == "index.html")
-        extra = {
-            "cpaBundled": cpa_bundled,
-            "fullWebSummary": {
+                                      "version": CPA_VERSION, "artifactId": "sha256:" + plat_cpa_sha},
+                    f"CPA artifact identity mismatch for {plat}")
+            require(files["/usr/local/share/cpamp/runtime/config.seed.yaml"] == seed,
+                    "official v8 default seed mismatch")
+            api_contract = json_object(files[API_CONTRACT], "Public API transport contract")
+            require(api_contract.get("schemaVersion") == 1 and
+                    api_contract.get("qualification") == API_CONTRACT_QUALIFICATION and
+                    api_contract.get("apiSuffix") == "/api/v2" and
+                    api_contract.get("expectedPath") == "/phase4-test/api/v2/technical",
+                    "unqualified or mismatched Web/API transport contract")
+            fullweb = json_object(files[WEB_MANIFEST], "Full Web file-set manifest")
+            require(fullweb.get("schemaVersion") == 1 and
+                    isinstance(fullweb.get("files"), list) and len(fullweb["files"]) > 0,
+                    "missing complete Full Web evidence")
+            names = [item.get("path") for item in fullweb["files"] if isinstance(item, dict)]
+            require(len(names) == len(fullweb["files"]) and len(set(names)) == len(names) and
+                    any(n == "index.html" for n in names) and
+                    all(isinstance(item.get("sha256"), str) and SHA.fullmatch(item["sha256"])
+                        for item in fullweb["files"]),
+                    "invalid Full Web file-set evidence")
+            index_html = next(item["sha256"] for item in fullweb["files"]
+                              if item["path"] == "index.html")
+            plat_fullweb = {
                 "manifestSHA256": digest(files[WEB_MANIFEST]),
                 "indexHtmlSHA256": index_html,
                 "assetCount": len(fullweb["files"]),
-            },
-            "apiTransportContract": {
+            }
+            plat_api = {
                 "sha256": digest(files[API_CONTRACT]),
                 "contractId": api_contract.get("contractId"),
                 "qualification": api_contract["qualification"],
                 "apiSuffix": api_contract["apiSuffix"],
                 "expectedPath": api_contract["expectedPath"],
-            },
-        }
+            }
+            if fullweb_summary is None:
+                fullweb_summary = plat_fullweb
+            else:
+                require(fullweb_summary == plat_fullweb,
+                        f"Full Web summary differs across platforms in {role}")
+            if api_summary is None:
+                api_summary = plat_api
+            else:
+                require(api_summary == plat_api,
+                        f"API transport contract differs across platforms in {role}")
+            platform_records[plat] = {
+                "platform": plat,
+                "manifestDigest": manifest_id,
+                "imageConfigDigest": config_id,
+                "goBinaryIdentity": compiled_identity,
+                "licenseCoverage": inventory["licenseCoverage"],
+                "packagedFiles": {key: digest(value) for key, value in sorted(files.items())},
+            }
+        require(len({platform_records[p]["manifestDigest"] for p in PLATFORMS}) == len(PLATFORMS),
+                f"distinct platform manifests required across architectures in {role}")
+        require(len({platform_records[p]["imageConfigDigest"] for p in PLATFORMS}) == len(PLATFORMS),
+                f"distinct platform configs required across architectures in {role}")
+        for arch_independent in (
+            WEB_MANIFEST,
+            API_CONTRACT,
+            "/usr/local/share/cpamp/runtime/config.seed.yaml",
+            LICENSE,
+            image_evidence.SOURCE_INVENTORY,
+        ):
+            require(
+                platform_records["linux/amd64"]["packagedFiles"][arch_independent] ==
+                platform_records["linux/arm64"]["packagedFiles"][arch_independent],
+                f"arch-independent file digest differs across platforms in {role}: {arch_independent}",
+            )
+        archive_sha, archive_size = sha256_file_streaming(path)
         return {
             "archive": path.name,
-            "archiveSHA256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+            "archiveSHA256": archive_sha,
+            "archiveSize": archive_size,
             "ociLayoutIndexDigest": digest(raw_index),
-            "platformManifestDigest": manifest_id,
-            "imageConfigDigest": config_id,
-            "platform": "linux/amd64",
-            "goBinaryIdentity": compiled_identity,
-            "licenseCoverage": inventory["licenseCoverage"],
-            "packagedFiles": {key: digest(value) for key, value in sorted(files.items())},
-            **extra,
+            "manifestDigest": image_index_digest,
+            "platforms": platform_records,
+            "cpaBundled": cpa_bundled,
+            "fullWebSummary": fullweb_summary,
+            "apiTransportContract": api_summary,
         }
 
 verify_archive = inspect
@@ -494,39 +843,63 @@ def verify(paths, source_sha, event, root, expected_version=CANDIDATE_VERSION):
                             license_bytes, seed, expected_version=expected_version)
               for role in ROLES}
     for role in ROLES:
-        require(result[role]["packagedFiles"][image_evidence.SOURCE_INVENTORY] == digest(inventory_bytes),
-                "final image source dependency inventory differs from checked source: " + role)
-        require(result[role]["packagedFiles"][API_CONTRACT] == digest(api_contract_bytes),
-                "final image public API transport contract differs from checked source: " + role)
-    for shared_path in (
-        *GO_BINARIES.values(),
-        WEB_MANIFEST,
-        API_CONTRACT,
-        "/usr/local/share/cpamp/runtime/cpa-artifact.json",
-        "/usr/local/share/cpamp/runtime/config.seed.yaml",
-        LICENSE,
-        image_evidence.SOURCE_INVENTORY,
-    ):
-        require(result["slim"]["packagedFiles"][shared_path] == result["full"]["packagedFiles"][shared_path],
-                "shared packaged file digest differs between slim and full: " + shared_path)
-    require(len({result[role]["platformManifestDigest"] for role in ROLES}) == len(ROLES),
-            "distinct image manifests required for slim and full")
+        for plat in PLATFORMS:
+            plat_files = result[role]["platforms"][plat]["packagedFiles"]
+            require(plat_files[image_evidence.SOURCE_INVENTORY] == digest(inventory_bytes),
+                    f"final image source dependency inventory differs from checked source: {role} ({plat})")
+            require(plat_files[API_CONTRACT] == digest(api_contract_bytes),
+                    f"final image public API transport contract differs from checked source: {role} ({plat})")
+    for plat in PLATFORMS:
+        slim_files = result["slim"]["platforms"][plat]["packagedFiles"]
+        full_files = result["full"]["platforms"][plat]["packagedFiles"]
+        for shared_path in (
+            *GO_BINARIES.values(),
+            WEB_MANIFEST,
+            API_CONTRACT,
+            "/usr/local/share/cpamp/runtime/cpa-artifact.json",
+            "/usr/local/share/cpamp/runtime/config.seed.yaml",
+            LICENSE,
+            image_evidence.SOURCE_INVENTORY,
+        ):
+            require(slim_files[shared_path] == full_files[shared_path],
+                    f"shared packaged file digest differs between slim and full ({plat}): {shared_path}")
+        require(
+            result["slim"]["platforms"][plat]["manifestDigest"] !=
+            result["full"]["platforms"][plat]["manifestDigest"],
+            f"distinct image manifests required for slim and full ({plat})",
+        )
+        require(
+            result["slim"]["platforms"][plat]["imageConfigDigest"] !=
+            result["full"]["platforms"][plat]["imageConfigDigest"],
+            f"distinct image configs required for slim and full ({plat})",
+        )
+    require(len({result[role]["manifestDigest"] for role in ROLES}) == len(ROLES),
+            "distinct multi-arch image index digests required for slim and full")
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "status": "STRUCTURAL_CANDIDATE_EVIDENCE_ONLY_NOT_RELEASE_QUALIFIED",
         "sourceCommitClaim": source_sha,
         "candidateBuildEventClaim": event,
         "candidateVersionClaim": expected_version,
-        "platform": "linux/amd64",
+        "platforms": list(PLATFORMS),
         "images": result,
-        "licenseCoverage": {role: result[role]["licenseCoverage"] for role in ROLES},
+        "licenseCoverage": {
+            role: {plat: result[role]["platforms"][plat]["licenseCoverage"] for plat in PLATFORMS}
+            for role in ROLES
+        },
         "licenseCoveragePolicy": {
             "originalTextsFailClosed": "Go modules and standard library, Web dependency closure, Debian base packages",
             "alpineBasePackages": image_evidence.ALPINE_POLICY,
         },
         "officialCPA": {
-            "version": "8.0.55", "dockerBuildPinArchiveSHA256": CPA_ARCHIVE_SHA,
-            "verifiedFinalImageExecutableSHA256": CPA_SHA,
+            "version": CPA_VERSION,
+            "platforms": {
+                plat: {
+                    "dockerBuildPinArchiveSHA256": expected_cpa_archive_sha(plat),
+                    "verifiedFinalImageExecutableSHA256": expected_cpa_sha(plat),
+                }
+                for plat in PLATFORMS
+            },
         },
         "notVerified": [
             "trusted production producer identity or independent registry readback",
@@ -536,7 +909,6 @@ def verify(paths, source_sha, event, root, expected_version=CANDIDATE_VERSION):
             "production release, beta, mutable aliases or channels",
         ],
     }
-
 
 verify_candidate = verify
 
@@ -587,143 +959,145 @@ def verify_archive_anchor(path, role, evidence, pairing, source_commit, expected
     expected_version = validate_expected_version(expected_version)
     require(path.is_file(), "missing OCI archive: " + str(path))
     ev_img = evidence["images"][role]
-    actual_archive_sha = digest(path.read_bytes())
+    pair_img = pairing["images"][role]
+    actual_archive_sha, actual_archive_size = sha256_file_streaming(path)
     require(actual_archive_sha == ev_img["archiveSHA256"],
             "OCI archive SHA256 mismatch against evidence: " + role)
+    if "archiveSize" in ev_img:
+        require(type(ev_img["archiveSize"]) is int and ev_img["archiveSize"] > 0 and actual_archive_size == ev_img["archiveSize"],
+                "OCI archive size mismatch against evidence: " + role)
+    cpa_bundled = role == "full"
     with tarfile.open(path, mode="r:*") as archive:
-        layout = json_object(read_member(archive, "oci-layout", 4096), "oci-layout")
-        require(layout.get("imageLayoutVersion") == "1.0.0", "not an OCI layout")
-        raw_index = read_member(archive, "index.json", 1024 * 1024)
+        raw_index, image_index_digest, by_platform = read_multiarch_index(archive)
         if "ociLayoutIndexDigest" in ev_img:
             require(digest(raw_index) == ev_img["ociLayoutIndexDigest"],
                     "OCI layout index digest mismatch against evidence: " + role)
-        index = json_object(raw_index, "index")
-        require(index.get("schemaVersion") == 2, "invalid OCI index schema")
-        descriptors = index.get("manifests")
-        require(isinstance(descriptors, list), "missing OCI index descriptors")
-        matches = [m for m in descriptors if type(m) is dict and
-                   type(m.get("platform")) is dict and
-                   m["platform"].get("os") == "linux" and
-                   m["platform"].get("architecture") == "amd64"]
-        require(len(matches) == 1 and len(descriptors) == 1,
-                "candidate must contain exactly one linux/amd64 manifest")
-        descriptor = matches[0]
-        manifest_id = descriptor.get("digest")
-        require(manifest_id == ev_img["platformManifestDigest"] and
-                manifest_id == pairing["images"][role]["manifest_digest"],
-                "OCI archive platformManifestDigest mismatch against evidence/pairing: " + role)
-        manifest = json_object(read_descriptor(archive, descriptor, (MANIFEST_TYPE,)), "manifest")
-        config_descriptor = manifest.get("config")
-        config = json_object(read_descriptor(archive, config_descriptor, (CONFIG_TYPE,)), "config")
-        config_id = config_descriptor["digest"]
-        require(config_id == ev_img["imageConfigDigest"] and
-                config_id == pairing["images"][role]["image_config_digest"],
-                "OCI archive imageConfigDigest mismatch against evidence/pairing: " + role)
-        labels = (config.get("config") or {}).get("Labels") or {}
-        require(labels.get("org.opencontainers.image.revision") == source_commit,
-                "OCI archive revision label mismatch against source_commit: " + role)
-        require(labels.get("org.opencontainers.image.version") == expected_version,
-                "OCI archive version label mismatch: " + role)
-        require(labels.get("io.cpamp.candidate.role") == role,
-                "OCI archive role label mismatch: " + role)
-        if evidence.get("candidateBuildEventClaim"):
-            require(labels.get("io.cpamp.candidate.event") == evidence["candidateBuildEventClaim"],
-                    "OCI archive build event label mismatch: " + role)
-        layers = manifest.get("layers")
-        rootfs = config.get("rootfs") or {}
-        cpa_bundled = role == "full"
-        wanted = set(GO_BINARIES.values()) | {
-            image_evidence.PROVENANCE,
-            WEB_MANIFEST,
-            API_CONTRACT,
-            "/usr/local/share/cpamp/runtime/cpa-artifact.json",
-            "/usr/local/share/cpamp/runtime/config.seed.yaml",
-        }
-        if cpa_bundled:
-            wanted.update({
-                "/usr/local/bin/cli-proxy-api",
-                "/usr/local/share/licenses/cli-proxy-api/LICENSE",
-            })
-        files, _ = final_files(archive, layers, rootfs.get("diff_ids") or [], wanted, FORBIDDEN[role])
-        compiled_identity = check_go_binaries(files, source_commit, expected_version=expected_version)
-        require(compiled_identity.get("managerCompiledSourceClaim") ==
-                ev_img["goBinaryIdentity"].get("managerCompiledSourceClaim"),
-                "OCI archive Go binary source claim mismatch: " + role)
-        for bin_path in GO_BINARIES.values():
-            require(digest(files[bin_path]) == ev_img["packagedFiles"][bin_path],
-                    "OCI archive binary SHA256 mismatch: " + role)
-        require(digest(files[GO_BINARIES["manager"]]) == pairing["images"][role]["binary_sha256"],
-                "OCI archive binary SHA256 mismatch: " + role)
-        provenance = json_object(files[image_evidence.PROVENANCE], "component provenance")
-        require(provenance.get("sourceCommit") == source_commit and
-                provenance.get("version") == expected_version and
-                provenance.get("role") == "cpamp" and
-                provenance.get("cpaBundled", True) is cpa_bundled,
-                "OCI archive provenance sourceCommit/version/role mismatch: " + role)
-        require(digest(files[image_evidence.PROVENANCE]) == ev_img["packagedFiles"][image_evidence.PROVENANCE] and
-                digest(files[image_evidence.PROVENANCE]) == pairing["images"][role]["release_provenance_sha256"],
-                "OCI archive provenance SHA256 mismatch: " + role)
-        fullweb = json_object(files[WEB_MANIFEST], "Full Web file-set manifest")
-        require(fullweb.get("schemaVersion") == 1 and
-                isinstance(fullweb.get("files"), list) and len(fullweb["files"]) >= 2,
-                "invalid Full Web manifest in OCI archive: " + role)
-        index_html = next(
-            (item["sha256"] for item in fullweb["files"]
-             if isinstance(item, dict) and item.get("path") == "index.html"),
-            None,
-        )
-        require(isinstance(index_html, str) and SHA.fullmatch(index_html) is not None,
-                "missing valid index.html entry in OCI archive Full Web manifest: " + role)
-        web_sha = digest(files[WEB_MANIFEST])
-        require(web_sha == ev_img["packagedFiles"][WEB_MANIFEST] and
-                pairing["fullweb"] == {
-                    "manifest_sha256": web_sha,
-                    "index_html_sha256": index_html,
-                    "asset_count": len(fullweb["files"]),
-                },
-                "OCI archive Full Web manifest or index.html summary mismatch against pairing")
-        if "fullWebSummary" in ev_img:
-            require(ev_img["fullWebSummary"] == {
-                "manifestSHA256": web_sha,
-                "indexHtmlSHA256": index_html,
-                "assetCount": len(fullweb["files"]),
-            }, "OCI archive Full Web summary differs from fullWebSummary: " + role)
-        api_obj = json_object(files[API_CONTRACT], "Public API transport contract")
-        api_sha = digest(files[API_CONTRACT])
-        require(api_sha == ev_img["packagedFiles"][API_CONTRACT] and
-                pairing["api_contract"] == {
-                    "sha256": api_sha,
-                    "contract_id": api_obj.get("contractId"),
-                    "qualification": api_obj.get("qualification"),
-                    "api_suffix": api_obj.get("apiSuffix"),
-                    "expected_path": api_obj.get("expectedPath"),
-                },
-                "OCI archive API transport contract mismatch against pairing")
-        cpa_artifact_path = "/usr/local/share/cpamp/runtime/cpa-artifact.json"
-        cpa_artifact_bytes = files[cpa_artifact_path]
-        require(digest(cpa_artifact_bytes) == ev_img["packagedFiles"].get(cpa_artifact_path),
-                "OCI archive CPA artifact manifest digest mismatch against evidence")
-        cpa_artifact = json_object(cpa_artifact_bytes, "CPA artifact manifest")
-        if cpa_bundled:
-            cpa_bytes = files["/usr/local/bin/cli-proxy-api"]
-            actual_cpa_digest = digest(cpa_bytes)
-            require(hashlib.sha256(cpa_bytes).hexdigest() == CPA_SHA and
-                    actual_cpa_digest == ev_img["packagedFiles"].get("/usr/local/bin/cli-proxy-api") and
-                    actual_cpa_digest == pairing["cpa"]["artifact_id"],
-                    "OCI archive official CPA v8.0.55 executable hash mismatch")
+        require(image_index_digest == ev_img["manifestDigest"] and
+                image_index_digest == pair_img["manifest_digest"],
+                "OCI archive manifestDigest mismatch against evidence/pairing: " + role)
+        for plat in PLATFORMS:
+            arch = PLATFORM_ARCH[plat]
+            ev_plat = ev_img["platforms"][plat]
+            pair_plat = pair_img["platforms"][plat]
+            descriptor = by_platform[plat]
+            manifest_id = descriptor.get("digest")
+            require(manifest_id == ev_plat["manifestDigest"] and
+                    manifest_id == pair_plat["manifest_digest"],
+                    f"OCI archive platform manifestDigest mismatch against evidence/pairing: {role} ({plat})")
+            manifest = json_object(read_descriptor(archive, descriptor, (MANIFEST_TYPE,)), "manifest")
+            config_descriptor = manifest.get("config")
+            config = json_object(read_descriptor(archive, config_descriptor, (CONFIG_TYPE,)), "config")
+            config_id = config_descriptor["digest"]
+            require(config.get("os") == "linux" and config.get("architecture") == arch,
+                    f"OCI archive image config architecture mismatch: {role} ({plat})")
+            require(config_id == ev_plat["imageConfigDigest"] and
+                    config_id == pair_plat["image_config_digest"],
+                    f"OCI archive imageConfigDigest mismatch against evidence/pairing: {role} ({plat})")
+            labels = (config.get("config") or {}).get("Labels") or {}
+            require(labels.get("org.opencontainers.image.revision") == source_commit,
+                    f"OCI archive revision label mismatch against source_commit: {role} ({plat})")
+            require(labels.get("org.opencontainers.image.version") == expected_version,
+                    f"OCI archive version label mismatch: {role} ({plat})")
+            require(labels.get("io.cpamp.candidate.role") == role,
+                    f"OCI archive role label mismatch: {role} ({plat})")
+            if evidence.get("candidateBuildEventClaim"):
+                require(labels.get("io.cpamp.candidate.event") == evidence["candidateBuildEventClaim"],
+                        f"OCI archive build event label mismatch: {role} ({plat})")
+            layers = manifest.get("layers")
+            rootfs = config.get("rootfs") or {}
+            wanted = set(GO_BINARIES.values()) | {
+                image_evidence.PROVENANCE,
+                WEB_MANIFEST,
+                API_CONTRACT,
+                "/usr/local/share/cpamp/runtime/cpa-artifact.json",
+                "/usr/local/share/cpamp/runtime/config.seed.yaml",
+            }
+            if cpa_bundled:
+                wanted.update({
+                    "/usr/local/bin/cli-proxy-api",
+                    "/usr/local/share/licenses/cli-proxy-api/LICENSE",
+                })
+            files, _ = final_files(archive, layers, rootfs.get("diff_ids") or [], wanted, FORBIDDEN[role])
+            for bin_path in wanted:
+                if bin_path.startswith("/usr/local/bin/"):
+                    check_elf(files[bin_path], bin_path, platform=plat)
+            compiled_identity = check_go_binaries(files, source_commit, expected_version=expected_version,
+                                                  platform=plat)
+            require(compiled_identity.get("managerCompiledSourceClaim") ==
+                    ev_plat["goBinaryIdentity"].get("managerCompiledSourceClaim"),
+                    f"OCI archive Go binary source claim mismatch: {role} ({plat})")
+            for bin_path in GO_BINARIES.values():
+                require(digest(files[bin_path]) == ev_plat["packagedFiles"][bin_path],
+                        f"OCI archive binary SHA256 mismatch: {role} ({plat})")
+            if "binary_sha256" in pair_plat:
+                require(digest(files[GO_BINARIES["manager"]]) == pair_plat["binary_sha256"],
+                        f"OCI archive binary SHA256 mismatch: {role} ({plat})")
+            provenance = json_object(files[image_evidence.PROVENANCE], "component provenance")
+            require(provenance.get("sourceCommit") == source_commit and
+                    provenance.get("version") == expected_version and
+                    provenance.get("role") == "cpamp" and
+                    provenance.get("platform") == plat and
+                    provenance.get("cpaBundled", True) is cpa_bundled,
+                    f"OCI archive provenance sourceCommit/version/role/platform mismatch: {role} ({plat})")
+            require(digest(files[image_evidence.PROVENANCE]) == ev_plat["packagedFiles"][image_evidence.PROVENANCE] and
+                    digest(files[image_evidence.PROVENANCE]) == pair_plat["release_provenance_sha256"],
+                    f"OCI archive provenance SHA256 mismatch: {role} ({plat})")
+            fullweb = json_object(files[WEB_MANIFEST], "Full Web file-set manifest")
+            require(fullweb.get("schemaVersion") == 1 and
+                    isinstance(fullweb.get("files"), list) and len(fullweb["files"]) >= 2,
+                    f"invalid Full Web manifest in OCI archive: {role} ({plat})")
+            index_html = next(
+                (item["sha256"] for item in fullweb["files"]
+                 if isinstance(item, dict) and item.get("path") == "index.html"),
+                None,
+            )
+            require(isinstance(index_html, str) and SHA.fullmatch(index_html) is not None,
+                    f"missing valid index.html entry in OCI archive Full Web manifest: {role} ({plat})")
+            web_sha = digest(files[WEB_MANIFEST])
+            require(web_sha == ev_plat["packagedFiles"][WEB_MANIFEST] and
+                    pairing["fullweb"] == {
+                        "manifest_sha256": web_sha,
+                        "index_html_sha256": index_html,
+                        "asset_count": len(fullweb["files"]),
+                    },
+                    "OCI archive Full Web manifest or index.html summary mismatch against pairing")
+            if "fullWebSummary" in ev_img:
+                require(ev_img["fullWebSummary"] == {
+                    "manifestSHA256": web_sha,
+                    "indexHtmlSHA256": index_html,
+                    "assetCount": len(fullweb["files"]),
+                }, f"OCI archive Full Web summary differs from fullWebSummary: {role} ({plat})")
+            api_obj = json_object(files[API_CONTRACT], "Public API transport contract")
+            api_sha = digest(files[API_CONTRACT])
+            require(api_sha == ev_plat["packagedFiles"][API_CONTRACT] and
+                    pairing["api_contract"] == {
+                        "sha256": api_sha,
+                        "contract_id": api_obj.get("contractId"),
+                        "qualification": api_obj.get("qualification"),
+                        "api_suffix": api_obj.get("apiSuffix"),
+                        "expected_path": api_obj.get("expectedPath"),
+                    },
+                    "OCI archive API transport contract mismatch against pairing")
+            cpa_artifact_path = "/usr/local/share/cpamp/runtime/cpa-artifact.json"
+            cpa_artifact_bytes = files[cpa_artifact_path]
+            require(digest(cpa_artifact_bytes) == ev_plat["packagedFiles"].get(cpa_artifact_path),
+                    f"OCI archive CPA artifact manifest digest mismatch against evidence ({plat})")
+            cpa_artifact = json_object(cpa_artifact_bytes, "CPA artifact manifest")
+            plat_cpa_sha = expected_cpa_sha(plat)
+            expected_cpa_id = "sha256:" + plat_cpa_sha
+            if cpa_bundled:
+                cpa_bytes = files["/usr/local/bin/cli-proxy-api"]
+                actual_cpa_digest = digest(cpa_bytes)
+                require(hashlib.sha256(cpa_bytes).hexdigest() == plat_cpa_sha and
+                        actual_cpa_digest == ev_plat["packagedFiles"].get("/usr/local/bin/cli-proxy-api") and
+                        actual_cpa_digest == pairing["cpa"]["artifacts"][plat]["artifact_id"],
+                        f"OCI archive official CPA v{CPA_VERSION} executable hash mismatch ({plat})")
             require(cpa_artifact == {
                 "schemaVersion": 1,
                 "engine": "cpa",
-                "version": "8.0.55",
-                "artifactId": "sha256:" + CPA_SHA,
-            }, "OCI archive CPA artifact manifest mismatch for " + role)
-        else:
-            require(cpa_artifact.get("schemaVersion") == 1 and
-                    cpa_artifact.get("engine") == "cpa" and
-                    cpa_artifact.get("version") == "8.0.55" and
-                    isinstance(cpa_artifact.get("artifactId"), str) and
-                    SHA.fullmatch(cpa_artifact["artifactId"]) is not None,
-                    "OCI archive CPA artifact manifest mismatch for " + role)
+                "version": CPA_VERSION,
+                "artifactId": expected_cpa_id,
+            }, f"OCI archive CPA artifact manifest mismatch for {role} ({plat})")
 
 
 def _expected_role_tag(version, role):
@@ -732,7 +1106,7 @@ def _expected_role_tag(version, role):
 
 
 def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=None, expected_version=None):
-    require(type(evidence) is dict and evidence.get("schemaVersion") == 1,
+    require(type(evidence) is dict and evidence.get("schemaVersion") == 2,
             "invalid candidate evidence for pairing verification")
     require(compose_path.is_file(), "missing rendered compose file: " + str(compose_path))
     require(pairing_path.is_file(), "missing rendered pairing file: " + str(pairing_path))
@@ -740,7 +1114,8 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
     compose_text = compose_bytes.decode("utf-8")
     service_images = parse_compose_service_images(compose_text)
     pairing = json_object(pairing_path.read_bytes(), "embedded release pairing")
-    require(pairing.get("schema_version") == 1, "invalid pairing schema_version")
+    require(pairing.get("schema_version") == 2, "invalid pairing schema_version")
+    require("platform" not in pairing, "pairing v2 must use platforms array instead of singular platform")
     version = pairing.get("version")
     source_commit = evidence.get("sourceCommitClaim")
     image_evidence.identity(version, source_commit)
@@ -755,20 +1130,34 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
         require(version == archive_version,
                 "pairing version mismatch against --version")
     require(pairing.get("source_commit") == source_commit, "pairing source_commit mismatch")
+    require(pairing.get("platforms") == list(PLATFORMS) and evidence.get("platforms") == list(PLATFORMS),
+            "pairing platforms mismatch")
+    ev_cpa = evidence.get("officialCPA")
+    require(type(ev_cpa) is dict and ev_cpa.get("version") == CPA_VERSION and
+            type(ev_cpa.get("platforms")) is dict and set(ev_cpa["platforms"]) == set(PLATFORMS),
+            "candidate evidence official CPA structure mismatch")
+    expected_pairing_cpa_artifacts = {}
+    for plat in PLATFORMS:
+        plat_sha = expected_cpa_sha(plat)
+        require(ev_cpa["platforms"][plat].get("verifiedFinalImageExecutableSHA256") == plat_sha,
+                f"candidate evidence official CPA executable mismatch for {plat}")
+        expected_pairing_cpa_artifacts[plat] = {"artifact_id": "sha256:" + plat_sha}
+    require(pairing.get("cpa") == {
+        "version": CPA_VERSION,
+        "artifacts": expected_pairing_cpa_artifacts,
+    }, "pairing CPA identity mismatch")
     for role in ROLES:
-        require(evidence["images"][role]["goBinaryIdentity"].get("managerCompiledSourceClaim") == source_commit,
-                "Manager compiled source commit mismatch")
-    require(pairing.get("platform") == "linux/amd64" and evidence.get("platform") == "linux/amd64",
-            "pairing platform mismatch")
-    cpa_exec = evidence.get("officialCPA", {}).get("verifiedFinalImageExecutableSHA256")
-    require(cpa_exec == CPA_SHA, "candidate evidence official CPA executable mismatch")
-    require(pairing.get("cpa") == {"version": "8.0.55", "artifact_id": "sha256:" + CPA_SHA},
-            "pairing CPA identity mismatch")
+        require(type(evidence["images"][role].get("platforms")) is dict and
+                set(evidence["images"][role]["platforms"]) == set(PLATFORMS),
+                f"candidate evidence missing platforms for {role}")
+        for plat in PLATFORMS:
+            require(evidence["images"][role]["platforms"][plat]["goBinaryIdentity"].get("managerCompiledSourceClaim") == source_commit,
+                    f"Manager compiled source commit mismatch ({role} {plat})")
     full_record = evidence["images"]["full"]
-    full_files = full_record["packagedFiles"]
+    full_amd64_files = full_record["platforms"]["linux/amd64"]["packagedFiles"]
     fullweb = pairing.get("fullweb")
     require(type(fullweb) is dict and
-            fullweb.get("manifest_sha256") == full_files.get(WEB_MANIFEST) and
+            fullweb.get("manifest_sha256") == full_amd64_files.get(WEB_MANIFEST) and
             isinstance(fullweb.get("index_html_sha256"), str) and
             SHA.fullmatch(fullweb["index_html_sha256"]) is not None and
             type(fullweb.get("asset_count")) is int and fullweb["asset_count"] >= 2,
@@ -776,12 +1165,13 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
     for role in ROLES:
         role_record = evidence["images"][role]
         if "fullWebSummary" in role_record:
-            require(fullweb["index_html_sha256"] == role_record["fullWebSummary"]["indexHtmlSHA256"] and
+            require(fullweb["manifest_sha256"] == role_record["fullWebSummary"]["manifestSHA256"] and
+                    fullweb["index_html_sha256"] == role_record["fullWebSummary"]["indexHtmlSHA256"] and
                     fullweb["asset_count"] == role_record["fullWebSummary"]["assetCount"],
                     "pairing fullweb summary differs from fullWebSummary")
     api_contract = pairing.get("api_contract")
     require(type(api_contract) is dict and
-            api_contract.get("sha256") == full_files.get(API_CONTRACT) and
+            api_contract.get("sha256") == full_amd64_files.get(API_CONTRACT) and
             api_contract.get("contract_id") == API_CONTRACT_ID and
             api_contract.get("qualification") == API_CONTRACT_QUALIFICATION and
             api_contract.get("api_suffix") == "/api/v2" and
@@ -796,15 +1186,24 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
     images = pairing.get("images")
     require(type(images) is dict and set(images) == set(ROLES),
             "pairing images must contain slim and full")
+    seen_index_digests = set()
+    seen_plat_manifests = set()
+    seen_plat_configs = set()
     for role in ROLES:
         entry = images[role]
         require(type(entry) is dict, "invalid pairing image entry: " + role)
+        for forbidden_top in ("image_config_digest", "binary_sha256", "release_provenance_sha256"):
+            require(forbidden_top not in entry,
+                    f"pairing v2 image {role} must not emit top-level {forbidden_top}")
         ev_img = evidence["images"][role]
         require(ev_img.get("archive") == f"{role}.oci.tar",
                 f"invalid or missing archive filename for {role}: {ev_img.get('archive')!r}")
         require(isinstance(ev_img.get("archiveSHA256"), str) and
                 SHA.fullmatch(ev_img["archiveSHA256"]) is not None,
                 f"invalid or missing archiveSHA256 for {role}")
+        if "archiveSize" in ev_img:
+            require(type(ev_img["archiveSize"]) is int and ev_img["archiveSize"] > 0,
+                    f"invalid archiveSize for {role}")
         if "sourceCommitClaim" in ev_img and ev_img["sourceCommitClaim"] is not None:
             require(ev_img["sourceCommitClaim"] == source_commit,
                     f"{role} sourceCommitClaim differs from candidate sourceCommitClaim")
@@ -814,19 +1213,38 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
         require(isinstance(repo, str) and "/" in repo and ":" not in repo and "@" not in repo,
                 "invalid pairing repository: " + role)
         require(entry.get("tag") == expected_tag, "pairing image tag mismatch: " + role)
-        require(manifest_digest == ev_img["platformManifestDigest"],
+        require(manifest_digest == ev_img["manifestDigest"],
                 "pairing manifest_digest mismatch: " + role)
-        require(entry.get("image_config_digest") == ev_img["imageConfigDigest"],
-                "pairing image_config_digest mismatch: " + role)
-        require(entry.get("binary_sha256") == ev_img["packagedFiles"][GO_BINARIES["manager"]],
-                "pairing binary_sha256 mismatch: " + role)
-        require(entry.get("release_provenance_sha256") == ev_img["packagedFiles"][image_evidence.PROVENANCE],
-                "pairing release_provenance_sha256 mismatch: " + role)
+        seen_index_digests.add(manifest_digest)
         expected_ref = f"{repo}:{expected_tag}@{manifest_digest}"
         require(entry.get("image_ref") == expected_ref, "pairing image_ref mismatch: " + role)
+        pair_platforms = entry.get("platforms")
+        require(type(pair_platforms) is dict and set(pair_platforms) == set(PLATFORMS),
+                f"pairing images.{role}.platforms must contain linux/amd64 and linux/arm64")
+        for plat in PLATFORMS:
+            pair_plat = pair_platforms[plat]
+            ev_plat = ev_img["platforms"][plat]
+            require(type(pair_plat) is dict, f"invalid pairing platform record: {role} ({plat})")
+            require(pair_plat.get("manifest_digest") == ev_plat["manifestDigest"],
+                    f"pairing platform manifest_digest mismatch: {role} ({plat})")
+            require(pair_plat.get("image_config_digest") == ev_plat["imageConfigDigest"],
+                    f"pairing platform image_config_digest mismatch: {role} ({plat})")
+            require(pair_plat.get("release_provenance_sha256") == ev_plat["packagedFiles"][image_evidence.PROVENANCE],
+                    f"pairing platform release_provenance_sha256 mismatch: {role} ({plat})")
+            if "binary_sha256" in pair_plat:
+                require(pair_plat.get("binary_sha256") == ev_plat["packagedFiles"][GO_BINARIES["manager"]],
+                        f"pairing platform binary_sha256 mismatch: {role} ({plat})")
+            seen_plat_manifests.add(pair_plat["manifest_digest"])
+            seen_plat_configs.add(pair_plat["image_config_digest"])
         if role == "full":
             require(service_images["cpamp"] == expected_ref,
                     "rendered compose image mismatch for cpamp")
+    require(len(seen_index_digests) == len(ROLES),
+            "pairing images must have distinct multi-arch index digests for slim and full")
+    require(len(seen_plat_manifests) == len(ROLES) * len(PLATFORMS),
+            "pairing platform manifest digests must be distinct across roles and architectures")
+    require(len(seen_plat_configs) == len(ROLES) * len(PLATFORMS),
+            "pairing platform image config digests must be distinct across roles and architectures")
     if archive_paths is None:
         archive_paths = {role: compose_path.parent / f"{role}.oci.tar" for role in ROLES}
     require(type(archive_paths) is dict and set(archive_paths) == set(ROLES),
@@ -869,7 +1287,6 @@ def verify_rendered_pairing(evidence, compose_path, pairing_path, archive_paths=
             (proc.stderr.strip() or proc.stdout.strip()))
     return pairing
 
-
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -888,7 +1305,18 @@ def main():
     parser.add_argument("--evidence", type=Path, help="Existing candidate-evidence.json for rendered pairing check")
     parser.add_argument("--verify-compose", type=Path, help="Rendered docker-compose.v2-embedded.yml to verify")
     parser.add_argument("--verify-pairing", type=Path, help="Rendered embedded-release-pairing.json to verify")
+    parser.add_argument("--verify-native-archive", type=Path, help="v2 Native archive (.tar.gz or .zip) to verify")
+    parser.add_argument("--platform", help="Target platform (e.g. linux/amd64, darwin/arm64, windows/amd64)")
+    parser.add_argument("--pins-file", type=Path, help="Path to cpa-v8-pins.json (default: bin/release/cpa-v8-pins.json)")
     args = parser.parse_args()
+    if args.verify_native_archive is not None:
+        require(bool(args.platform), "--verify-native-archive requires --platform")
+        source_license = (args.source_root / "LICENSE").read_bytes()
+        expected_source = (args.source_root / "bin/release/embedded-third-party-inventory.txt").read_bytes()
+        result = verify_native_archive(args.verify_native_archive, args.platform, args.pins_file,
+                                       root_license=source_license, expected_source=expected_source)
+        print(f"VERIFIED NATIVE ARCHIVE ({result['platform']}): {result['archive']}")
+        return
     if args.evidence and not args.out:
         require(args.verify_compose is not None and args.verify_pairing is not None,
                 "--evidence mode requires --verify-compose and --verify-pairing")
@@ -923,6 +1351,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, tarfile.TarError, json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile, json.JSONDecodeError, KeyError) as exc:
         print("STOP: invalid Embedded candidate: " + str(exc), file=sys.stderr)
         sys.exit(1)

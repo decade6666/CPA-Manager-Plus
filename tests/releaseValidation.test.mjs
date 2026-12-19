@@ -40,7 +40,26 @@ import {
   validateReleaseTopology,
   validateTelegramHtml,
 } from '../bin/release/validate-release.mjs';
+import {
+  buildCompliantSlotLicenseFixture,
+  sha256Prefixed,
+  writeCompliantSlotLicenses,
+} from './helpers/slotLicenseFixture.mjs';
 
+const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
+const DEFAULT_SLOT_LICENSE_FIXTURE = buildCompliantSlotLicenseFixture();
+const SLOT_THIRD_PARTY_INVENTORY = DEFAULT_SLOT_LICENSE_FIXTURE.thirdPartyInventoryBytes;
+const buildSlotThirdPartyInventory = (components = {}, status = 'VERIFIED_LICENSE_COLLECTION') => {
+  const base = buildCompliantSlotLicenseFixture({ status });
+  const merged = {
+    ...base.thirdPartyInventory,
+    components: {
+      ...base.thirdPartyInventory.components,
+      ...components,
+    },
+  };
+  return Buffer.from(JSON.stringify(merged, null, 2) + '\n');
+};
 const releaseTag = 'v1.2.3';
 const releasePaths = {
   chinese: `docs/release-notes/${releaseTag}-zh.md`,
@@ -391,7 +410,7 @@ describe('v2 beta release content continuity', () => {
     }
   });
 
-  it.each(['v2.0.0', 'v2.0.0-rc.1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
+  it.each(['v2.0.0', 'v2.0.0-rc.01', 'v2.0.0-rc1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
     'rejects unsupported v2 version %s in both dry-run and real-publish modes', (tag) => {
       expect(() => validateReleaseContent({ tag, dryRun: true, allowV2Beta: true })).toThrow();
       expect(() => validateReleaseContent({ tag, dryRun: false, allowV2Beta: true })).toThrow();
@@ -433,6 +452,214 @@ describe('v2 beta release content continuity', () => {
     expect(() => validateReleaseTopology({ tag: v2Tag, sha, v2Ref: 'origin/v2', dryRun: true, allowV2Beta: true,
       git: (args) => args[0] === 'show' ? (() => { throw new Error('missing committed notes'); })() : git(args),
     })).toThrow('missing committed notes');
+  });
+  it('rejects an arbitrary release source ref even if it resolves to the candidate SHA', () => {
+    const sha = 'a'.repeat(40);
+    expect(() => validateReleaseTopology({
+      tag: v2Tag, sha, v2Ref: 'origin/main', dryRun: true, allowV2Beta: true,
+      git: () => sha,
+    })).toThrow('Invalid v2 release source');
+  });
+
+  it.each([
+    ['v2.0.0-rc.1', 'origin/main', 'origin/v2'],
+    ['v2.0.0', 'origin/main', 'origin/v2'],
+  ])(
+    'supports %s against %s: live RC via the v2 prerelease opt-in while live Stable stays fail-closed',
+    (tag, expectedRef, wrongRef) => {
+      const sha = 'a'.repeat(40);
+      const templateTag = 'v2.0.0-beta.5';
+      const v2ZhTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-zh.md`, import.meta.url),
+        'utf8'
+      );
+      const v2EnTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-en.md`, import.meta.url),
+        'utf8'
+      );
+      const v2JaTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-ja.md`, import.meta.url),
+        'utf8'
+      );
+      const v2TgTemplate = readFileSync(
+        new URL(`../docs/release-posts/${templateTag}-telegram.html`, import.meta.url),
+        'utf8'
+      );
+      // The beta.5 template recorded the retired v8.1.12 baseline; a new RC/GA
+      // release's notes must declare the active v8.1.29 baseline.
+      const currentBaselineZh = v2ZhTemplate
+        .replaceAll(templateTag, tag)
+        .replace('"minimum_cpa_version": "v8.1.12"', '"minimum_cpa_version": "v8.1.29"');
+      expect(currentBaselineZh).toContain('"minimum_cpa_version": "v8.1.29"');
+      const files = new Map([
+        [`docs/release-notes/${tag}-zh.md`, currentBaselineZh],
+        [`docs/release-notes/${tag}-en.md`, v2EnTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-ja.md`, v2JaTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-posts/${tag}-telegram.html`, v2TgTemplate.replaceAll(templateTag, tag)],
+      ]);
+      const lookupFile = (filePath) => {
+        for (const [rel, content] of files.entries()) {
+          if (filePath === rel || filePath.endsWith(`/${rel}`)) return content;
+        }
+        return undefined;
+      };
+      const readFile = (filePath) => {
+        const found = lookupFile(filePath);
+        if (found === undefined) throw new Error(`missing ${filePath}`);
+        return found;
+      };
+      const fileExists = (filePath) => lookupFile(filePath) !== undefined;
+      const git = (args) => {
+        if (args[0] === 'rev-parse' && args[2] === `${expectedRef}^{commit}`) return sha;
+        if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return sha;
+        if (args[0] === 'show') return readFile(args[1].split(':')[1]);
+        throw new Error(`Unexpected git call: ${args.join(' ')}`);
+      };
+
+      // Live mode: RC is unlocked through the v2 prerelease opt-in; Stable stays fail-closed
+      // even when allowV2ChannelDryRun is true (which itself requires dryRun === true).
+      if (tag === 'v2.0.0-rc.1') {
+        expect(
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toMatchObject({
+          paths: {
+            chinese: `docs/release-notes/${tag}-zh.md`,
+            english: `docs/release-notes/${tag}-en.md`,
+            japanese: `docs/release-notes/${tag}-ja.md`,
+            telegram: `docs/release-posts/${tag}-telegram.html`,
+          },
+        });
+        expect(
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: false });
+        // RC from origin/v2 stays fail-closed even in live mode.
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: wrongRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git: () => sha,
+          })
+        ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+      } else {
+        expect(() =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+      }
+      for (const run of [
+        () =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            readFile,
+            fileExists,
+          }),
+        () =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            git,
+          }),
+      ]) {
+        expect(run).toThrow(/live v2 Stable remains fail-closed/);
+      }
+
+      // Dry-run rehearsal passes against origin/main and rejects origin/v2.
+      expect(
+        validateReleaseContent({
+          tag,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          readFile,
+          fileExists,
+        })
+      ).toMatchObject({
+        paths: {
+          chinese: `docs/release-notes/${tag}-zh.md`,
+          english: `docs/release-notes/${tag}-en.md`,
+          japanese: `docs/release-notes/${tag}-ja.md`,
+          telegram: `docs/release-posts/${tag}-telegram.html`,
+        },
+      });
+      expect(
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: expectedRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git,
+        })
+      ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: true });
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: wrongRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git: () => sha,
+        })
+      ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+    }
+  );
+
+  it('rejects --allow-v2-channel-dry-run on validate-release CLI without --dry-run', () => {
+    const cli = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../bin/release/validate-release.mjs', import.meta.url)),
+        '--tag',
+        'v2.0.0-rc.1',
+        '--mode',
+        'notes',
+        '--allow-v2-beta',
+        '--allow-v2-channel-dry-run',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(cli.status).not.toBe(0);
+    expect(cli.stderr).toContain('--allow-v2-channel-dry-run requires --dry-run');
   });
   it('fails before IO without both Beta gates', () => {
     const readFile = () => { throw new Error('unexpected file read'); };
@@ -619,6 +846,68 @@ describe('v2 beta release content continuity', () => {
       },
     });
 
+    const beta3Tag = 'v2.0.0-beta.3';
+    const beta3Blob = (lang) =>
+      `https://github.com/cpamp-hq/cpamp/blob/${beta3Tag}/docs/release-notes/${beta3Tag}-${lang}.md`;
+    const makeBeta3Notes = (minimumCpaVersion, tagOverride = beta3Tag) => {
+      const notesTag = tagOverride;
+      const notesBlob = (lang) =>
+        `https://github.com/cpamp-hq/cpamp/blob/${notesTag}/docs/release-notes/${notesTag}-${lang}.md`;
+      return {
+        [`docs/release-notes/${notesTag}-zh.md`]: `# CPAMP ${notesTag}\n\n> [English ->](${notesBlob('en')}) · [日本語 ->](${notesBlob('ja')})\n\n<!-- cpamp-update\n${JSON.stringify({ ...trilingualMeta, compatibility: { minimum_cpa_version: minimumCpaVersion } }, null, 2)}\n-->\n\n## 反馈与交流\n- [GitHub Issues](${issuesUrl})\n- [Telegram](${tgUrl})\n- [QQ](${qqUrl})\n`,
+        [`docs/release-notes/${notesTag}-en.md`]: `# CPAMP ${notesTag}\n\n> [中文 ->](${notesBlob('zh')}) · [日本語 ->](${notesBlob('ja')})\n\n## Feedback\n- [GitHub Issues](${issuesUrl})\n`,
+        [`docs/release-notes/${notesTag}-ja.md`]: `# CPAMP ${notesTag}\n\n> [中文 ->](${notesBlob('zh')}) · [English ->](${notesBlob('en')})\n\n## フィードバック\n- [GitHub Issues](${issuesUrl})\n`,
+        [`docs/release-posts/${notesTag}-telegram.html`]: `<b>CPAMP ${notesTag}</b>\n\n• Release update`,
+      };
+    };
+    const runBeta3Content = (minimumCpaVersion, tagOverride = beta3Tag) => {
+      const files = makeBeta3Notes(minimumCpaVersion, tagOverride);
+      const resolveKey = (filePath) =>
+        Object.keys(files).find(
+          (rel) => files[rel] !== undefined && (filePath === rel || filePath.endsWith(`/${rel}`))
+        );
+      const channelDryRun = tagOverride.startsWith('v2.0.0-rc') || tagOverride === 'v2.0.0';
+      return validateReleaseContent({
+        tag: tagOverride,
+        dryRun: true,
+        allowV2Beta: true,
+        allowV2ChannelDryRun: channelDryRun,
+        fileExists: (filePath) => Boolean(resolveKey(filePath)),
+        readFile: (filePath) => files[resolveKey(filePath)],
+      });
+    };
+    // Published beta.1..beta.2 notes recorded v8.0.55 and beta.3..beta.7 recorded v8.1.12.
+    expect(runBeta3Content('v8.0.55', 'v2.0.0-beta.1').paths.chinese).toBe(
+      'docs/release-notes/v2.0.0-beta.1-zh.md'
+    );
+    expect(() => runBeta3Content('v8.0.55')).toThrow(/minimum_cpa_version v8\.1\.29/);
+    expect(runBeta3Content('v8.1.12').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
+    expect(runBeta3Content('v8.1.29').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
+    // New release notes must declare exact canonical v8.1.29 (no legacy/vv/bare variants).
+    for (const newTag of ['v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      for (const badCpa of ['v8.0.55', 'v8.1.12', 'vv8.1.29', '8.1.29']) {
+        expect(() => runBeta3Content(badCpa, newTag)).toThrow(/minimum_cpa_version v8\.1\.29/);
+      }
+      expect(runBeta3Content('v8.1.29', newTag).paths.chinese).toBe(
+        `docs/release-notes/${newTag}-zh.md`
+      );
+    }
+    for (const badVersion of ['vv8.0.55', 'vv8.1.12', 'vv8.1.29', '8.0.55', '8.1.12', '8.1.29']) {
+      expect(() => runBeta3Content(badVersion, 'v2.0.0-beta.1')).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+      expect(() => runBeta3Content(badVersion, beta3Tag)).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+    }
+    // Generating release-info rejects retired v8.1.12 notes even when historical notes reading allows them.
+    const beta3NotesZh = makeBeta3Notes('v8.1.12')[`docs/release-notes/${beta3Tag}-zh.md`];
+    expect(() =>
+      generateReleaseInfo(beta3Tag, 'a'.repeat(40), beta3NotesZh, {
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/minimum_cpa_version v8\.1\.29/);
     // Missing -ja.md fails v2 validation.
     expect(() => runV2Content({ [`docs/release-notes/${tag}-ja.md`]: undefined })).toThrow(
       `Missing required release files: docs/release-notes/${tag}-ja.md`
@@ -686,6 +975,62 @@ describe('v2 beta release content continuity', () => {
     expect(() =>
       runV2Content({ [`docs/release-notes/${tag}-ja.md`]: `${validJa}\n- ${qqUrl}\n` })
     ).toThrow('Japanese release notes must not include Chinese-only Telegram or QQ group links');
+
+    // Starting from v2.0.0-beta.5, feedback channels must appear above the fold
+    // (first 25 visible non-comment lines, before any <details> or fenced code block).
+    const beta5Tag = 'v2.0.0-beta.5';
+    const beta5Blob = (lang) =>
+      `https://github.com/cpamp-hq/cpamp/blob/${beta5Tag}/docs/release-notes/${beta5Tag}-${lang}.md`;
+    const beta5Meta = {
+      ...trilingualMeta,
+      compatibility: { minimum_cpa_version: 'v8.1.12' },
+    };
+    const beta5TopZh = `# CPAMP ${beta5Tag}\n\n> **语言**：[English ->](${beta5Blob('en')}) · [日本語 ->](${beta5Blob('ja')})\n>\n> **反馈与交流**：[GitHub Issues](${issuesUrl}) · [Telegram](${tgUrl}) · [QQ](${qqUrl})\n\n<!-- cpamp-update\n${JSON.stringify(beta5Meta, null, 2)}\n-->\n\n## 本次版本重点\n\n<details>\n<summary>部署命令</summary>\n\n\`\`\`bash\necho ok\n\`\`\`\n\n</details>\n`;
+    const beta5TopEn = `# CPAMP ${beta5Tag}\n\n> **Languages**: [中文 ->](${beta5Blob('zh')}) · [日本語 ->](${beta5Blob('ja')})\n>\n> **Feedback**: [GitHub Issues](${issuesUrl})\n`;
+    const beta5TopJa = `# CPAMP ${beta5Tag}\n\n> **言語**: [中文 ->](${beta5Blob('zh')}) · [English ->](${beta5Blob('en')})\n>\n> **フィードバック**: [GitHub Issues](${issuesUrl})\n`;
+    const runBeta5Content = (overrides = {}) => {
+      const files = {
+        [`docs/release-notes/${beta5Tag}-zh.md`]: beta5TopZh,
+        [`docs/release-notes/${beta5Tag}-en.md`]: beta5TopEn,
+        [`docs/release-notes/${beta5Tag}-ja.md`]: beta5TopJa,
+        [`docs/release-posts/${beta5Tag}-telegram.html`]: validTg,
+        ...overrides,
+      };
+      const resolveKey = (filePath) =>
+        Object.keys(files).find(
+          (rel) => files[rel] !== undefined && (filePath === rel || filePath.endsWith(`/${rel}`))
+        );
+      return validateReleaseContent({
+        tag: beta5Tag,
+        dryRun: true,
+        allowV2Beta: true,
+        fileExists: (filePath) => Boolean(resolveKey(filePath)),
+        readFile: (filePath) => files[resolveKey(filePath)],
+      });
+    };
+    expect(runBeta5Content()).toMatchObject({
+      paths: {
+        chinese: `docs/release-notes/${beta5Tag}-zh.md`,
+        english: `docs/release-notes/${beta5Tag}-en.md`,
+        japanese: `docs/release-notes/${beta5Tag}-ja.md`,
+      },
+    });
+    const filler = Array.from({ length: 30 }, (_, idx) => `- Item ${idx + 1}`).join('\n');
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-zh.md`]: `# CPAMP ${beta5Tag}\n\n> [English ->](${beta5Blob('en')}) · [日本語 ->](${beta5Blob('ja')})\n\n<!-- cpamp-update\n${JSON.stringify(beta5Meta, null, 2)}\n-->\n\n${filler}\n\n## 反馈与交流\n- ${issuesUrl}\n- ${tgUrl}\n- ${qqUrl}\n`,
+      })
+    ).toThrow(/within the first 25 visible lines/);
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-en.md`]: `# CPAMP ${beta5Tag}\n\n> [中文 ->](${beta5Blob('zh')}) · [日本語 ->](${beta5Blob('ja')})\n\n<details>\n<summary>Feedback</summary>\n\n- ${issuesUrl}\n\n</details>\n`,
+      })
+    ).toThrow(/before any <details> or code block/);
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-ja.md`]: `# CPAMP ${beta5Tag}\n\n> [中文 ->](${beta5Blob('zh')}) · [English ->](${beta5Blob('en')})\n\n\`\`\`bash\necho hi\n\`\`\`\n\n- ${issuesUrl}\n`,
+      })
+    ).toThrow(/before any <details> or code block/);
 
     // 1.x optional -ja.md support: validated when present without requiring v2 feedback channels.
     const v1Tag = 'v1.17.2';
@@ -1013,28 +1358,77 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     return root;
   };
 
-  const buildV2AssetsDir = (tag, slotArchivePath) => {
-    const assetsDir = mkDir('cpamp-relval-assets-');
-    const nativeDir = path.join(assetsDir, 'native');
-    mkdirSync(nativeDir, { recursive: true });
+  const stageSlotInputFor = (platform = 'linux/amd64') => {
+    const stageRoot = mkDir('cpamp-relval-stage-');
+    const writeMember = (rel, body, mode = 0o644) => {
+      const full = path.join(stageRoot, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+      chmodSync(full, mode);
+    };
+    writeMember('bin/cpamp-launcher', '#!/bin/sh\necho launcher\n', 0o755);
+    writeMember('bin/cpamp-runtime-supervisor', '#!/bin/sh\necho supervisor\n', 0o755);
+    writeMember('bin/cpamp', '#!/bin/sh\necho manager\n', 0o755);
+    writeMember('bin/cpamp-ingress', '#!/bin/sh\necho ingress\n', 0o755);
+    writeMember(
+      'share/cpamp/release/base-abi.json',
+      JSON.stringify({ schema_version: 1, base_epoch: 1, platform }) + '\n',
+      0o444
+    );
+    writeMember('share/cpamp/release/fullweb-manifest.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/release/public-api-transport-contract.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
+    writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
+    writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
+    writeCompliantSlotLicenses(writeMember);
+    return stageRoot;
+  };
 
+  const buildV2AssetsDir = (tag, slotArchivesInput, arm64FallbackKeyPair) => {
+    const assetsDir = mkDir('cpamp-relval-assets-');
+    const slotArchivePaths =
+      typeof slotArchivesInput === 'string'
+        ? {
+            amd64: slotArchivesInput,
+            arm64: packageSlotArchive({
+              root: stageSlotInputFor('linux/arm64'),
+              version: tag,
+              sourceCommit: commit,
+              platform: 'linux/arm64',
+              keyId: arm64FallbackKeyPair ? 'cpamp-dry-run-2026' : 'cpamp-dry-run-2026',
+              privateKey: arm64FallbackKeyPair.privateKeyPem,
+              publicKeyHex: arm64FallbackKeyPair.publicKeyHex,
+              out: mkDir('cpamp-relval-arm64-'),
+            }).archivePath,
+          }
+        : slotArchivesInput;
     const compose = [
       'name: cpamp',
       'services:',
       '  cpamp:',
-      `    image: seakee/cpamp:${tag.slice(1)}-full@${sha256Of('full-manifest')}`,
+      `    image: 'seakee/cpamp:${v2DockerRoleTag(tag, 'full')}@${sha256Of('full-manifest')}'`,
       '',
     ].join('\n');
     const pairing = {
-      schema_version: 1,
+      schema_version: 2,
       version: tag,
       source_commit: commit,
-      platform: 'linux/amd64',
-      cpa: { version: '8.0.55', artifact_id: sha256Of('cpa') },
+      platforms: ['linux/amd64', 'linux/arm64'],
+      cpa: {
+        version: '8.1.29',
+        artifacts: {
+          'linux/amd64': {
+            artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
+          },
+          'linux/arm64': {
+            artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
+          },
+        },
+      },
       fullweb: {
         manifest_sha256: sha256Of('fullweb-manifest'),
         index_html_sha256: sha256Of('management-html'),
@@ -1057,26 +1451,41 @@ describe('v2 slot archive verification in verify-published-release', () => {
             tag: v2DockerRoleTag(tag, role),
             image_ref: `seakee/cpamp:${v2DockerRoleTag(tag, role)}@${sha256Of(`${role}-manifest`)}`,
             manifest_digest: sha256Of(`${role}-manifest`),
-            image_config_digest: sha256Of(`${role}-config`),
-            binary_sha256: sha256Of(`${role}-binary`),
-            release_provenance_sha256: sha256Of(`${role}-provenance`),
+            platforms: {
+              'linux/amd64': {
+                manifest_digest: sha256Of(`${role}-amd64-manifest`),
+                image_config_digest: sha256Of(`${role}-amd64-config`),
+                binary_sha256: sha256Of(`${role}-amd64-binary`),
+                release_provenance_sha256: sha256Of(`${role}-amd64-provenance`),
+              },
+              'linux/arm64': {
+                manifest_digest: sha256Of(`${role}-arm64-manifest`),
+                image_config_digest: sha256Of(`${role}-arm64-config`),
+                binary_sha256: sha256Of(`${role}-arm64-binary`),
+                release_provenance_sha256: sha256Of(`${role}-arm64-provenance`),
+              },
+            },
           },
         ])
       ),
     };
-    const slotBytes = readFileSync(slotArchivePath);
-    const slotName = v2SlotArchiveName(tag, 'amd64');
+    const slotBytesByArch = {
+      amd64: readFileSync(slotArchivePaths.amd64),
+      arm64: readFileSync(slotArchivePaths.arm64),
+    };
+    const slotNameByArch = {
+      amd64: v2SlotArchiveName(tag, 'amd64'),
+      arm64: v2SlotArchiveName(tag, 'arm64'),
+    };
     const slotInfo = {
-      assets: [
-        {
-          name: slotName,
-          platform: 'linux/amd64',
-          sha256: `sha256:${createHash('sha256').update(slotBytes).digest('hex')}`,
-          size: slotBytes.length,
-          min_base_epoch: 1,
-          schema_generation: 1,
-        },
-      ],
+      assets: ['amd64', 'arm64'].map((arch) => ({
+        name: slotNameByArch[arch],
+        platform: `linux/${arch}`,
+        sha256: `sha256:${createHash('sha256').update(slotBytesByArch[arch]).digest('hex')}`,
+        size: slotBytesByArch[arch].length,
+        min_base_epoch: 1,
+        schema_generation: 1,
+      })),
     };
     const notes = `<!-- cpamp-update\n${JSON.stringify({
       summary: { zh: 'Beta 2', en: 'Beta 2', ja: 'Beta 2' },
@@ -1086,7 +1495,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
         minimum_direct_upgrade_version: 'v2.0.0-beta.1',
         upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
       },
-      compatibility: { minimum_cpa_version: 'v8.0.55' },
+      compatibility: { minimum_cpa_version: 'v8.1.29' },
     })}\n-->`;
     const info = generateReleaseInfo(tag, commit, notes, {
       dryRun: true,
@@ -1110,9 +1519,11 @@ describe('v2 slot archive verification in verify-published-release', () => {
         writeAsset(name, JSON.stringify(pairing, null, 2));
       } else if (name === 'docker-compose.v2-embedded.yml') {
         writeAsset(name, compose);
-      } else if (name === slotName) {
-        writeAsset(`native/${name}`, slotBytes);
-      } else if (name.includes('_linux_amd64')) {
+      } else if (name === slotNameByArch.amd64) {
+        writeAsset(`native/${name}`, slotBytesByArch.amd64);
+      } else if (name === slotNameByArch.arm64) {
+        writeAsset(`native/${name}`, slotBytesByArch.arm64);
+      } else if (name.includes('_linux_amd64') || name.includes('_linux_arm64')) {
         writeAsset(`native/${name}`, `${name}\n`);
       } else {
         writeAsset(name, `${name}\n`);
@@ -1124,11 +1535,10 @@ describe('v2 slot archive verification in verify-published-release', () => {
 
   it('rejects cpamp-root-2026-01 signed with an unrelated key and gates ephemeral dry-run keys in verify-published-release', () => {
     const tag = 'v2.0.0-beta.2';
-    const stageRoot = stageSlotInput();
     const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
     const validOut = mkDir('cpamp-relval-valid-');
     const validPkg = packageSlotArchive({
-      root: stageRoot,
+      root: stageSlotInputFor('linux/amd64'),
       version: tag,
       sourceCommit: commit,
       platform: 'linux/amd64',
@@ -1137,8 +1547,20 @@ describe('v2 slot archive verification in verify-published-release', () => {
       publicKeyHex: dryPair.publicKeyHex,
       out: validOut,
     });
-    const dryAssetsDir = buildV2AssetsDir(tag, validPkg.archivePath);
-
+    const validArmPkg = packageSlotArchive({
+      root: stageSlotInputFor('linux/arm64'),
+      version: tag,
+      sourceCommit: commit,
+      platform: 'linux/arm64',
+      keyId: 'cpamp-dry-run-2026',
+      privateKey: dryPair.privateKeyPem,
+      publicKeyHex: dryPair.publicKeyHex,
+      out: validOut,
+    });
+    const dryAssetsDir = buildV2AssetsDir(tag, {
+      amd64: validPkg.archivePath,
+      arm64: validArmPkg.archivePath,
+    });
     const pubJsonDir = mkDir('cpamp-relval-pub-');
     const pubJsonPath = path.join(pubJsonDir, 'ephemeral-slot-signing-key.pub.json');
     writeFileSync(pubJsonPath, JSON.stringify(dryPair.publicRecord, null, 2) + '\n');
@@ -1165,7 +1587,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
         allowEphemeralSlotKey: true,
         slotPublicKeyHex: dryPair.publicKeyHex,
       })
-    ).toMatchObject({ complete: true, expectedAssets: 7 });
+    ).toMatchObject({ complete: true, expectedAssets: 9 });
 
     const verifyScript = fileURLToPath(
       new URL('../bin/release/verify-published-release.mjs', import.meta.url)
@@ -1234,7 +1656,10 @@ describe('v2 slot archive verification in verify-published-release', () => {
     );
     execFileSync('tar', ['-czf', bitFlipArchivePath, '-C', bitFlipExtractDir, '.']);
     execFileSync('chmod', ['-R', 'u+rwX', bitFlipExtractDir]);
-    const bitFlipAssetsDir = buildV2AssetsDir(tag, bitFlipArchivePath);
+    const bitFlipAssetsDir = buildV2AssetsDir(
+      tag,
+      { amd64: bitFlipArchivePath, arm64: validArmPkg.archivePath }
+    );
 
     expect(() =>
       verifyLocalReleaseAssets({
@@ -1284,7 +1709,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
           minimum_direct_upgrade_version: 'v2.0.0-beta.1',
           upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
         },
-        compatibility: { minimum_cpa_version: 'v8.0.55' },
+        compatibility: { minimum_cpa_version: 'v8.1.29' },
       })}\n-->\n`
     );
     const pairingPath = path.join(dryAssetsDir, 'embedded-release-pairing.json');
@@ -1305,6 +1730,8 @@ describe('v2 slot archive verification in verify-published-release', () => {
         pubJsonPath,
         '--slot-archive',
         validPkg.archivePath,
+        '--slot-archive',
+        validArmPkg.archivePath,
       ],
       { cwd: genWorkDir, encoding: 'utf8' }
     );
@@ -1325,6 +1752,8 @@ describe('v2 slot archive verification in verify-published-release', () => {
         pubJsonPath,
         '--slot-archive',
         bitFlipArchivePath,
+        '--slot-archive',
+        validArmPkg.archivePath,
       ],
       { cwd: genWorkDir, encoding: 'utf8' }
     );
@@ -1352,7 +1781,10 @@ describe('v2 slot archive verification in verify-published-release', () => {
     chmodSync(sigPath, 0o444);
     const forgedArchivePath = path.join(mkDir('cpamp-relval-forged-out-'), v2SlotArchiveName(tag, 'amd64'));
     execFileSync('tar', ['-czf', forgedArchivePath, '-C', extractDir, '.']);
-    const forgedAssetsDir = buildV2AssetsDir(tag, forgedArchivePath);
+    const forgedAssetsDir = buildV2AssetsDir(
+      tag,
+      { amd64: forgedArchivePath, arm64: validArmPkg.archivePath }
+    );
 
     expect(() =>
       verifyLocalReleaseAssets({
@@ -1435,7 +1867,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
     expect(genModified.status).not.toBe(0);
     expect(genModified.stderr).toContain('sha256 mismatch');
 
-    const modifiedAssetsDir = buildV2AssetsDir(tag, modifiedArchivePath);
+    const modifiedAssetsDir = buildV2AssetsDir(tag, modifiedArchivePath, dryPair);
     expect(() =>
       verifyLocalReleaseAssets({
         tag,
@@ -1532,7 +1964,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
       })
     ).toThrow(/invalid tar header checksum/);
 
-    const assetsDir = buildV2AssetsDir(tag, tamperedArchivePath);
+    const assetsDir = buildV2AssetsDir(tag, tamperedArchivePath, dryPair);
     const info = JSON.parse(readFileSync(path.join(assetsDir, 'release-info.json'), 'utf8'));
     expect(info.distribution.slot.assets[0]).toMatchObject({
       name: v2SlotArchiveName(tag, 'amd64'),
@@ -1574,5 +2006,133 @@ describe('v2 slot archive verification in verify-published-release', () => {
     );
     expect(cliVerify.status).not.toBe(0);
     expect(cliVerify.stderr).toContain('invalid tar header checksum');
+  });
+
+  it('rejects UNPINNED_LOCAL_CPA slot archives on non-dry-run release info and accepts them only in dry-run', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const unpinnedInventory = buildSlotThirdPartyInventory({}, 'UNPINNED_LOCAL_CPA');
+    const unpinnedInventoryPath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(unpinnedInventoryPath, 0o644);
+    writeFileSync(unpinnedInventoryPath, unpinnedInventory);
+    chmodSync(unpinnedInventoryPath, 0o444);
+    const dryOutDir = mkDir('cpamp-relval-unpinned-out-');
+    const pkg = packageSlotArchive({
+      root: stageRoot,
+      version: tag,
+      sourceCommit: commit,
+      platform: 'linux/amd64',
+      keyId: 'cpamp-dry-run-2026',
+      privateKey: dryPair.privateKeyPem,
+      publicKeyHex: dryPair.publicKeyHex,
+      allowUnpinnedLocalCpa: true,
+      out: dryOutDir,
+    });
+    // Dry-run extraction accepts the local marker.
+    expect(
+      extractSlotMetadataFromArchive(pkg.archivePath, tag, {
+        dryRun: true,
+        allowEphemeralSlotKey: true,
+        publicKeyHex: dryPair.publicKeyHex,
+      }).platform
+    ).toBe('linux/amd64');
+    // Re-sign the same archive with a non-dry-run key so key policy passes and
+    // only the UNPINNED_LOCAL_CPA status gate can reject it.
+    const nonDryPair = generateSlotKeypair('cpamp-root-test');
+    const extractDir = mkDir('cpamp-relval-unpinned-extract-');
+    execFileSync('tar', ['-xzf', pkg.archivePath, '-C', extractDir]);
+    const manifestPath = path.join(extractDir, 'slot-manifest.json');
+    const sigPath = path.join(extractDir, 'slot-manifest.json.sig');
+    chmodSync(manifestPath, 0o644);
+    chmodSync(sigPath, 0o644);
+    const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifestObj.key_id = 'cpamp-root-test';
+    const manifestText = JSON.stringify(manifestObj, null, 2) + '\n';
+    writeFileSync(manifestPath, manifestText);
+    const nonDrySig = signSlotManifestBytes(
+      Buffer.from(manifestText, 'utf8'),
+      nonDryPair.privateKeyPem,
+      'cpamp-root-test'
+    );
+    writeFileSync(sigPath, JSON.stringify(nonDrySig, null, 2) + '\n');
+    chmodSync(manifestPath, 0o444);
+    chmodSync(sigPath, 0o444);
+    const nonDryArchivePath = path.join(
+      mkDir('cpamp-relval-unpinned-nondry-'),
+      v2SlotArchiveName(tag, 'amd64')
+    );
+    const memberListPath = path.join(mkDir('cpamp-relval-unpinned-members-'), 'members.txt');
+    writeFileSync(
+      memberListPath,
+      Object.keys(manifestObj.files)
+        .concat(['slot-manifest.json', 'slot-manifest.json.sig'])
+        .join('\n') + '\n'
+    );
+    execFileSync('tar', [
+      '-czf',
+      nonDryArchivePath,
+      '-C',
+      extractDir,
+      '--no-recursion',
+      '-T',
+      memberListPath,
+    ]);
+    execFileSync('chmod', ['-R', 'u+rwX', extractDir]);
+    expect(() =>
+      extractSlotMetadataFromArchive(nonDryArchivePath, tag, {
+        dryRun: false,
+        allowEphemeralSlotKey: false,
+        publicKeyHex: nonDryPair.publicKeyHex,
+      })
+    ).toThrow(/UNPINNED_LOCAL_CPA.*not release evidence/);
+  });
+
+  it('rejects a signed slot archive whose component inventory notice path escapes share/licenses/<component>', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const traversalInventory = {
+      schemaVersion: 1,
+      component: 'manager',
+      ecosystem: 'go',
+      inputs: {},
+      dependencies: [
+        {
+          name: 'example.test/manager',
+          version: 'v1.0.0',
+          notices: [
+            {
+              path: '../cpamp/LICENSE',
+              sha256: `sha256:${createHash('sha256').update(REPO_LICENSE).digest('hex')}`,
+            },
+          ],
+        },
+      ],
+    };
+    const traversalBytes = Buffer.from(JSON.stringify(traversalInventory) + '\n');
+    const managerInventoryPath = path.join(stageRoot, 'share/licenses/manager/inventory.json');
+    chmodSync(managerInventoryPath, 0o644);
+    writeFileSync(managerInventoryPath, traversalBytes);
+    chmodSync(managerInventoryPath, 0o444);
+    const aggregate = JSON.parse(SLOT_THIRD_PARTY_INVENTORY.toString('utf8'));
+    aggregate.components.manager = { inventorySHA256: sha256Prefixed(traversalBytes) };
+    const aggregatePath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(aggregatePath, 0o644);
+    writeFileSync(aggregatePath, JSON.stringify(aggregate) + '\n');
+    chmodSync(aggregatePath, 0o444);
+    // packageSlotArchive itself rejects the traversal before signing.
+    expect(() =>
+      packageSlotArchive({
+        root: stageRoot,
+        version: tag,
+        sourceCommit: commit,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-dry-run-2026',
+        privateKey: dryPair.privateKeyPem,
+        publicKeyHex: dryPair.publicKeyHex,
+        out: mkDir('cpamp-relval-traversal-out-'),
+      })
+    ).toThrow(/Invalid relative slot member path/);
   });
 });

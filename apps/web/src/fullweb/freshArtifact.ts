@@ -52,6 +52,9 @@ export type ArtifactErrorCode =
   | 'source_ownership_unavailable'
   | 'upgrade_source_lock_unavailable'
   | 'upgrade_store_locked'
+  | 'upgrade_store_permission_denied'
+  | 'upgrade_store_lock_invalid'
+  | 'upgrade_store_lock_failed'
   | 'upgrade_store_unavailable'
   | 'upgrade_store_schema_outdated'
   | 'upgrade_request_invalid';
@@ -93,6 +96,9 @@ export const ARTIFACT_ERROR_CODES: Record<ArtifactErrorCode, true> = {
   source_ownership_unavailable: true,
   upgrade_source_lock_unavailable: true,
   upgrade_store_locked: true,
+  upgrade_store_permission_denied: true,
+  upgrade_store_lock_invalid: true,
+  upgrade_store_lock_failed: true,
   upgrade_store_unavailable: true,
   upgrade_store_schema_outdated: true,
   upgrade_request_invalid: true,
@@ -293,6 +299,18 @@ export const ARTIFACT_ERROR_MAP: Record<
     messageKey: 'error_upgrade_store_locked',
     remedyKey: 'remedy_upgrade_store_locked',
   },
+  upgrade_store_permission_denied: {
+    messageKey: 'error_upgrade_store_permission_denied',
+    remedyKey: 'remedy_upgrade_store_permission_denied',
+  },
+  upgrade_store_lock_invalid: {
+    messageKey: 'error_upgrade_store_lock_invalid',
+    remedyKey: 'remedy_upgrade_store_lock_invalid',
+  },
+  upgrade_store_lock_failed: {
+    messageKey: 'error_upgrade_store_lock_failed',
+    remedyKey: 'remedy_upgrade_store_lock_failed',
+  },
   upgrade_store_unavailable: {
     messageKey: 'error_upgrade_store_unavailable',
     remedyKey: 'remedy_upgrade_store_unavailable',
@@ -308,7 +326,7 @@ export const ARTIFACT_ERROR_MAP: Record<
 };
 
 export interface MappedArtifactError {
-  code: ArtifactErrorCode | 'pinned_mismatch' | 'unknown';
+  code: ArtifactErrorCode | 'pinned_mismatch' | 'proxy_redirect' | 'unknown';
   messageKey: FreshArtifactTextKey;
   remedyKey: FreshArtifactTextKey;
   /** Interpolation values the two keys expect, so a re-render can translate again. */
@@ -416,11 +434,24 @@ const NON_TRANSIENT_READ_CODES: Partial<Record<ArtifactErrorCode, true>> = {
   upgrade_source_unstamped: true,
   upgrade_legacy_root_unusable: true,
   upgrade_store_schema_outdated: true,
+  upgrade_store_permission_denied: true,
+  upgrade_store_lock_invalid: true,
+  upgrade_store_lock_failed: true,
   upgrade_request_invalid: true,
   upgrade_worker_peer_refused: true,
 };
 
 export function isNonTransientArtifactReadError(error: unknown): boolean {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'kind' in error &&
+    error.kind === 'network' &&
+    'proxyRedirect' in error &&
+    error.proxyRedirect === true
+  ) {
+    return true;
+  }
   const code = extractArtifactErrorCode(error);
   return code !== undefined && NON_TRANSIENT_READ_CODES[code] === true;
 }
@@ -431,6 +462,27 @@ export function formatArtifactError(
   language?: string,
   source?: ArtifactSource
 ): MappedArtifactError {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'kind' in error &&
+    error.kind === 'network' &&
+    'proxyRedirect' in error &&
+    error.proxyRedirect === true
+  ) {
+    const vars = { version: version.trim() || '<version>' };
+    const message = artifactText('error_proxy_redirect', vars, language);
+    const remedy = artifactText('remedy_proxy_redirect', vars, language);
+    return {
+      code: 'proxy_redirect',
+      messageKey: 'error_proxy_redirect',
+      remedyKey: 'remedy_proxy_redirect',
+      vars,
+      message,
+      remedy,
+      text: `${message} ${remedy}`,
+    };
+  }
   return mapArtifactErrorCode(extractArtifactErrorCode(error), version, language, source);
 }
 export function validCDNPrefix(prefix: string): boolean {

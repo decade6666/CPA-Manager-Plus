@@ -8,16 +8,12 @@ import type {
   CodexRateLimitResetCredit,
   CredentialScopedQuotaState,
   KimiQuotaState,
-  PluginListEntry,
-  PluginQuotaData,
-  PluginQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
 import type { UsageHeaderSnapshot } from '@/services/api/usageService';
 import type { AuthFilesApiRequestScope } from '@/services/api/authFiles';
 import { createScopedApiRequestConfig } from '@/services/api/client';
-import { pluginsApi } from '@/services/api/plugins';
 import { fetchXaiSubscription } from '@/utils/quota/xaiSubscription';
 import type {
   AntigravityQuotaData,
@@ -27,6 +23,7 @@ import type {
 } from '@/utils/quota';
 import {
   buildCodexQuotaWindows,
+  compareConsumableCodexResetCredits,
   fetchAntigravityQuota,
   fetchClaudeQuota,
   fetchCodexQuota,
@@ -38,18 +35,13 @@ import {
   isCodexMainQuotaWindow,
   isCodexMainQuotaModelScope,
   isValidQuotaResetAtMs,
-  resolveCodexUsageQuotaScope,
-  resolveCodexPlanType,
-  shouldClearInheritedCodexQuotaProgress,
   mergeCodexResetCreditsEvidence,
+  normalizeStringValue,
+  parseCodexResetCreditTimestampMs,
+  resolveCodexPlanType,
+  resolveCodexUsageQuotaScope,
+  shouldClearInheritedCodexQuotaProgress,
 } from '@/utils/quota';
-import {
-  hasMeaningfulPluginQuotaSummaryValue,
-  readAuthFileQuotaAuthIndex,
-  readAuthFileQuotaPluginId,
-  readAuthFileQuotaProvider,
-  resolveQuotaPluginFromList,
-} from '@/utils/quota/pluginQuota';
 import {
   buildObservedCodexQuotaFromHeaderSnapshot,
   getHeaderSnapshotErrorCode,
@@ -66,7 +58,7 @@ import {
   scopeQuotaStateToCredential,
 } from '@/utils/quota/credentialScope';
 
-type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'plugin';
+type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
 
 export interface QuotaFetchContext {
   isCurrent: () => boolean;
@@ -370,6 +362,7 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
       'creditsHasCredits',
       'creditsUnlimited',
       'creditsBalance',
+      'creditsBalanceObservedAtMs',
       'creditsOverageLimitReached',
       'creditsApproxLocalMessages',
       'creditsApproxCloudMessages',
@@ -590,6 +583,9 @@ export const buildObservedCodexQuotaState = (
     creditsHasCredits: observedQuota?.creditsHasCredits ?? null,
     creditsUnlimited: observedQuota?.creditsUnlimited ?? null,
     creditsBalance: observedQuota?.creditsBalance ?? null,
+    creditsBalanceObservedAtMs: observedQuota?.creditsBalance
+      ? (snapshot?.timestamp_ms ?? null)
+      : null,
     rateLimitReachedType: observedQuota?.rateLimitReachedType ?? null,
     primaryOverSecondaryLimitPercent: observedQuota?.primaryOverSecondaryLimitPercent ?? null,
     observedFromUsageHeaders: true,
@@ -606,26 +602,73 @@ export type CodexResetCreditExpiryInfo = {
   id: string;
   expiresAt: string;
   expiresAtMs: number;
+  grantedAt: string | null;
+  grantedAtMs: number | null;
+  title: string | null;
+  description: string | null;
 };
 
 export const getSortedCodexResetCreditExpiries = (
   credits: CodexRateLimitResetCredit[] | undefined,
   nowMs = Date.now()
-): CodexResetCreditExpiryInfo[] =>
-  (credits ?? [])
-    .map((credit, index) => {
-      const expiresAt = String(credit.expiresAt ?? '').trim();
-      const expiresAtMs = expiresAt ? new Date(expiresAt).getTime() : Number.NaN;
-      if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return null;
-      return {
-        id: String(credit.id || index),
-        expiresAt,
-        expiresAtMs,
-      };
-    })
-    .filter((credit): credit is CodexResetCreditExpiryInfo => Boolean(credit))
-    .sort((left, right) => left.expiresAtMs - right.expiresAtMs || left.id.localeCompare(right.id));
+): CodexResetCreditExpiryInfo[] => {
+  const byId = new Map<string, CodexResetCreditExpiryInfo>();
+  const conflictingIds = new Set<string>();
 
+  for (const credit of credits ?? []) {
+    const id = normalizeStringValue(credit.id);
+    if (!id) continue;
+    if (credit.resetType && credit.resetType.trim().toLowerCase() !== 'codex_rate_limits') {
+      continue;
+    }
+    if (credit.status && credit.status.trim().toLowerCase() !== 'available') {
+      continue;
+    }
+    const expiresAt = normalizeStringValue(credit.expiresAt);
+    const expiresAtMs = expiresAt ? parseCodexResetCreditTimestampMs(expiresAt) : null;
+    if (!expiresAt || expiresAtMs === null || expiresAtMs <= nowMs) {
+      continue;
+    }
+    const grantedAt = normalizeStringValue(credit.grantedAt);
+    let grantedAtMs: number | null = null;
+    if (grantedAt !== null) {
+      grantedAtMs = parseCodexResetCreditTimestampMs(grantedAt);
+      if (grantedAtMs === null) {
+        continue;
+      }
+    }
+
+    const entry: CodexResetCreditExpiryInfo = {
+      id,
+      expiresAt,
+      expiresAtMs,
+      grantedAt,
+      grantedAtMs,
+      title: normalizeStringValue(credit.title),
+      description: normalizeStringValue(credit.description),
+    };
+
+    if (conflictingIds.has(id)) {
+      continue;
+    }
+    const existing = byId.get(id);
+    if (existing) {
+      const same =
+        existing.expiresAtMs === entry.expiresAtMs &&
+        existing.grantedAtMs === entry.grantedAtMs &&
+        existing.title === entry.title &&
+        existing.description === entry.description;
+      if (!same) {
+        byId.delete(id);
+        conflictingIds.add(id);
+      }
+      continue;
+    }
+    byId.set(id, entry);
+  }
+
+  return Array.from(byId.values()).sort(compareConsumableCodexResetCredits);
+};
 export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
   type: 'claude',
   i18nPrefix: 'claude_quota',
@@ -719,6 +762,7 @@ export const CODEX_CONFIG: QuotaConfig<CodexQuotaState, CodexQuotaData> = {
       creditsHasCredits: data.creditsHasCredits,
       creditsUnlimited: data.creditsUnlimited,
       creditsBalance: data.creditsBalance,
+      creditsBalanceObservedAtMs: data.creditsBalanceObservedAtMs ?? null,
       creditsOverageLimitReached: data.creditsOverageLimitReached,
       creditsApproxLocalMessages: data.creditsApproxLocalMessages,
       creditsApproxCloudMessages: data.creditsApproxCloudMessages,
@@ -768,6 +812,7 @@ export const CODEX_SUMMARY_CONFIG: QuotaConfig<CodexQuotaState, CodexQuotaData> 
       creditsHasCredits: data.creditsHasCredits,
       creditsUnlimited: data.creditsUnlimited,
       creditsBalance: data.creditsBalance,
+      creditsBalanceObservedAtMs: data.creditsBalanceObservedAtMs ?? null,
       creditsOverageLimitReached: data.creditsOverageLimitReached,
       creditsApproxLocalMessages: data.creditsApproxLocalMessages,
       creditsApproxCloudMessages: data.creditsApproxCloudMessages,
@@ -857,121 +902,6 @@ export const XAI_CONFIG: QuotaConfig<XaiQuotaState, XaiBillingSummary> = {
   buildErrorState: (message, status, file) => ({
     status: 'error',
     billing: null,
-    error: message,
-    errorStatus: status,
-    ...buildQuotaCredentialIdentity(file),
-    failedAtMs: Date.now(),
-  }),
-  scopeState: scopeCredentialQuotaState,
-};
-
-const PLUGIN_LIST_CACHE_TTL_MS = 60_000;
-
-let pluginQuotaListCache: { atMs: number; plugins: PluginListEntry[] } | null = null;
-
-const resetPluginQuotaListCache = () => {
-  pluginQuotaListCache = null;
-};
-
-const listQuotaPlugins = async (
-  requestScope?: AuthFilesApiRequestScope
-): Promise<PluginListEntry[]> => {
-  const now = Date.now();
-  if (pluginQuotaListCache && now - pluginQuotaListCache.atMs < PLUGIN_LIST_CACHE_TTL_MS) {
-    return pluginQuotaListCache.plugins;
-  }
-  try {
-    const response = await pluginsApi.list(requestScope);
-    pluginQuotaListCache = { atMs: now, plugins: response.plugins };
-    return response.plugins;
-  } catch (error: unknown) {
-    resetPluginQuotaListCache();
-    throw error;
-  }
-};
-
-export const resetPluginQuotaCacheForTest = () => {
-  resetPluginQuotaListCache();
-};
-
-/**
- * Quota config for credentials owned by CPA plugins that declare the
- * `quota_provider` capability. The plugin id is resolved from the credential
- * entry (`quota_plugin_id`) or from the plugin registry by `quota_provider`,
- * then fetched through `POST /plugins/{pluginId}/quota`.
- */
-export const PLUGIN_CONFIG: QuotaConfig<PluginQuotaState, PluginQuotaData> = {
-  type: 'plugin',
-  i18nPrefix: 'plugin_quota',
-  fetchQuota: async (file, t, requestScope) => {
-    const authIndex = readAuthFileQuotaAuthIndex(file);
-    if (!authIndex) throw new Error(t('plugin_quota.missing_auth_index'));
-
-    const quotaProvider = readAuthFileQuotaProvider(file);
-    const explicitPluginId = readAuthFileQuotaPluginId(file);
-    let pluginId = explicitPluginId;
-    let resolvedProvider = quotaProvider || null;
-    if (!pluginId) {
-      if (!quotaProvider) throw new Error(t('plugin_quota.probe_unsupported'));
-      const plugins = await listQuotaPlugins(requestScope);
-      const plugin = resolveQuotaPluginFromList(quotaProvider, plugins);
-      if (!plugin) throw new Error(t('plugin_quota.plugin_not_found', { provider: quotaProvider }));
-      pluginId = plugin.id;
-      resolvedProvider = plugin.quotaProvider ?? resolvedProvider;
-    }
-
-    const data = await pluginsApi.fetchQuota(pluginId, authIndex);
-    // Only meaningful normalized evidence counts: valid windows, a summary
-    // item with a real value (numeric zero and text count), or known
-    // subscription metadata. An all-null/invalid summary is not evidence: the
-    // refresh stays an observable failure so a previous scoped good snapshot
-    // is retained with feedback instead of being replaced by placeholders.
-    if (
-      data.groups.length === 0 &&
-      !hasMeaningfulPluginQuotaSummaryValue(data.summary) &&
-      !data.subscription
-    ) {
-      throw new Error(t('plugin_quota.empty_data'));
-    }
-    return {
-      groups: data.groups,
-      summary: data.summary,
-      subscription: data.subscription,
-      serverTimeOffsetMs: data.serverTimeOffsetMs,
-      pluginId,
-      quotaProvider: resolvedProvider,
-    };
-  },
-  getStoreKey: getQuotaCredentialStoreKey,
-  buildLoadingState: (file) => ({
-    status: 'loading',
-    groups: [],
-    summary: [],
-    subscription: null,
-    serverTimeOffsetMs: null,
-    pluginId: null,
-    quotaProvider: null,
-    ...buildQuotaCredentialIdentity(file),
-  }),
-  buildSuccessState: (data, file) => ({
-    status: 'success',
-    groups: data.groups,
-    summary: data.summary,
-    subscription: data.subscription,
-    serverTimeOffsetMs: data.serverTimeOffsetMs,
-    pluginId: data.pluginId,
-    quotaProvider: data.quotaProvider,
-    ...buildQuotaCredentialIdentity(file),
-    fetchedAtMs: Date.now(),
-  }),
-  buildErrorState: (message, status, file) => ({
-    status: 'error',
-    groups: [],
-    summary: [],
-    subscription: null,
-    serverTimeOffsetMs: null,
-    pluginId: null,
-    quotaProvider: (file ? readAuthFileQuotaProvider(file) : '') || null,
     error: message,
     errorStatus: status,
     ...buildQuotaCredentialIdentity(file),

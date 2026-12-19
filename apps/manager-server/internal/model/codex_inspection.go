@@ -18,6 +18,10 @@ const (
 	CodexInspectionAutoActionDisable = "disable"
 	CodexInspectionAutoActionDelete  = "delete"
 
+	CodexInspectionQuotaWindowModeEither   = "either"
+	CodexInspectionQuotaWindowModeFiveHour = "five_hour"
+	CodexInspectionQuotaWindowModeLong     = "long"
+
 	CodexInspectionStatusRunning     = "running"
 	CodexInspectionStatusCompleted   = "completed"
 	CodexInspectionStatusFailed      = "failed"
@@ -40,7 +44,9 @@ const (
 
 	DefaultXAIInspectionModel    = "grok-4.5"
 	DefaultXAIInspectionPrompt   = "Reply with exactly OK."
-	DefaultXAIInferenceUserAgent = "xai-grok-workspace/0.2.101"
+	DefaultXAIGrokClientVersion  = "1.0.46"
+	DefaultXAIGrokUserAgent      = "grok-pager/" + DefaultXAIGrokClientVersion + " grok-shell/" + DefaultXAIGrokClientVersion + " (macos; aarch64)"
+	DefaultXAIInferenceUserAgent = "xai-grok-workspace/" + DefaultXAIGrokClientVersion
 )
 
 type ManagerCodexInspectionConfig struct {
@@ -60,6 +66,7 @@ type ManagerCodexInspectionConfig struct {
 	XAIInferenceModel     string   `json:"xaiInferenceModel,omitempty"`
 	XAIInferencePrompt    string   `json:"xaiInferencePrompt,omitempty"`
 	UsedPercentThreshold  float64  `json:"usedPercentThreshold,omitempty"`
+	QuotaWindowMode       string   `json:"quotaWindowMode,omitempty"`
 	SampleSize            int      `json:"sampleSize,omitempty"`
 	AutoActionMode        string   `json:"autoActionMode,omitempty"`
 	AutoRecoverEnabled    bool     `json:"autoRecoverEnabled,omitempty"`
@@ -236,6 +243,7 @@ func DefaultCodexInspectionConfig() ManagerCodexInspectionConfig {
 		XAIInferenceModel:     DefaultXAIInspectionModel,
 		XAIInferencePrompt:    DefaultXAIInspectionPrompt,
 		UsedPercentThreshold:  100,
+		QuotaWindowMode:       CodexInspectionQuotaWindowModeEither,
 		SampleSize:            0,
 		AutoActionMode:        CodexInspectionAutoActionNone,
 		AutoRecoverEnabled:    false,
@@ -273,11 +281,12 @@ func NormalizeCodexInspectionConfig(input ManagerCodexInspectionConfig, fallback
 		next.Retries = input.Retries
 	}
 	next.UserAgent = valueOr(input.UserAgent, base.UserAgent)
-	next.XAIInferenceUserAgent = valueOr(input.XAIInferenceUserAgent, valueOr(base.XAIInferenceUserAgent, DefaultXAIInferenceUserAgent))
+	next.XAIInferenceUserAgent = NormalizeXAIInferenceUserAgent(input.XAIInferenceUserAgent, base.XAIInferenceUserAgent)
 	next.XAIInferenceEnabled = input.XAIInferenceEnabled
 	next.XAIInferenceModel = valueOr(input.XAIInferenceModel, valueOr(base.XAIInferenceModel, DefaultXAIInspectionModel))
 	next.XAIInferencePrompt = valueOr(input.XAIInferencePrompt, valueOr(base.XAIInferencePrompt, DefaultXAIInspectionPrompt))
 	next.UsedPercentThreshold = normalizePercent(input.UsedPercentThreshold, base.UsedPercentThreshold)
+	next.QuotaWindowMode = NormalizeCodexInspectionQuotaWindowMode(input.QuotaWindowMode, base.QuotaWindowMode)
 	if input.SampleSize >= 0 {
 		next.SampleSize = input.SampleSize
 	}
@@ -286,6 +295,36 @@ func NormalizeCodexInspectionConfig(input ManagerCodexInspectionConfig, fallback
 	// assignment explicit makes the safe false default win for legacy configs.
 	next.AutoRecoverEnabled = input.AutoRecoverEnabled
 	return next
+}
+
+// IsLegacyDefaultXAIInferenceUserAgent reports whether value matches a retired
+// built-in xAI inference User-Agent default that should upgrade automatically
+// to DefaultXAIInferenceUserAgent. Custom user agents never match.
+func IsLegacyDefaultXAIInferenceUserAgent(value string) bool {
+	switch strings.TrimSpace(value) {
+	case "xai-grok-workspace/0.2.101", "xai-grok-workspace/1.0.44":
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeXAIInferenceUserAgent upgrades empty or retired built-in default
+// xAI inference User-Agent values to DefaultXAIInferenceUserAgent while
+// preserving custom user agents verbatim.
+func NormalizeXAIInferenceUserAgent(value string, fallback string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		trimmedFallback := strings.TrimSpace(fallback)
+		if trimmedFallback == "" || IsLegacyDefaultXAIInferenceUserAgent(trimmedFallback) {
+			return DefaultXAIInferenceUserAgent
+		}
+		return trimmedFallback
+	}
+	if IsLegacyDefaultXAIInferenceUserAgent(trimmed) {
+		return DefaultXAIInferenceUserAgent
+	}
+	return trimmed
 }
 
 func NormalizeCodexInspectionSchedule(input ManagerCodexInspectionScheduleConfig, fallback ManagerCodexInspectionScheduleConfig) ManagerCodexInspectionScheduleConfig {
@@ -487,6 +526,26 @@ func NormalizeCodexInspectionAutoActionMode(value string, fallback string) strin
 			return fallback
 		}
 		return CodexInspectionAutoActionNone
+	}
+}
+
+func NormalizeCodexInspectionQuotaWindowMode(value string, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case CodexInspectionQuotaWindowModeEither:
+		return CodexInspectionQuotaWindowModeEither
+	case CodexInspectionQuotaWindowModeFiveHour:
+		return CodexInspectionQuotaWindowModeFiveHour
+	case CodexInspectionQuotaWindowModeLong:
+		return CodexInspectionQuotaWindowModeLong
+	default:
+		switch strings.ToLower(strings.TrimSpace(fallback)) {
+		case CodexInspectionQuotaWindowModeFiveHour:
+			return CodexInspectionQuotaWindowModeFiveHour
+		case CodexInspectionQuotaWindowModeLong:
+			return CodexInspectionQuotaWindowModeLong
+		default:
+			return CodexInspectionQuotaWindowModeEither
+		}
 	}
 }
 

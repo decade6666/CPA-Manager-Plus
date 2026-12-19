@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
+	settingrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
@@ -185,6 +187,7 @@ func newUpgradeAPIKeysHandler(cfg upgradeAPIKeysConfig) (*upgradeKeyWorkspace, f
 	}
 	w.keys = freshkeys.New(kRepo, cfg.Protector, freshkeys.WithSourceRuntime(w.currentRuntimeIdentity))
 	w.externalAuthority = freshkeyapply.NewExternal(kRepo, w.keys, w.resolveExternalInstall)
+	w.externalAuthority.SetExternalCommitFence(w.externalCommitFence)
 	if err := w.keys.DiscardOrphanedRotate(context.Background(), "", ""); err != nil {
 		log.Printf("Upgrade orphaned rotation sweep failed: %v", err)
 	}
@@ -343,6 +346,57 @@ func upgradeOperationHasRoutingFields(op model.UpgradeOperation) bool {
 		strings.TrimSpace(op.InferenceBasePath) != "" ||
 		op.SharedEntry ||
 		op.InferenceCommitted
+}
+
+// externalCommitFence verifies the durable External binding row inside the
+// adopted-registration transaction for the Upgrade host. It runs after the
+// inserts hold SQLite's write lock and before commit, so a binding another
+// writer replaced or moved between the snapshot and the commit rejects the
+// registration atomically.
+func (u *upgradeKeyWorkspace) externalCommitFence(
+	ctx context.Context,
+	tx *sql.Tx,
+	expected freshkeyapply.ExternalInstall,
+) error {
+	if tx == nil {
+		return freshkeyapply.ErrExternalUnavailable
+	}
+	if u.upgradeRepo == nil {
+		return freshkeyapply.ErrExternalUnavailable
+	}
+	op, found, err := u.upgradeRepo.GetTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !found || op.Stage != model.UpgradeStageComplete {
+		return freshkeyapply.ErrExternalUnavailable
+	}
+	ev, err := op.VerificationEvidence()
+	if err != nil {
+		return err
+	}
+	if !ev.Complete() || ev.TargetMode != model.UpgradeTargetExternal {
+		return freshkeyapply.ErrExternalUnavailable
+	}
+	binding, bindingFound, err := upgradeoperation.ExternalBindingTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !bindingFound || binding.ObservedAtMS <= 0 {
+		return freshkeyapply.ErrExternalUnavailable
+	}
+	if binding.Identity != ev.BindingIdentity ||
+		binding.Generation != ev.BindingGeneration ||
+		binding.ObservedAtMS != ev.BindingObservedAtMS {
+		return cpa.ErrExternalTargetMoved
+	}
+	if binding.Identity != expected.Identity {
+		return cpa.ErrExternalTargetMoved
+	}
+	if uint64(binding.ObservedAtMS) != expected.Checkpoint {
+		return freshkeyapply.ErrGeneration
+	}
+	return nil
 }
 
 func (u *upgradeKeyWorkspace) loadVerifiedOperation(ctx context.Context) (model.UpgradeOperation, model.UpgradeVerification, bool, error) {
@@ -1012,7 +1066,7 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	if strings.HasPrefix(resource, "api-keys/") && strings.Count(resource, "/") == 1 && r.Method == http.MethodPut {
+	if strings.HasPrefix(resource, "api-keys/") && strings.Count(resource, "/") == 1 && r.Method == http.MethodPut && !isAdoptExternalResource(resource) {
 		u.serveRenameKey(w, r, ev, strings.TrimPrefix(resource, "api-keys/"))
 		return
 	}
@@ -1023,6 +1077,17 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		isExternal         = ev.TargetMode == model.UpgradeTargetExternal
 		managedUnavailable bool
 	)
+	if isAdoptExternalResource(resource) && !isExternal {
+		// A non-External (Managed) installation must answer the adopt route
+		// without resolving Managed authority or running its live checks.
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	if isExternal {
 		authority = u.externalAuthority
 	} else if ev.TargetMode == model.UpgradeTargetManaged {
@@ -1043,6 +1108,8 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 	switch {
 	case strings.HasPrefix(resource, "api-keys/operations/"):
 		u.serveKeyOperation(w, r, authority, isExternal, generation, resource)
+	case isAdoptExternalResource(resource):
+		u.serveAdoptExternal(w, r, authority, isExternal, generation)
 	case resource == "api-keys/usage-summary" && r.Method == http.MethodGet:
 		if u.usage == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -1263,7 +1330,15 @@ func (u *upgradeKeyWorkspace) serveList(w http.ResponseWriter, r *http.Request, 
 		}
 		ctx = u.withExternalGate(ctx)
 	}
-	keys, unverified, err := authority.ObservedKeyList(ctx, generation)
+	var summary *freshkeyapply.ExternalUnmanagedSummary
+	var keys []freshkeys.Key
+	var unverified bool
+	var err error
+	if isExternal {
+		keys, unverified, summary, err = authority.ObservedExternalKeyListWithUnmanaged(ctx, generation, u.newAdminKeyMatcher(r.Context(), r))
+	} else {
+		keys, unverified, err = authority.ObservedKeyList(ctx, generation)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, errExternalCredentialWaitCancelled):
@@ -1297,11 +1372,30 @@ func (u *upgradeKeyWorkspace) serveList(w http.ResponseWriter, r *http.Request, 
 		cancel()
 	}
 	writeFreshJSON(w, struct {
-		Keys                []freshkeys.Key `json:"keys"`
-		GatewayPending      bool            `json:"gatewayPending"`
-		RevocationAvailable bool            `json:"revocationAvailable"`
-		PresenceUnverified  bool            `json:"presenceUnverified"`
-	}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified})
+		Keys                []freshkeys.Key                         `json:"keys"`
+		GatewayPending      bool                                    `json:"gatewayPending"`
+		RevocationAvailable bool                                    `json:"revocationAvailable"`
+		PresenceUnverified  bool                                    `json:"presenceUnverified"`
+		ExternalUnmanaged   *freshkeyapply.ExternalUnmanagedSummary `json:"externalUnmanaged,omitempty"`
+	}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, summary})
+}
+
+// serveAdoptExternal is the Upgrade host's one-click adopt route, sharing the
+// exact refusal table and response shape with the Fresh host.
+func (u *upgradeKeyWorkspace) serveAdoptExternal(
+	w http.ResponseWriter,
+	r *http.Request,
+	authority *freshkeyapply.Service,
+	isExternal bool,
+	generation uint64,
+) {
+	serveAdoptExternalKeys(
+		w, r, authority, isExternal, generation,
+		u.precheckExternal,
+		u.withExternalGate,
+		u.newAdminKeyMatcher,
+		u.wakeProjection,
+	)
 }
 
 func (u *upgradeKeyWorkspace) serveRenameKey(w http.ResponseWriter, r *http.Request, ev model.UpgradeVerification, id string) {
@@ -1445,8 +1539,9 @@ func (u *upgradeKeyWorkspace) serveCreate(
 	var req struct {
 		RequestID string  `json:"requestId"`
 		Name      *string `json:"name"`
+		Secret    *string `json:"secret"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	d.DisallowUnknownFields()
 	if d.Decode(&req) != nil || !freshkeys.ValidRequestID(req.RequestID) || d.Decode(new(any)) != io.EOF {
 		w.WriteHeader(http.StatusBadRequest)
@@ -1457,8 +1552,27 @@ func (u *upgradeKeyWorkspace) serveCreate(
 		rawName = *req.Name
 	}
 	if _, ok := freshkeys.ValidKeyName(rawName); !ok {
-		w.WriteHeader(http.StatusBadRequest)
+		writeCreateKeyError(w, http.StatusBadRequest, "client_key_name_invalid", "", nil, nil)
 		return
+	}
+	rawSecret := ""
+	if req.Secret != nil {
+		rawSecret = *req.Secret
+	}
+	if rawSecret != "" {
+		if !model.ValidCustomClientKey(rawSecret) {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
+		}
+		matchedAdmin, adminErr := u.secretMatchesAdminKey(r.Context(), r, rawSecret)
+		if adminErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if matchedAdmin {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_matches_admin_key", "", nil, nil)
+			return
+		}
 	}
 	ctx := r.Context()
 	if isExternal {
@@ -1489,13 +1603,19 @@ func (u *upgradeKeyWorkspace) serveCreate(
 	if runtimeID != "" {
 		createCtx = withUpgradeRuntimeIdentity(createCtx, runtimeID)
 	}
-	result, created, err := u.keys.CreateNamed(createCtx, req.RequestID, rawName)
+	result, created, err := u.keys.CreateWithSecret(createCtx, req.RequestID, rawName, rawSecret)
 	if err != nil {
 		switch {
 		case errors.Is(err, freshkeys.ErrRequest):
 			w.WriteHeader(http.StatusBadRequest)
+		case errors.Is(err, freshkeys.ErrSecretInvalid):
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+		case errors.Is(err, freshkeys.ErrSecretRetired):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_retired", "", nil, nil)
+		case errors.Is(err, freshkeys.ErrDuplicate):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_duplicate", "", nil, nil)
 		case errors.Is(err, freshkeys.ErrConflict), errors.Is(err, freshkeys.ErrRetired):
-			w.WriteHeader(http.StatusConflict)
+			writeCreateKeyError(w, http.StatusConflict, "key_operation_conflict", "", nil, nil)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -1636,13 +1756,33 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		return
 	}
 	var req struct {
-		RequestID string `json:"requestId"`
+		RequestID string  `json:"requestId"`
+		Secret    *string `json:"secret"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	d.DisallowUnknownFields()
 	if d.Decode(&req) != nil || !freshkeys.ValidRequestID(req.RequestID) || d.Decode(new(any)) != io.EOF || !freshkeys.ValidRequestID(targetID) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
+	}
+	rawSecret := ""
+	if req.Secret != nil {
+		rawSecret = *req.Secret
+	}
+	if rawSecret != "" {
+		if !model.ValidCustomClientKey(rawSecret) {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
+		}
+		matchedAdmin, adminErr := u.secretMatchesAdminKey(r.Context(), r, rawSecret)
+		if adminErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if matchedAdmin {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_matches_admin_key", "", nil, nil)
+			return
+		}
 	}
 
 	ctx := r.Context()
@@ -1696,7 +1836,7 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		ctx = u.withExternalGate(ctx)
 	}
 
-	staged, created, opRes, applyErr := authority.ApplyStagedRotate(ctx, req.RequestID, targetID, generation)
+	staged, created, opRes, applyErr := authority.ApplyStagedRotateWithSecret(ctx, req.RequestID, targetID, generation, rawSecret)
 	if opRes.Operation == nil && applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
@@ -1706,8 +1846,20 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		case errors.Is(applyErr, freshkeys.ErrRequest):
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		case errors.Is(applyErr, freshkeys.ErrSecretInvalid):
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
 		case errors.Is(applyErr, freshkeys.ErrNotFound):
 			w.WriteHeader(http.StatusNotFound)
+			return
+		case errors.Is(applyErr, freshkeys.ErrSameSecret):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_same_as_current", "", nil, nil)
+			return
+		case errors.Is(applyErr, freshkeys.ErrSecretRetired):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_retired", "", nil, nil)
+			return
+		case errors.Is(applyErr, freshkeys.ErrDuplicate):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_duplicate", "", nil, nil)
 			return
 		case errors.Is(applyErr, freshkeys.ErrConflict), errors.Is(applyErr, freshkeys.ErrRetired), errors.Is(applyErr, keyrepo.ErrConflict):
 			existing, detailErr := u.keys.Detail(r.Context(), targetID)
@@ -1808,6 +1960,60 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		resp.CreatedSecret = staged.NewSecret
 	}
 	writeFreshJSON(w, resp)
+}
+
+func (u *upgradeKeyWorkspace) secretMatchesAdminKey(ctx context.Context, r *http.Request, secret string) (bool, error) {
+	if secret == "" {
+		return false, nil
+	}
+	if r != nil {
+		if bearer := security.ExtractBearerToken(r.Header.Get("Authorization")); bearer != "" &&
+			subtle.ConstantTimeCompare([]byte(secret), []byte(bearer)) == 1 {
+			return true, nil
+		}
+	}
+	if u == nil || u.db == nil {
+		return false, nil
+	}
+	cred, ok, err := settingrepo.New(u.db).LoadAdminCredential(ctx)
+	if err != nil {
+		return false, err
+	}
+	if ok && security.VerifyAdminKey(cred, secret) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// newAdminKeyMatcher resolves the request's Admin Key predicate once per
+// request, so an External key list scan does not reload the credential for
+// every candidate.
+func (u *upgradeKeyWorkspace) newAdminKeyMatcher(ctx context.Context, r *http.Request) func(string) (bool, error) {
+	bearer := ""
+	if r != nil {
+		bearer = security.ExtractBearerToken(r.Header.Get("Authorization"))
+	}
+	var cred model.AdminCredential
+	var ok bool
+	var loadErr error
+	if u != nil && u.db != nil {
+		cred, ok, loadErr = settingrepo.New(u.db).LoadAdminCredential(ctx)
+	}
+	return func(secret string) (bool, error) {
+		if secret == "" {
+			return false, nil
+		}
+		if bearer != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(bearer)) == 1 {
+			return true, nil
+		}
+		if loadErr != nil {
+			return false, loadErr
+		}
+		if ok && security.VerifyAdminKey(cred, secret) {
+			return true, nil
+		}
+		return false, nil
+	}
 }
 
 func (u *upgradeKeyWorkspace) servePreflight(

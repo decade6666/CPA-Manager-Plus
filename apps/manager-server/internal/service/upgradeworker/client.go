@@ -368,12 +368,19 @@ func (v *PreparedCredentialVerifier) load(ctx context.Context) (model.AdminCrede
 	if err := upgrade.ValidateScratchDir(v.scratchDir, "", filepath.Dir(v.databasePath)); err != nil {
 		return model.AdminCredential{}, "", "", err
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, v.snapshotOpener(), v.databasePath, v.scratchDir)
-	if err != nil {
+	var (
+		cred   model.AdminCredential
+		srcRev string
+		opRev  string
+	)
+	if err := upgrade.WithSnapshotRetry(ctx, v.snapshotOpener(), v.databasePath, v.scratchDir, func(snapshot *upgrade.Snapshot) error {
+		var readErr error
+		cred, srcRev, opRev, readErr = loadPreparedCredentialFromDB(ctx, snapshot.DB())
+		return readErr
+	}); err != nil {
 		return model.AdminCredential{}, "", "", err
 	}
-	defer snapshot.Close()
-	return loadPreparedCredentialFromDB(ctx, snapshot.DB())
+	return cred, srcRev, opRev, nil
 }
 
 // HasPreparedIdentity admits only discovery of the upgrade surface. It does
@@ -385,10 +392,13 @@ func (v *PreparedCredentialVerifier) HasPreparedIdentity(ctx context.Context) bo
 	if err := upgrade.ValidateScratchDir(v.scratchDir, "", filepath.Dir(v.databasePath)); err != nil {
 		return false
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, v.snapshotOpener(), v.databasePath, v.scratchDir)
+	var valid bool
+	err := upgrade.WithSnapshotRetry(ctx, v.snapshotOpener(), v.databasePath, v.scratchDir, func(snapshot *upgrade.Snapshot) error {
+		valid = ValidPreparedOperationInDB(ctx, snapshot.DB())
+		return nil
+	})
 	if err == nil {
-		defer snapshot.Close()
-		return ValidPreparedOperationInDB(ctx, snapshot.DB())
+		return valid
 	}
 	if !errors.Is(err, os.ErrPermission) {
 		return false
@@ -397,8 +407,11 @@ func (v *PreparedCredentialVerifier) HasPreparedIdentity(ctx context.Context) bo
 	if err != nil {
 		return false
 	}
-	defer base.Close()
-	return ValidPreparedOperationInDB(ctx, base.DB())
+	valid = ValidPreparedOperationInDB(ctx, base.DB())
+	if closeErr := base.Close(); closeErr != nil {
+		return false
+	}
+	return valid
 }
 
 func extractInheritedCredential(headerOrKey string) (string, bool) {
@@ -486,7 +499,7 @@ func NewClient(socket, publicOrigin string) *Client {
 		MaxConnsPerHost:       8,
 		MaxIdleConnsPerHost:   2,
 		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 35 * time.Second,
+		ResponseHeaderTimeout: 55 * time.Second,
 	}
 	uploadTransport := &http.Transport{
 		DialContext:         dial,
@@ -495,7 +508,7 @@ func NewClient(socket, publicOrigin string) *Client {
 		IdleConnTimeout:     30 * time.Second,
 	}
 	return &Client{
-		http:         &http.Client{Transport: standardTransport, Timeout: 40 * time.Second, CheckRedirect: noRedirect},
+		http:         &http.Client{Transport: standardTransport, Timeout: 60 * time.Second, CheckRedirect: noRedirect},
 		uploadHTTP:   &http.Client{Transport: uploadTransport, Timeout: 16 * time.Minute, CheckRedirect: noRedirect},
 		PublicOrigin: publicOrigin,
 	}

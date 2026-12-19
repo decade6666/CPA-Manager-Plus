@@ -64,8 +64,8 @@
           "methods": { "const": ["GET", "HEAD"] },
           "blob": {
             "enum": [
-              "ca89e52265a23f82120f18e82864e9565b93dbca",
-              "92cfe10552efc4dfbb6066ece5701229f1fd53f3"
+              "563aca11ad2e5d544609c4aeb38f55723533bc24",
+              "79ad673aa0d426d7de5818619e0207650027b2c8"
             ]
           },
           "mime": { "enum": ["image/x-icon", "image/png"] },

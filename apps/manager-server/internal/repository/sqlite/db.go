@@ -4,11 +4,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -46,15 +50,35 @@ func OpenTrackedWithOptions(options Options) (*sql.DB, func(), error) {
 	return openTrackedWithMigrator(options, Migrate)
 }
 
+// PlatformVFSReady verifies that the platform SQLite VFS safety guard is active
+// before any direct SQLite open that can create or map local sidecar files.
+func PlatformVFSReady() error {
+	return platformVFSReady()
+}
+
 func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql.DB, func(), error) {
+	if err := platformVFSReady(); err != nil {
+		return nil, nil, err
+	}
 	dbPath, err := filepath.Abs(options.Path)
 	if err != nil {
 		return nil, nil, err
 	}
+	dbPath = filepath.Clean(dbPath)
+
+	unlock := lockDatabaseMigration(dbPath)
+	defer unlock()
+
 	if err := ensureDatabaseParentDirectory(filepath.Dir(dbPath)); err != nil {
 		return nil, nil, err
 	}
-	precreated := preparePrivateDatabaseFile(dbPath)
+	precreated, err := preparePrivateDatabaseFile(dbPath)
+	if err != nil {
+		if precreated {
+			removeEmptyPrecreatedFile(dbPath)
+		}
+		return nil, nil, enrichOpenError(dbPath, err)
+	}
 	baseConnector, err := NewConnector(dbPath)
 	if err != nil {
 		if precreated {
@@ -67,20 +91,77 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	db.SetMaxOpenConns(options.maxOpenConns())
 	db.SetMaxIdleConns(options.maxIdleConns())
 	db.SetConnMaxIdleTime(options.connMaxIdleTime())
-	if err := migrate(db); err != nil {
-		_ = db.Close()
-		waitClosed()
-		if precreated {
-			removeEmptyPrecreatedFile(dbPath)
+	completed := false
+	defer func() {
+		if !completed {
+			_ = db.Close()
+			waitClosed()
+			if precreated {
+				removeEmptyPrecreatedFile(dbPath)
+			}
 		}
+	}()
+	if err := runMigrateWithBusyRetry(db, migrate); err != nil {
 		return nil, nil, enrichOpenError(dbPath, err)
 	}
 	if err := enforcePrivateDatabaseFiles(dbPath); err != nil {
-		_ = db.Close()
-		waitClosed()
 		return nil, nil, err
 	}
+	completed = true
 	return db, waitClosed, nil
+}
+
+// databaseMigrationLocks serializes opens and schema migrations per cleaned
+// absolute database path within the current process.
+//
+// Why this spans file preparation through post-migration enforcement:
+//   - Migrate plans derived-table rebuilds from schema inspections taken before
+//     its write transactions, so concurrent migrations of one database must
+//     not interleave.
+//   - Concurrent first-time opens on a missing database would otherwise race on
+//     preparePrivateDatabaseFile and removeEmptyPrecreatedFile (for example, a
+//     failing opener unlinking a zero-byte file underneath an active opener).
+//
+// Limitations of path-based locking:
+//   - Keys are normalized with filepath.Abs + filepath.Clean only; path-based
+//     locking does not unify filesystem aliases (symlinks, bind mounts, hard
+//     links, or Windows short/UNC path variants) or case differences on
+//     case-insensitive filesystems such as Windows or macOS. (Private open
+//     enforcement already refuses symlinked and hard-linked database members.)
+//   - Serialization applies within this process only; cross-process contention
+//     and external SQLite handles continue to rely on SQLite file locking,
+//     busy_timeout, and runMigrateWithBusyRetry.
+var databaseMigrationLocks = struct {
+	sync.Mutex
+	byPath map[string]*databaseMigrationLock
+}{byPath: make(map[string]*databaseMigrationLock)}
+
+type databaseMigrationLock struct {
+	sync.Mutex
+	refs int
+}
+
+func lockDatabaseMigration(dbPath string) func() {
+	key := filepath.Clean(dbPath)
+	databaseMigrationLocks.Lock()
+	lock := databaseMigrationLocks.byPath[key]
+	if lock == nil {
+		lock = &databaseMigrationLock{}
+		databaseMigrationLocks.byPath[key] = lock
+	}
+	lock.refs++
+	databaseMigrationLocks.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		databaseMigrationLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(databaseMigrationLocks.byPath, key)
+		}
+		databaseMigrationLocks.Unlock()
+	}
 }
 
 func ensureDatabaseParentDirectory(dir string) error {
@@ -93,48 +174,80 @@ func ensureDatabaseParentDirectory(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-func preparePrivateDatabaseFile(dbPath string) bool {
-	info, err := os.Lstat(dbPath)
-	if errors.Is(err, os.ErrNotExist) {
-		f, createErr := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if createErr != nil {
-			return false
-		}
-		_ = f.Close()
-		_ = os.Chmod(dbPath, 0o600)
-		return true
+func preparePrivateDatabaseFile(dbPath string) (bool, error) {
+	if _, err := os.Lstat(dbPath); err == nil {
+		return false, enforcePrivateDatabaseFiles(dbPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 != 0 {
-		_ = os.Chmod(dbPath, 0o600)
-		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if sideInfo, sideErr := os.Lstat(dbPath + suffix); sideErr == nil && sideInfo.Mode().IsRegular() {
-				_ = os.Chmod(dbPath+suffix, 0o600)
-			}
-		}
+	// Inspect any pre-existing -wal, -shm, or -journal sidecars before creating
+	// a fresh main database file or allowing SQLite to open/truncate sidecars.
+	if err := enforcePrivateDatabaseFiles(dbPath); err != nil {
+		return false, err
 	}
-	return false
+	file, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		if closeErr := file.Close(); closeErr != nil {
+			return true, closeErr
+		}
+		return true, enforcePrivateDatabaseFiles(dbPath)
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return false, err
+	}
+	return false, enforcePrivateDatabaseFiles(dbPath)
 }
 
 func removeEmptyPrecreatedFile(dbPath string) {
-	if info, err := os.Lstat(dbPath); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+	if info, err := processlock.InspectRegularSingleLink(dbPath); err == nil && info.Size() == 0 {
 		_ = os.Remove(dbPath)
 	}
 }
 
+// errRefusedDatabaseMember marks a database or sidecar refused by the private
+// open path: the file was a symlink or otherwise not the regular, single-link
+// file this store owns. It wraps the syscall-level cause for diagnostics.
+var errRefusedDatabaseMember = errors.New("manager database member refused")
+
+// Tighten through a validated descriptor, not a second path lookup that could
+// follow a swapped-in symlink or change another name of a hard-linked inode.
+func tightenPrivateDatabaseMember(path string) error {
+	info, err := processlock.InspectRegularSingleLink(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)
+	}
+	// Never open and close a descriptor when the member already carries the
+	// tight permissions enforceable on this platform: closing any descriptor to
+	// an open SQLite database or -shm inode in the same process drops POSIX fcntl
+	// record locks held by active connections.
+	if databaseMemberPermissionsTight(info) {
+		return nil
+	}
+	file, err := openDatabaseFileNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)
+	}
+	defer func() { _ = file.Close() }()
+	if err := processlock.OpenedDatabase(file, info); err != nil {
+		return err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.Mode().IsRegular() {
+		return processlock.ErrInvalidLockFile
+	}
+	if databaseMemberPermissionsTight(opened) {
+		return nil
+	}
+	return file.Chmod(0o600)
+}
+
 func enforcePrivateDatabaseFiles(dbPath string) error {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		candidate := dbPath + suffix
-		info, err := os.Lstat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err := tightenPrivateDatabaseMember(dbPath + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
-		}
-		if info.Mode().IsRegular() {
-			if err := os.Chmod(candidate, 0o600); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -157,6 +270,61 @@ func enrichOpenError(dbPath string, err error) error {
 	return err
 }
 
+const (
+	migrateBusyRetryBudget = 12 * time.Second
+	migrateBusyBackoffMin  = 25 * time.Millisecond
+	migrateBusyBackoffMax  = 250 * time.Millisecond
+)
+
+func runMigrateWithBusyRetry(db *sql.DB, migrate func(*sql.DB) error) error {
+	deadline := time.Now().Add(migrateBusyRetryBudget)
+	backoff := migrateBusyBackoffMin
+	for {
+		err := migrate(db)
+		if err == nil || !isSQLiteBusyOrLocked(err) {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		delay := jitteredBackoff(backoff)
+		if delay > remaining {
+			delay = remaining
+		}
+		time.Sleep(delay)
+		backoff = min(backoff*2, migrateBusyBackoffMax)
+	}
+}
+
+func jitteredBackoff(base time.Duration) time.Duration {
+	half := base / 2
+	if half <= 0 {
+		return base
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func isSQLiteBusyOrLocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	switch sqliteErr.Code() {
+	case sqlite3.SQLITE_BUSY,
+		sqlite3.SQLITE_BUSY_RECOVERY,
+		sqlite3.SQLITE_BUSY_SNAPSHOT,
+		sqlite3.SQLITE_LOCKED,
+		sqlite3.SQLITE_LOCKED_SHAREDCACHE:
+		return true
+	default:
+		return false
+	}
+}
+
 // openDiagnostic maps a SQLite result code to startup context, or returns an
 // empty string when the code needs no extra context.
 func openDiagnostic(code int, dbPath string) string {
@@ -175,10 +343,7 @@ func dataSourceName(path string) string {
 	if !strings.HasPrefix(uriPath, "/") {
 		uriPath = "/" + uriPath
 	}
-	dsn := &url.URL{
-		Scheme: "file",
-		Path:   uriPath,
-	}
+	dsn := &url.URL{Scheme: "file", Path: uriPath}
 	query := dsn.Query()
 	query.Add("_txlock", "immediate")
 	query.Add("_pragma", "busy_timeout(5000)")

@@ -1,4 +1,4 @@
-# Official v8 pin shared by the default bundle and private amd64 proofs.
+# Official v8 pin shared by the default bundle and private amd64/arm64 proofs.
 # No version/hash override is accepted for this pin.
 FROM --platform=$BUILDPLATFORM alpine:3.21 AS cpa-v8-download
 
@@ -19,16 +19,16 @@ RUN set -eu; \
     test "$TARGETOS" = "linux"; \
     case "$TARGETARCH" in \
       amd64) asset_arch="amd64"; \
-        archive_sha256="4cd593251db85e50c820f42e6ea5cecdd05f902201d3dbdb025671d4f306a123"; \
-        executable_sha256="e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7" ;; \
+        archive_sha256="bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77"; \
+        executable_sha256="1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c" ;; \
       arm64) asset_arch="aarch64"; \
-        archive_sha256="62c136d7c6ee03cedebaad4be3e7fb9bcf14d095c96597fd92e68554c2a785c5"; \
-        executable_sha256="4a5b43cc3700d36c72b7c1953e9b11eca0888c13b789ea2f99471117504a7d5d" ;; \
+        archive_sha256="2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9"; \
+        executable_sha256="27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f" ;; \
       *) echo "unsupported official CPA v8 target: $TARGETOS/$TARGETARCH (no v7 fallback)" >&2; exit 1 ;; \
     esac; \
-    asset_name="CLIProxyAPI_8.0.55_linux_${asset_arch}.tar.gz"; \
+    asset_name="CLIProxyAPI_8.1.29_linux_${asset_arch}.tar.gz"; \
     apk add --no-cache ca-certificates wget; \
-    wget -qO "/tmp/${asset_name}" "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.0.55/${asset_name}"; \
+    wget -qO "/tmp/${asset_name}" "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.29/${asset_name}"; \
     printf '%s  %s\n' "$archive_sha256" "/tmp/${asset_name}" | sha256sum -c -; \
     mkdir -p /out; \
     tar -xOzf "/tmp/${asset_name}" cli-proxy-api > /out/cli-proxy-api; \
@@ -36,11 +36,11 @@ RUN set -eu; \
     tar -xOzf "/tmp/${asset_name}" LICENSE > /out/CPA-LICENSE; \
     test -s /out/CPA-LICENSE; \
     chmod 0755 /out/cli-proxy-api; \
-    printf '{"schemaVersion":1,"engine":"cpa","version":"8.0.55","artifactId":"sha256:%s"}\n' \
+    printf '{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":"sha256:%s"}\n' \
       "$executable_sha256" > /out/cpa-artifact.json; \
     chmod 0444 /out/cpa-artifact.json /out/CPA-LICENSE
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS supervisor-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS supervisor-build
 
 ARG VERSION
 ARG SOURCE_COMMIT
@@ -85,20 +85,26 @@ COPY package*.json ./
 COPY apps/web/package.json ./apps/web/package.json
 RUN npm ci
 RUN apk add --no-cache python3
-COPY bin/release/collect-third-party-licenses.py /collect-third-party-licenses.py
-COPY bin/release/third-party-license-sources/ /third-party-license-sources/
-RUN python3 /collect-third-party-licenses.py web --root /app --output /out/licenses/web
+# The Web build embeds the CPAMP MIT license and production Web notices into
+# the Full Web and Panel Lite bundles from these repository-layout sources.
+COPY LICENSE ./LICENSE
+COPY bin/release/collect-third-party-licenses.py ./bin/release/collect-third-party-licenses.py
+COPY bin/release/third-party-license-sources/ ./bin/release/third-party-license-sources/
+RUN python3 ./bin/release/collect-third-party-licenses.py web --root /app --output /out/licenses/web
 COPY apps/web ./apps/web
 # Full Web TypeScript tests import this source-shared R1 fixture.
 # Keep the in-image module path identical to the repository layout.
 COPY tests/fixtures/r1-embedded-api-transport.json ./tests/fixtures/r1-embedded-api-transport.json
+# The Panel Lite artifact check compares its inline icons with the canonical assets.
+COPY apps/manager-server/internal/httpapi/web/apple-touch-icon.png ./apps/manager-server/internal/httpapi/web/apple-touch-icon.png
+COPY apps/manager-server/internal/httpapi/web/favicon.ico ./apps/manager-server/internal/httpapi/web/favicon.ico
 COPY bin/build ./bin/build
 COPY bin/release/hash-fullweb.mjs ./bin/release/hash-fullweb.mjs
 WORKDIR /app/apps/web
 RUN VERSION="$VERSION" npm run build
 RUN mkdir -p /out && node /app/bin/release/hash-fullweb.mjs /app/apps/web/dist/fullweb /out/fullweb-manifest.json
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS service-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS service-build
 ARG VERSION
 ARG SOURCE_COMMIT
 # Fail closed on malformed identity before the Go build and license collection.
@@ -142,7 +148,7 @@ FROM service-build AS web-package-test
 RUN CPAMP_FULLWEB_PACKAGED_TEST=1 go test -run '^TestPackagedFullWeb(Dist|Manifest)$' ./internal/httpapi
 RUN go test -run '^TestR1EmbeddedPublicAPITransportFixture$' ./internal/domain/routing
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS ingress-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS ingress-build
 ARG VERSION
 ARG SOURCE_COMMIT
 ARG TARGETOS
@@ -304,7 +310,7 @@ EXPOSE 18317
 HEALTHCHECK --interval=5s --timeout=3s --retries=3 CMD ["sh", "-c", "nc -z 127.0.0.1 18317 && nc -z 127.0.0.1 18319 && nc -z 127.0.0.1 9081"]
 ENTRYPOINT ["/usr/local/bin/cpamp-launcher"]
 
-# Default v2 full bundle: slim + official pinned CPA v8.0.55.
+# Default v2 full bundle: slim + official pinned CPA v8.1.29.
 FROM slim AS full
 COPY --from=cpa-v8-download /out/cli-proxy-api /usr/local/bin/cli-proxy-api
 COPY --from=full-evidence /image/usr/local/share/licenses/cli-proxy-api/LICENSE /usr/local/share/licenses/cli-proxy-api/LICENSE

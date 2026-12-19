@@ -212,8 +212,6 @@ export interface UsageDetail {
   reasoningEffort?: string;
   service_tier?: string;
   serviceTier?: string;
-  effective_service_tier?: string;
-  effectiveServiceTier?: string;
   request_service_tier?: string;
   requestServiceTier?: string;
   response_service_tier?: string;
@@ -630,6 +628,41 @@ export const normalizeCacheAccounting = (input: {
   };
 };
 
+const isReasoningSeparateFromOutput = (context: CacheInputContext): boolean => {
+  const normalizeText = (value: unknown): string =>
+    typeof value === 'string' ? value.trim().toLowerCase() : '';
+  for (const modelValue of [context.resolvedModel, context.requestedModel, context.displayModel]) {
+    const model = normalizeText(modelValue);
+    if (!model) continue;
+    if (model.includes('gemini')) return true;
+    if (
+      model.includes('claude') ||
+      model.includes('anthropic') ||
+      model.includes('gpt-') ||
+      model.includes('openai') ||
+      model.includes('o1') ||
+      model.includes('o3') ||
+      model.includes('o4') ||
+      model.includes('codex')
+    ) {
+      return false;
+    }
+  }
+  for (const fieldValue of [context.executorType, context.provider, context.providerSnapshot]) {
+    const field = normalizeText(fieldValue);
+    if (!field) continue;
+    if (
+      field.includes('gemini') ||
+      field.includes('aistudio') ||
+      field.includes('ai_studio') ||
+      field.includes('ai-studio')
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export type CacheHitMetricsInput = {
   modelName?: string;
   inputTokens: unknown;
@@ -845,20 +878,21 @@ const readTokens = (detail: Record<string, unknown>, modelName: string): UsageTo
   const tokensRaw = isRecord(detail.tokens) ? detail.tokens : {};
   const cacheReadTokens = readFirstTokenNumber(tokensRaw, CACHE_READ_TOKEN_KEYS);
   const cacheCreationTokens = readFirstTokenNumber(tokensRaw, CACHE_CREATION_TOKEN_KEYS);
+  const context: CacheInputContext = {
+    explicitMode:
+      tokensRaw.cache_input_mode ??
+      tokensRaw.cacheInputMode ??
+      detail.cache_input_mode ??
+      detail.cacheInputMode,
+    executorType: detail.executor_type ?? detail.executorType,
+    provider: detail.provider,
+    providerSnapshot: detail.auth_provider_snapshot ?? detail.authProviderSnapshot,
+    resolvedModel: detail.resolved_model ?? detail.resolvedModel,
+    requestedModel: detail.requested_model ?? detail.requestedModel ?? detail.alias,
+    displayModel: modelName,
+  };
   const accounting = normalizeCacheAccounting({
-    context: {
-      explicitMode:
-        tokensRaw.cache_input_mode ??
-        tokensRaw.cacheInputMode ??
-        detail.cache_input_mode ??
-        detail.cacheInputMode,
-      executorType: detail.executor_type ?? detail.executorType,
-      provider: detail.provider,
-      providerSnapshot: detail.auth_provider_snapshot ?? detail.authProviderSnapshot,
-      resolvedModel: detail.resolved_model ?? detail.resolvedModel,
-      requestedModel: detail.requested_model ?? detail.requestedModel ?? detail.alias,
-      displayModel: modelName,
-    },
+    context,
     inputTokens: tokensRaw.input_tokens ?? tokensRaw.inputTokens,
     cachedTokens: tokensRaw.cached_tokens ?? tokensRaw.cachedTokens,
     cacheTokens: tokensRaw.cache_tokens ?? tokensRaw.cacheTokens,
@@ -870,7 +904,9 @@ const readTokens = (detail: Record<string, unknown>, modelName: string): UsageTo
   const reasoningTokens = toFiniteNumber(tokensRaw.reasoning_tokens ?? tokensRaw.reasoningTokens);
   const explicitTotalTokens = toFiniteNumber(tokensRaw.total_tokens ?? tokensRaw.totalTokens);
   const totalTokens =
-    explicitTotalTokens > 0 ? explicitTotalTokens : inputTokens + outputTokens + reasoningTokens;
+    explicitTotalTokens > 0
+      ? explicitTotalTokens
+      : inputTokens + outputTokens + (isReasoningSeparateFromOutput(context) ? reasoningTokens : 0);
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
@@ -975,10 +1011,7 @@ export function collectUsageDetails(usageData: unknown): UsageDetail[] {
           latency_ms: latencyMs ?? undefined,
           ttft_ms: ttftMs ?? undefined,
           request_service_tier: readDetailString(
-            detailRaw.request_service_tier ??
-              detailRaw.requestServiceTier ??
-              detailRaw.effective_service_tier ??
-              detailRaw.effectiveServiceTier
+            detailRaw.request_service_tier ?? detailRaw.requestServiceTier
           ),
           response_service_tier: readDetailString(
             detailRaw.response_service_tier ?? detailRaw.responseServiceTier
@@ -1111,10 +1144,7 @@ export function collectUsageDetailsWithEndpoint(usageData: unknown): UsageDetail
           requested_model: requestedModel,
           resolved_model: readDetailString(detailRaw.resolved_model ?? detailRaw.resolvedModel),
           request_service_tier: readDetailString(
-            detailRaw.request_service_tier ??
-              detailRaw.requestServiceTier ??
-              detailRaw.effective_service_tier ??
-              detailRaw.effectiveServiceTier
+            detailRaw.request_service_tier ?? detailRaw.requestServiceTier
           ),
           response_service_tier: readDetailString(
             detailRaw.response_service_tier ?? detailRaw.responseServiceTier
@@ -1182,28 +1212,46 @@ export function collectUsageDetailsWithEndpoint(usageData: unknown): UsageDetail
 export function extractTotalTokens(detail: unknown): number {
   const record = isRecord(detail) ? detail : null;
   const tokens = record && isRecord(record.tokens) ? record.tokens : {};
-  const cacheReadTokens = Math.max(readFirstTokenNumber(tokens, CACHE_READ_TOKEN_KEYS), 0);
-  const cacheCreationTokens = Math.max(readFirstTokenNumber(tokens, CACHE_CREATION_TOKEN_KEYS), 0);
   const explicitTotal = toFiniteNumber(tokens.total_tokens ?? tokens.totalTokens);
   if (explicitTotal > 0) return explicitTotal;
 
-  const inputTokens = toFiniteNumber(tokens.input_tokens ?? tokens.inputTokens);
-  const outputTokens = toFiniteNumber(tokens.output_tokens ?? tokens.outputTokens);
-  const reasoningTokens = toFiniteNumber(tokens.reasoning_tokens ?? tokens.reasoningTokens);
-  const cachedTokens = compatibleCachedTokens(
-    tokens.cached_tokens ?? tokens.cachedTokens,
-    tokens.cache_tokens ?? tokens.cacheTokens,
+  const cacheReadTokens = Math.max(readFirstTokenNumber(tokens, CACHE_READ_TOKEN_KEYS), 0);
+  const cacheCreationTokens = Math.max(readFirstTokenNumber(tokens, CACHE_CREATION_TOKEN_KEYS), 0);
+  const context: CacheInputContext = {
+    explicitMode:
+      tokens.cache_input_mode ??
+      tokens.cacheInputMode ??
+      record?.cache_input_mode ??
+      record?.cacheInputMode,
+    executorType: record?.executor_type ?? record?.executorType,
+    provider: record?.provider,
+    providerSnapshot: record?.auth_provider_snapshot ?? record?.authProviderSnapshot,
+    resolvedModel: record?.resolved_model ?? record?.resolvedModel ?? record?.__resolvedModel,
+    requestedModel:
+      record?.requested_model ??
+      record?.requestedModel ??
+      record?.__requestedModel ??
+      record?.alias,
+    displayModel: record?.__modelName ?? record?.model,
+  };
+  const accounting = normalizeCacheAccounting({
+    context,
+    inputTokens: tokens.input_tokens ?? tokens.inputTokens,
+    cachedTokens: tokens.cached_tokens ?? tokens.cachedTokens,
+    cacheTokens: tokens.cache_tokens ?? tokens.cacheTokens,
     cacheReadTokens,
-    cacheCreationTokens
+    cacheCreationTokens,
+  });
+  const outputTokens = Math.max(toFiniteNumber(tokens.output_tokens ?? tokens.outputTokens), 0);
+  const reasoningTokens = Math.max(
+    toFiniteNumber(tokens.reasoning_tokens ?? tokens.reasoningTokens),
+    0
   );
 
   return (
-    inputTokens +
+    accounting.totalInputTokens +
     outputTokens +
-    reasoningTokens +
-    cachedTokens +
-    cacheReadTokens +
-    cacheCreationTokens
+    (isReasoningSeparateFromOutput(context) ? reasoningTokens : 0)
   );
 }
 
@@ -1216,8 +1264,6 @@ export function calculateCost(
     | '__resolvedModel'
     | 'service_tier'
     | 'serviceTier'
-    | 'effective_service_tier'
-    | 'effectiveServiceTier'
     | 'request_service_tier'
     | 'requestServiceTier'
     | 'response_service_tier'
@@ -1276,8 +1322,6 @@ export function calculateCost(
   const serviceTier = identity.includes('codex')
     ? detail.request_service_tier ||
       detail.requestServiceTier ||
-      detail.effective_service_tier ||
-      detail.effectiveServiceTier ||
       detail.service_tier ||
       detail.serviceTier ||
       detail.response_service_tier ||
@@ -1287,9 +1331,7 @@ export function calculateCost(
       detail.service_tier ||
       detail.serviceTier ||
       detail.request_service_tier ||
-      detail.requestServiceTier ||
-      detail.effective_service_tier ||
-      detail.effectiveServiceTier;
+      detail.requestServiceTier;
 
   const inputTokens = Math.max(toFiniteNumber(detail.tokens.input_tokens), 0);
   const completionTokens = Math.max(toFiniteNumber(detail.tokens.output_tokens), 0);
@@ -1631,6 +1673,8 @@ export function formatCompactNumber(value: number): string {
   return abs >= 1 ? num.toFixed(0) : num.toFixed(2);
 }
 
+export const UNAVAILABLE_COST_DISPLAY = '—';
+
 export function formatUsd(value: number, fractionDigits = 2): string {
   const num = Number(value);
   const digits = Number.isInteger(fractionDigits) ? Math.max(0, Math.min(6, fractionDigits)) : 2;
@@ -1642,6 +1686,15 @@ export function formatUsd(value: number, fractionDigits = 2): string {
     maximumFractionDigits: digits,
   });
   return `$${parts}`;
+}
+
+export function formatCostMetricValue(
+  value: number,
+  pricingUnavailable = false,
+  fractionDigits = 2
+): string {
+  if (pricingUnavailable) return UNAVAILABLE_COST_DISPLAY;
+  return formatUsd(value, fractionDigits);
 }
 
 export function formatCompactUsd(value: number): string {

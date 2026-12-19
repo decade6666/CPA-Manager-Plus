@@ -1,4 +1,4 @@
-import type { CodexQuotaState, QuotaModelScope } from '@/types';
+import type { CodexQuotaState, GenericQuotaState, QuotaModelScope } from '@/types';
 import type {
   AccountQuotaSnapshotCycle,
   AccountQuotaSnapshotObservationInput,
@@ -20,7 +20,10 @@ import type {
   AccountQuotaWindowKind,
   AccountQuotaWindowSource,
 } from './accountQuotaDisplayWindows';
-import { remainingPercentFromUsed } from './accountQuotaDisplayWindows';
+import {
+  isCodexLiveOnlyQuotaWindowId,
+  remainingPercentFromUsed,
+} from './accountQuotaDisplayWindows';
 import {
   CODEX_MAIN_QUOTA_SCOPE_KEY,
   canonicalizeCodexProviderWindowIdForScope,
@@ -31,8 +34,14 @@ import {
   shouldClearInheritedCodexQuotaProgress,
 } from '@/utils/quota/codexQuota';
 import {
+  decodeGenericQuotaIdentitySegment,
+  formatSnapshotMetricAmountLabel,
+  isCredentialQuotaSupported,
+  isNativeQuotaProvider,
+  isValidQuotaSnapshotProvider,
   resolveCodexResetCreditsCountEvidenceAtMs,
   resolveCodexResetCreditsDetailEvidenceAtMs,
+  resolveGenericQuotaPlanType,
 } from '@/utils/quota';
 
 const INCOMPLETE_MODEL_SCOPE_KIND = 'feature';
@@ -380,7 +389,8 @@ const toSnapshotWindow = (
   definition: AccountQuotaWindowDefinition,
   nowMs: number,
   codexQuota?: CodexQuotaState,
-  observation?: AccountQuotaSnapshotObservationInput
+  observation?: AccountQuotaSnapshotObservationInput,
+  genericQuota?: GenericQuotaState
 ): AccountQuotaSnapshotWindowInput => {
   const scopeComplete = definition.modelScope.complete !== false;
   const hasModels =
@@ -403,7 +413,16 @@ const toSnapshotWindow = (
   const persistedModelIDs = scopeComplete && hasModels ? definition.modelScope.models : undefined;
   const boundaryAccuracy =
     scopeComplete && hasModels ? definition.boundaryAccuracy : ('unknown' as const);
-  const windowMode = scopeComplete && hasModels ? definition.windowMode : ('unknown' as const);
+  const candidateWindowMode = scopeComplete && hasModels ? definition.windowMode : ('unknown' as const);
+  const hasReliableFixedOrCalendarBoundary =
+    definition.cycleEndMs !== null &&
+    (definition.cycleStartMs !== null || definition.durationSeconds !== null);
+  const windowMode =
+    (candidateWindowMode === 'fixed' || candidateWindowMode === 'calendar') &&
+    (boundaryAccuracy === 'exact' || boundaryAccuracy === 'derived') &&
+    !hasReliableFixedOrCalendarBoundary
+      ? ('unknown' as const)
+      : candidateWindowMode;
   const resetCredits = definition.provider === 'codex' ? toResetCredits(codexQuota) : [];
   const snapshotObservedAtMs = observation?.observed_at_ms ?? definition.observedAtMs ?? nowMs;
   const quotaProgressBelongsToObservation =
@@ -429,10 +448,33 @@ const toSnapshotWindow = (
     !detailIsStale &&
     detailEvidenceAtMs !== null &&
     detailEvidenceAtMs >= snapshotObservedAtMs;
+  const usedValue =
+    typeof definition.display.usedValue === 'number' &&
+    Number.isFinite(definition.display.usedValue)
+      ? definition.display.usedValue
+      : undefined;
+  const limitValue =
+    typeof definition.display.limitValue === 'number' &&
+    Number.isFinite(definition.display.limitValue)
+      ? definition.display.limitValue
+      : undefined;
+  const quotaUnit = definition.display.quotaUnit?.trim() || undefined;
+  const planType =
+    definition.provider === 'codex'
+      ? (codexQuota?.planType ?? undefined)
+      : definition.provider === 'generic'
+        ? (definition.display.planType ??
+            resolveGenericQuotaPlanType(genericQuota?.subscription) ??
+            undefined)
+        : undefined;
+
+  const windowLabel =
+    definition.provider === 'generic' ? definition.display.label?.trim() || undefined : undefined;
 
   return {
     provider_window_id: definition.providerWindowId,
     provider_window_aliases: definition.providerWindowAliases,
+    ...(windowLabel ? { window_label: windowLabel } : {}),
     window_kind: definition.kind,
     window_mode: windowMode,
     model_scope_kind: persistedScopeKind,
@@ -453,11 +495,14 @@ const toSnapshotWindow = (
       : remainingOnlyBelongsToObservation
         ? { remaining_percent: definition.remainingPercent ?? undefined }
         : {}),
+    ...(usedValue !== undefined ? { used_value: usedValue } : {}),
+    ...(limitValue !== undefined ? { limit_value: limitValue } : {}),
+    ...(quotaUnit !== undefined ? { quota_unit: quotaUnit } : {}),
     reset_credits_available: countBelongsToObservation
       ? (codexQuota?.rateLimitResetCreditsAvailableCount ?? undefined)
       : undefined,
     reset_credits: detailBelongsToObservation ? resetCredits : undefined,
-    plan_type: definition.provider === 'codex' ? (codexQuota?.planType ?? undefined) : undefined,
+    plan_type: planType,
     relationship_kind: definition.relationshipKind,
     container_provider_window_id: definition.containerProviderWindowId,
   };
@@ -547,6 +592,7 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   options: {
     nowMs?: number;
     getCodexQuota?: (row: AccountRow) => CodexQuotaState | undefined;
+    getGenericQuota?: (row: AccountRow) => GenericQuotaState | undefined;
     getObservation?: (row: AccountRow) => AccountQuotaSnapshotObservationInput | undefined;
   } = {}
 ): AccountQuotaSnapshotWriteEntry[] => {
@@ -557,16 +603,26 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
     const definitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
-      (definition) => definition.provider !== 'summary'
+      (definition) =>
+        definition.provider !== 'summary' &&
+        // Workspace credits and header fallback windows are live-only: a
+        // persisted row loses its label/amount and reappears as a stray card.
+        !isCodexLiveOnlyQuotaWindowId(definition.providerWindowId)
     );
     const target = targets.get(row.selectionKey);
-    if (!target) return [];
+    if (!target || !isValidQuotaSnapshotProvider(row.provider)) return [];
     const observation = options.getObservation?.(row);
     if (observationProviderConfigured && !isUsableObservation(observation)) return [];
     if (definitions.length === 0 && !observation) return [];
     if (definitions.length === 0 && observation?.inventory_mode === 'partial') return [];
     const windows = definitions.map((definition) =>
-      toSnapshotWindow(definition, nowMs, options.getCodexQuota?.(row), observation)
+      toSnapshotWindow(
+        definition,
+        nowMs,
+        options.getCodexQuota?.(row),
+        observation,
+        options.getGenericQuota?.(row)
+      )
     );
     applySnapshotWindowRelationships(row.provider, definitions, windows);
     return [
@@ -603,7 +659,7 @@ export const buildAccountQuotaSnapshotQueryAccounts = (
   );
   return rows.flatMap((row) => {
     const target = targets.get(row.selectionKey);
-    if (!target || !['codex', 'claude', 'antigravity', 'kimi', 'xai'].includes(row.provider)) {
+    if (!target || !isCredentialQuotaSupported(row) || !isValidQuotaSnapshotProvider(row.provider)) {
       return [];
     }
     return [
@@ -674,6 +730,7 @@ export const mergeAccountQuotaSnapshotWindows = (
   snapshots: AccountQuotaSnapshotWindow[],
   options: {
     provider?: string;
+    locale?: string;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   } = {}
 ): AccountQuotaWindowDefinition[] => {
@@ -722,44 +779,49 @@ export const mergeAccountQuotaSnapshotWindows = (
             providerWindowAliases.length > 0 ? providerWindowAliases : undefined,
         };
   });
-  const canonicalSnapshots = snapshots.map((snapshot) => {
-    const inferredScope =
-      options.provider === 'codex' &&
-      snapshot.model_scope_kind.trim().toLowerCase() === 'all' &&
-      isCodexKnownScopedProviderWindowId(snapshot.provider_window_id)
-        ? inferCodexQuotaScopeFromProviderWindowId(snapshot.provider_window_id)
-        : options.provider === 'codex'
-          ? snapshotModelScope(snapshot)
-          : undefined;
-    const providerWindowId = canonicalProviderWindowId(
-      snapshot.provider_window_id,
-      snapshot.window_kind,
-      inferredScope
-    );
-    const normalizedSnapshot =
-      options.provider === 'codex' &&
-      isCodexMainProviderWindowId(providerWindowId) &&
-      snapshot.model_scope_kind.trim().toLowerCase() === 'all'
-        ? {
-            ...snapshot,
-            model_scope_kind: 'family' as const,
-            model_scope_key: CODEX_MAIN_QUOTA_SCOPE_KEY,
-            model_ids: undefined,
-          }
-        : snapshot;
-    const semanticNormalizedSnapshot =
-      options.provider === 'claude' && snapshot.provider_window_id === 'extra-usage'
-        ? {
-            ...normalizedSnapshot,
-            window_kind: 'billing',
-            window_mode: 'non_window' as const,
-          }
-        : normalizedSnapshot;
-    return providerWindowId === snapshot.provider_window_id &&
-      semanticNormalizedSnapshot === snapshot
-      ? snapshot
-      : { ...semanticNormalizedSnapshot, provider_window_id: providerWindowId };
-  });
+  // Live-only metrics never round-trip and must not influence scope
+  // derivation either: a stored row would otherwise mark the same provider
+  // window id as narrowly scoped and suppress the live definition below.
+  const canonicalSnapshots = snapshots
+    .filter((snapshot) => !isCodexLiveOnlyQuotaWindowId(snapshot.provider_window_id))
+    .map((snapshot) => {
+      const inferredScope =
+        options.provider === 'codex' &&
+        snapshot.model_scope_kind.trim().toLowerCase() === 'all' &&
+        isCodexKnownScopedProviderWindowId(snapshot.provider_window_id)
+          ? inferCodexQuotaScopeFromProviderWindowId(snapshot.provider_window_id)
+          : options.provider === 'codex'
+            ? snapshotModelScope(snapshot)
+            : undefined;
+      const providerWindowId = canonicalProviderWindowId(
+        snapshot.provider_window_id,
+        snapshot.window_kind,
+        inferredScope
+      );
+      const normalizedSnapshot =
+        options.provider === 'codex' &&
+        isCodexMainProviderWindowId(providerWindowId) &&
+        snapshot.model_scope_kind.trim().toLowerCase() === 'all'
+          ? {
+              ...snapshot,
+              model_scope_kind: 'family' as const,
+              model_scope_key: CODEX_MAIN_QUOTA_SCOPE_KEY,
+              model_ids: undefined,
+            }
+          : snapshot;
+      const semanticNormalizedSnapshot =
+        options.provider === 'claude' && snapshot.provider_window_id === 'extra-usage'
+          ? {
+              ...normalizedSnapshot,
+              window_kind: 'billing',
+              window_mode: 'non_window' as const,
+            }
+          : normalizedSnapshot;
+      return providerWindowId === snapshot.provider_window_id &&
+        semanticNormalizedSnapshot === snapshot
+        ? snapshot
+        : { ...semanticNormalizedSnapshot, provider_window_id: providerWindowId };
+    });
   const scopedProviderWindowIds = new Set<string>();
   const scopedProviderWindowAliases = new Set<string>();
   if (options.provider === 'codex') {
@@ -893,6 +955,12 @@ export const mergeAccountQuotaSnapshotWindows = (
     const mergedModelScope = useSnapshotMetadata
       ? snapshotModelScope(snapshot)
       : definition.modelScope;
+    const snapshotAmountLabel = formatSnapshotMetricAmountLabel(
+      snapshot.used_value,
+      snapshot.limit_value,
+      snapshot.quota_unit,
+      options.locale
+    );
     return {
       ...definition,
       ...(useSnapshotMetadata
@@ -919,6 +987,20 @@ export const mergeAccountQuotaSnapshotWindows = (
               observationSource: snapshot.source,
               observedAtMs: snapshot.observed_at_ms,
               modelScope: mergedModelScope,
+              ...(snapshotAmountLabel !== undefined
+                ? {
+                    amountLabel: snapshotAmountLabel,
+                    usedValue: snapshot.used_value,
+                    limitValue: snapshot.limit_value,
+                    quotaUnit: snapshot.quota_unit,
+                  }
+                : {}),
+              ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+              ...(definition.provider === 'generic' &&
+              mergedModelScope.kind === 'family' &&
+              mergedModelScope.key
+                ? { groupLabel: mergedModelScope.key }
+                : {}),
             }
           : {}),
         quotaProgressObservedAtMs,
@@ -961,11 +1043,17 @@ const snapshotModelScope = (snapshot: AccountQuotaSnapshotWindow): QuotaModelSco
   const kind = snapshot.model_scope_kind.trim().toLowerCase() as QuotaModelScope['kind'];
   const key = snapshot.model_scope_key?.trim();
   const models = normalizedSnapshotModelIDs(snapshot.model_ids);
+  const isGenericSummaryMetricScope =
+    kind === 'feature' &&
+    Boolean(key) &&
+    (snapshot.provider_window_id.startsWith('generic:summary:') ||
+      (snapshot.window_kind === 'summary' && snapshot.window_mode === 'non_window'));
   const complete =
     kind === 'all' ||
     (kind === 'models' && models.length > 0) ||
     (kind === 'family' && (Boolean(key) || models.length > 0)) ||
-    ((kind === 'product' || kind === 'feature') && models.length > 0);
+    ((kind === 'product' || kind === 'feature') && models.length > 0) ||
+    isGenericSummaryMetricScope;
   return {
     kind,
     key: key || undefined,
@@ -1048,21 +1136,83 @@ const definitionSortRank = (definition: AccountQuotaWindowDefinition): number =>
   return definition.durationSeconds ?? Number.MAX_SAFE_INTEGER - 1;
 };
 
+export const resolveGenericQuotaSnapshotLabel = (
+  snapshot: Pick<
+    AccountQuotaSnapshotWindow,
+    'provider_window_id' | 'window_label' | 'window_kind' | 'model_scope_kind' | 'model_scope_key'
+  >,
+  fallbackLabel = 'Quota'
+): string => {
+  const explicitLabel = snapshot.window_label?.trim() ?? '';
+  if (explicitLabel) return explicitLabel;
+  const scopeKind = snapshot.model_scope_kind.trim().toLowerCase();
+  const scopeKey = snapshot.model_scope_key?.trim() ?? '';
+  if (snapshot.window_kind === 'summary' || scopeKind === 'feature') {
+    if (scopeKey) return scopeKey;
+    const summaryPrefix = 'generic:summary:';
+    if (snapshot.provider_window_id.startsWith(summaryPrefix)) {
+      const decoded = decodeGenericQuotaIdentitySegment(
+        snapshot.provider_window_id.slice(summaryPrefix.length)
+      );
+      return decoded || fallbackLabel;
+    }
+  }
+  const bucketPrefix = 'generic:bucket:';
+  if (snapshot.provider_window_id.startsWith(bucketPrefix)) {
+    const rest = snapshot.provider_window_id.slice(bucketPrefix.length);
+    const parts = rest.split(':').filter(Boolean);
+    const bucketPart = parts.length >= 2 ? parts.slice(1).join(':') : parts[0];
+    if (bucketPart) {
+      const decoded = decodeGenericQuotaIdentitySegment(bucketPart);
+      if (decoded) return decoded;
+    }
+  }
+  return scopeKey || snapshot.provider_window_id || fallbackLabel;
+};
+
+export const extractPlanTypeFromQuotaSnapshots = (
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined
+): string | null => {
+  if (!snapshots?.length) return null;
+  const withPlan = snapshots
+    .filter(
+      (snapshot) => typeof snapshot.plan_type === 'string' && snapshot.plan_type.trim().length > 0
+    )
+    .sort((left, right) => {
+      const leftActive =
+        left.stale !== true &&
+        left.availability !== 'inactive' &&
+        left.availability !== 'pending_absent'
+          ? 1
+          : 0;
+      const rightActive =
+        right.stale !== true &&
+        right.availability !== 'inactive' &&
+        right.availability !== 'pending_absent'
+          ? 1
+          : 0;
+      if (leftActive !== rightActive) return rightActive - leftActive;
+      return right.observed_at_ms - left.observed_at_ms;
+    });
+  return withPlan[0]?.plan_type?.trim() || null;
+};
+
 const snapshotDefinition = (
   snapshot: AccountQuotaSnapshotWindow,
   options: {
     provider?: string;
+    locale?: string;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   },
   key: string
 ): AccountQuotaWindowDefinition => {
-  const provider: AccountQuotaWindowSource =
-    options.provider === 'codex' ||
-    options.provider === 'claude' ||
-    options.provider === 'antigravity' ||
-    options.provider === 'kimi' ||
-    options.provider === 'xai'
-      ? options.provider
+  const isGenericSnapshot =
+    snapshot.provider_window_id.startsWith('generic:') ||
+    (Boolean(options.provider) && !isNativeQuotaProvider(options.provider));
+  const provider: AccountQuotaWindowSource = isNativeQuotaProvider(options.provider)
+    ? options.provider
+    : isGenericSnapshot
+      ? 'generic'
       : 'summary';
   const resetAtMs = snapshot.cycle_end_ms ?? null;
   const lifecycle = snapshotLifecycleDefinition(snapshot);
@@ -1078,9 +1228,23 @@ const snapshotDefinition = (
       ? remainingPercentFromUsed(usedPercent)
       : null;
   const quotaProgressObservedAtMs = resolveSnapshotQuotaProgressObservedAtMs(snapshot);
+  const defaultLabel =
+    provider === 'generic'
+      ? resolveGenericQuotaSnapshotLabel(snapshot)
+      : snapshot.provider_window_id;
+  const groupLabel =
+    provider === 'generic' && modelScope.kind === 'family' && modelScope.key
+      ? modelScope.key
+      : undefined;
+  const amountLabel = formatSnapshotMetricAmountLabel(
+    snapshot.used_value,
+    snapshot.limit_value,
+    snapshot.quota_unit,
+    options.locale
+  );
   const display: AccountQuotaDisplayWindow = {
     key,
-    label: options.getLabel?.(snapshot) ?? snapshot.provider_window_id,
+    label: options.getLabel?.(snapshot) ?? defaultLabel,
     kind: snapshotWindowKind(snapshot.window_kind),
     remainingPercent,
     usedPercent,
@@ -1090,10 +1254,16 @@ const snapshotDefinition = (
     limitWindowSeconds: durationSeconds,
     fromMs: currentStartMs,
     toMs: currentEndMs,
-    amountLabel:
-      snapshot.used_value !== undefined && snapshot.limit_value !== undefined
-        ? `${snapshot.used_value} / ${snapshot.limit_value}${snapshot.quota_unit ? ` ${snapshot.quota_unit}` : ''}`
-        : undefined,
+    amountLabel,
+    ...(typeof snapshot.used_value === 'number' && Number.isFinite(snapshot.used_value)
+      ? { usedValue: snapshot.used_value }
+      : {}),
+    ...(typeof snapshot.limit_value === 'number' && Number.isFinite(snapshot.limit_value)
+      ? { limitValue: snapshot.limit_value }
+      : {}),
+    ...(snapshot.quota_unit?.trim() ? { quotaUnit: snapshot.quota_unit.trim() } : {}),
+    ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+    ...(groupLabel ? { groupLabel } : {}),
     source: provider,
     observationSource: snapshot.source,
     observedAtMs: snapshot.observed_at_ms,

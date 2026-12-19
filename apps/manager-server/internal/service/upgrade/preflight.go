@@ -130,6 +130,10 @@ type Options struct {
 	// LegacyRoot is the v1 data directory: usage.sqlite, data.key and
 	// usage-archives/. Preflight reads it; CopyIn copies out of it.
 	LegacyRoot string
+	// CPADir optionally names a stopped 1.x managed CPA directory containing
+	// config.yaml. When empty, preflight checks ../legacy-cpa/config.yaml
+	// relative to LegacyRoot.
+	CPADir string
 	// DeclaredVersion is the 1.x release the operator declares the source was
 	// running. A 1.x database does not record its release, so this declaration
 	// is the only exact version signal; it must equal the pinned release. An
@@ -260,8 +264,11 @@ type Report struct {
 	// MissingTables is the structural lower bound the source failed to meet. A
 	// declaration that matches the pinned release never clears this list.
 	MissingTables []string `json:"missingTables"`
-	Blocked       []string `json:"blocked"`
-	Ready         bool     `json:"ready"`
+	// UnexpectedTables lists sorted, sanitized table names outside the proven
+	// v1.14.x allowlist that caused source compatibility to fail closed.
+	UnexpectedTables []string `json:"unexpectedTables,omitempty"`
+	Blocked          []string `json:"blocked"`
+	Ready            bool     `json:"ready"`
 }
 
 // Preflight inspects the source without writing to it. A returned error is
@@ -393,17 +400,26 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 			openErr = scratchErr
 		default:
 			options.observed(observationSnapshot)
-			snapshot, openErr = OpenSnapshot(ctx, databasePath, scratchBase)
+			snapshot, openErr = openFencedSnapshot(ctx, databasePath, scratchBase, lock)
 		}
-		// A cancelled run is not a source condition: the lock and any scratch
 		// copy are released by the deferred cleanup below before the caller sees
 		// the cancellation.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Report{}, ctxErr
 		}
 	}
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshot == nil || snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		err := snapshot.Close()
+		snapshot = nil
+		return err
+	}
 	if snapshot != nil {
-		defer func() { _ = snapshot.Close() }()
+		defer func() { _ = closeSnapshot() }()
 		options.observed(observationSnapshotOpen)
 		if options.afterCopy != nil {
 			options.afterCopy()
@@ -421,8 +437,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 			case afterErr != nil:
 				afterFingerprintErr = afterErr
 			case after.Digest != before.Digest:
-				_ = snapshot.Close()
-				snapshot = nil
+				_ = closeSnapshot()
 				openErr = ErrSourceChanged
 			}
 		}
@@ -438,11 +453,15 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		} else {
 			report.SourceKind = schema.sourceKind()
 		}
+		if openErr != nil {
+			if closeErr := closeSnapshot(); errors.Is(closeErr, ErrSourceChanged) {
+				openErr = ErrSourceChanged
+			}
+		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return Report{}, ctxErr
 	}
-
 	// Nothing below reads the source when the fence could not be taken: a live
 	// source is never inspected, not even for a version string.
 	readable := fenced && openErr == nil
@@ -465,6 +484,9 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		})
 	} else {
 		report.MissingTables = schema.missingTables(requiredLegacyTables)
+		if report.SourceKind == SourceKindLegacyManager {
+			report.UnexpectedTables = schema.unexpectedTables()
+		}
 		resolvedVersion, check, compatErr := evaluateSourceCompatibility(report.SourceKind, schema, options.DeclaredVersion)
 		if compatErr != nil {
 			return Report{}, fmt.Errorf("upgrade preflight: %w", compatErr)
@@ -539,7 +561,11 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		})
 	} else {
 		options.observed(observationDisk)
-		check, diskBlocked := diskCheck(before.Bytes, targetDir, options, snapshot)
+		effectiveBundle := bundleDir
+		if effectiveBundle == "" && targetDir != "" {
+			effectiveBundle = DefaultBundleDirectory(targetDir)
+		}
+		check, diskBlocked := diskCheck(before.Bytes, root, targetDir, effectiveBundle, options, snapshot, dbNeedsSnapshotScratch(databasePath))
 		if diskBlocked {
 			block(check.Code)
 		}
@@ -555,7 +581,7 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 		})
 	} else {
 		options.observed(observationCPA)
-		cpaCheck := classifyCPA(root)
+		cpaCheck := classifyCPA(root, options.CPADir)
 		if cpaCheck.Status == StatusBlocked {
 			block(cpaCheck.Code)
 		}
@@ -604,6 +630,38 @@ func Preflight(ctx context.Context, options Options) (Report, error) {
 				detail += "; projection state unusable: " + gaps.ProjectionStateReason
 			}
 			report.Checks = append(report.Checks, Check{Name: CheckParity, Status: status, Detail: detail})
+		}
+	}
+
+	if closeErr := closeSnapshot(); closeErr != nil && afterFingerprintErr == nil {
+		if errors.Is(closeErr, ErrSourceChanged) {
+			for i := range report.Checks {
+				switch report.Checks[i].Name {
+				case CheckSourceOwnership:
+					report.Checks[i].Status = StatusBlocked
+					report.Checks[i].Code = CodeSourceChanged
+					report.Checks[i].Detail = "source files changed while the snapshot was taken"
+				case CheckFingerprint:
+					report.Checks[i].Status = StatusBlocked
+					report.Checks[i].Code = CodeSourceChanged
+					report.Checks[i].Detail = fmt.Sprintf("sha256 of the pre-copy state; sourceBytes=%d", before.Bytes)
+				case CheckParity:
+					report.Checks[i].Status = StatusSkipped
+					report.Checks[i].Code = ""
+					report.Checks[i].Detail = "source database was not readable"
+				}
+			}
+			report.ParityGaps = ParityGaps{}
+			block(CodeSourceChanged)
+		} else {
+			for i := range report.Checks {
+				if report.Checks[i].Name == CheckParity {
+					report.Checks[i].Status = StatusBlocked
+					report.Checks[i].Code = CodeSnapshotFailed
+					report.Checks[i].Detail = rootCause(closeErr)
+				}
+			}
+			block(CodeSnapshotFailed)
 		}
 	}
 
@@ -832,9 +890,23 @@ func verifyPreservedCredential(ctx context.Context, preserved PreservedSource, k
 			}
 			return openErr
 		}
-		defer func() { _ = source.close() }()
+		sourceClosed := false
+		closeSource := func() error {
+			if sourceClosed {
+				return nil
+			}
+			sourceClosed = true
+			return source.close()
+		}
+		defer func() { _ = closeSource() }()
 		if err := verifyAdminCredential(ctx, source, key); err != nil {
+			if closeErr := closeSource(); errors.Is(closeErr, ErrSourceChanged) {
+				return ErrSourceDatabaseChanged
+			}
 			return err
+		}
+		if closeErr := closeSource(); closeErr != nil {
+			return credentialSourceError(closeErr)
 		}
 		after, afterErr := identifySourceCredential(databasePath)
 		if afterErr != nil {

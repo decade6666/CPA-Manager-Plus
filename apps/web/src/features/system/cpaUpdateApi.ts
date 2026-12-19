@@ -1,10 +1,13 @@
 import axios, { type AxiosRequestConfig } from 'axios';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { normalizeUsageServiceBase } from '@/services/api/usageService';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 
 export const CPA_UPDATE_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 export const CPA_UPDATE_MAX_CDN_PREFIX_LENGTH = 512;
+export const CPA_RELEASES_URL = 'https://github.com/router-for-me/CLIProxyAPI/releases';
+export const DEFAULT_CPA_CDN_PRESETS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const;
 
 export type CPAUpdatePhase = 'prepare' | 'activate';
 export type CPAUpdatePrepareSourceMode = 'github' | 'cdn';
@@ -525,15 +528,19 @@ async function request<T>(
     throw new CPAUpdateAPIError('context_changed', 'unauthorized');
   }
   try {
-    const response = await axios.request<unknown>({
-      ...options,
-      url: normalizeUsageServiceBase(connection.base) + '/usage-service/runtime/updates' + suffix,
-      timeout: options.timeout ?? REQUEST_TIMEOUT_MS,
-      headers: {
-        ...options.headers,
-        Authorization: 'Bearer ' + connection.key,
-      },
-    });
+    const requestUrl =
+      normalizeUsageServiceBase(connection.base) + '/usage-service/runtime/updates' + suffix;
+    const response = await axios.request<unknown>(
+      withSameOriginEdgeAuthAxiosConfig(requestUrl, {
+        ...options,
+        url: requestUrl,
+        timeout: options.timeout ?? REQUEST_TIMEOUT_MS,
+        headers: {
+          ...options.headers,
+          Authorization: 'Bearer ' + connection.key,
+        },
+      })!
+    );
     return parse(response.data);
   } catch (error) {
     // Only a correlated durable failed result is confirmation of failure.
@@ -682,3 +689,188 @@ export const cpaUpdateApi = {
     });
   },
 };
+
+const CPA_DOWNLOAD_BASE = 'https://github.com/router-for-me/CLIProxyAPI/releases/download';
+const CPA_DOWNLOAD_PATH_PREFIX = '/router-for-me/CLIProxyAPI/releases/download/';
+
+export interface OfflineCPADownloadGuidance {
+  releasesUrl: string;
+  matchedFilename: string;
+  matchedPlatform: string;
+  directDownloadUrl: string;
+  mirrorDownloadUrl: string;
+  mirrorHost: string;
+  activeMirrorPrefix: string;
+  customPrefixInvalid: boolean;
+  expectedPattern: string;
+}
+
+export interface OfflineCPADownloadGuidanceInput {
+  targetVersion?: string | null;
+  hostPlatform?: string | null;
+  cdnPresets?: ReadonlyArray<string> | null;
+  selectedCdnPrefix?: string | null;
+}
+
+const CPA_PLATFORM_ARCHIVE_SUFFIX: Record<string, string> = {
+  'linux/amd64': 'linux_amd64.tar.gz',
+  'linux/arm64': 'linux_aarch64.tar.gz',
+  'darwin/amd64': 'darwin_amd64.tar.gz',
+  'darwin/arm64': 'darwin_aarch64.tar.gz',
+  'windows/amd64': 'windows_amd64.zip',
+  'windows/arm64': 'windows_aarch64.zip',
+};
+
+export function normalizeCPAHostPlatform(platform?: string | null): string {
+  const trimmed = platform?.trim().toLowerCase() ?? '';
+  if (!trimmed) return '';
+  const parts = trimmed.split('/').map((part) => part.trim());
+  if (
+    parts.length === 2 &&
+    (parts[0] === 'linux' || parts[0] === 'darwin' || parts[0] === 'windows')
+  ) {
+    const os = parts[0];
+    const rawArch = parts[1];
+    if (rawArch === 'amd64' || rawArch === 'x86_64' || rawArch === 'x64') {
+      return `${os}/amd64`;
+    }
+    if (rawArch === 'arm64' || rawArch === 'aarch64') {
+      return `${os}/arm64`;
+    }
+  }
+  return trimmed;
+}
+
+function isSafeCPAReleaseDownloadUrl(raw?: string | null): boolean {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (!value || value !== raw) return false;
+  if (/[\s?#]/.test(value)) return false;
+  if (!value.startsWith('https://')) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) {
+    return false;
+  }
+  const afterScheme = value.slice('https://'.length);
+  const slashIndex = afterScheme.indexOf('/');
+  if (slashIndex <= 0) return false;
+  const rawAuthority = afterScheme.slice(0, slashIndex);
+  if (rawAuthority !== parsed.hostname || parsed.host !== parsed.hostname) {
+    return false;
+  }
+  if (parsed.hostname !== 'github.com') return false;
+
+  const rawPath = afterScheme.slice(slashIndex);
+  if (/%2e|%2f/i.test(rawPath)) return false;
+  const rawSegments = rawPath.split('/').slice(1);
+  if (rawSegments.some((segment) => segment === '.' || segment === '..')) return false;
+
+  return (
+    parsed.pathname.startsWith(CPA_DOWNLOAD_PATH_PREFIX) &&
+    parsed.pathname.length > CPA_DOWNLOAD_PATH_PREFIX.length
+  );
+}
+
+function extractCPAMirrorHost(prefix: string): string {
+  if (!prefix) return '';
+  try {
+    return new URL(prefix).host;
+  } catch {
+    return '';
+  }
+}
+
+function resolveCPAMirrorPrefixSelection(
+  selectedCdnPrefix?: string | null,
+  cdnPresets?: ReadonlyArray<string> | null
+): {
+  activeMirrorPrefix: string;
+  mirrorHost: string;
+  customPrefixInvalid: boolean;
+} {
+  const selected = selectedCdnPrefix?.trim() ?? '';
+  if (selected) {
+    if (!isValidHttpsCDNPrefix(selected)) {
+      return {
+        activeMirrorPrefix: '',
+        mirrorHost: '',
+        customPrefixInvalid: true,
+      };
+    }
+    const activeMirrorPrefix = `${selected.replace(/\/+$/, '')}/`;
+    return {
+      activeMirrorPrefix,
+      mirrorHost: extractCPAMirrorHost(activeMirrorPrefix),
+      customPrefixInvalid: false,
+    };
+  }
+  const candidates = cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_CPA_CDN_PRESETS;
+  for (const candidate of candidates) {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed && isValidHttpsCDNPrefix(trimmed)) {
+      const activeMirrorPrefix = `${trimmed.replace(/\/+$/, '')}/`;
+      return {
+        activeMirrorPrefix,
+        mirrorHost: extractCPAMirrorHost(activeMirrorPrefix),
+        customPrefixInvalid: false,
+      };
+    }
+  }
+  return {
+    activeMirrorPrefix: '',
+    mirrorHost: '',
+    customPrefixInvalid: false,
+  };
+}
+
+export function buildOfflineCPADownloadGuidance(
+  input: OfflineCPADownloadGuidanceInput
+): OfflineCPADownloadGuidance {
+  const trimmedVersion = input.targetVersion?.trim() ?? '';
+  const ver = stableVersion.test(trimmedVersion) ? trimmedVersion : '';
+  const normalizedHost = normalizeCPAHostPlatform(input.hostPlatform);
+  const archiveSuffix = CPA_PLATFORM_ARCHIVE_SUFFIX[normalizedHost] ?? '';
+  const versionToken = ver || '<version>';
+  const expectedPattern = archiveSuffix
+    ? `CLIProxyAPI_${versionToken}_${archiveSuffix}`
+    : `CLIProxyAPI_${versionToken}_linux_<amd64|aarch64>.tar.gz`;
+  const matchedFilename = ver && archiveSuffix ? `CLIProxyAPI_${ver}_${archiveSuffix}` : '';
+
+  let directDownloadUrl = '';
+  if (ver && matchedFilename) {
+    const candidate = `${CPA_DOWNLOAD_BASE}/v${encodeURIComponent(ver)}/${encodeURIComponent(matchedFilename)}`;
+    if (isSafeCPAReleaseDownloadUrl(candidate)) {
+      directDownloadUrl = candidate;
+    }
+  }
+
+  const mirrorSelection = resolveCPAMirrorPrefixSelection(
+    input.selectedCdnPrefix,
+    input.cdnPresets
+  );
+  const mirrorDownloadUrl =
+    directDownloadUrl && mirrorSelection.activeMirrorPrefix
+      ? `${mirrorSelection.activeMirrorPrefix}${directDownloadUrl}`
+      : '';
+  const activeMirrorPrefix = mirrorDownloadUrl ? mirrorSelection.activeMirrorPrefix : '';
+  const mirrorHost = mirrorDownloadUrl ? mirrorSelection.mirrorHost : '';
+
+  return {
+    releasesUrl: CPA_RELEASES_URL,
+    matchedFilename,
+    matchedPlatform: normalizedHost,
+    directDownloadUrl,
+    mirrorDownloadUrl,
+    mirrorHost,
+    activeMirrorPrefix,
+    customPrefixInvalid: mirrorSelection.customPrefixInvalid,
+    expectedPattern,
+  };
+}

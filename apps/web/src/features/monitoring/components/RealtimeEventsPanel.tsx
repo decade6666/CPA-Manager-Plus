@@ -27,6 +27,7 @@ import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatUsd,
+  UNAVAILABLE_COST_DISPLAY,
   getCacheHitTotals,
 } from '@/utils/usage';
 import styles from '../MonitoringCenterPage.module.scss';
@@ -53,6 +54,7 @@ type RealtimeEventsPanelProps = {
   eventsLoadedCount: number;
   overallLoading: boolean;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   accountDisplayMode: AccountDisplayMode;
   locale: string;
   emptyState: ReactNode;
@@ -105,6 +107,30 @@ const formatOptionalText = (value: string | null | undefined) => {
 const formatReadableText = (value: string | null | undefined) => {
   const trimmed = String(value || '').trim();
   return trimmed && trimmed !== '-' ? trimmed : '';
+};
+
+const RESPONSE_MODEL_EFFORT_SUFFIXES = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+const isEquivalentEffortResponseModel = (
+  resolvedModel: string,
+  responseModel: string,
+  reasoningEffort: string | null | undefined,
+  executorType: string | null | undefined
+) => {
+  if (resolvedModel === responseModel) return true;
+  const executor = String(executorType || '').trim().toLowerCase();
+  if (executor !== 'antigravityexecutor') return false;
+  const effort = String(reasoningEffort || '').trim().toLowerCase();
+  if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
+  return resolvedModel === `${responseModel}-${effort}`;
 };
 
 const shortLabel = (
@@ -1145,6 +1171,7 @@ export function RealtimeEventsPanel({
   eventsLoadedCount,
   overallLoading,
   hasPrices,
+  pricingUnavailable = false,
   accountDisplayMode,
   locale,
   emptyState,
@@ -1238,7 +1265,34 @@ export function RealtimeEventsPanel({
               const apiKeyDisplay = buildRealtimeApiKeyDisplay(row, t);
               const requestedModel = row.requestedModel?.trim() || row.model;
               const resolvedModel = row.resolvedModel?.trim() || '';
+              const responseModel = row.responseModel?.trim() || '';
               const showResolvedModel = Boolean(resolvedModel && resolvedModel !== requestedModel);
+              const responseMatchesResolvedModel = Boolean(
+                responseModel &&
+                  resolvedModel &&
+                  isEquivalentEffortResponseModel(
+                    resolvedModel,
+                    responseModel,
+                    row.reasoningEffort,
+                    row.executorType
+                  )
+              );
+              const hasResponseModelMismatch = Boolean(
+                responseModel && resolvedModel && !responseMatchesResolvedModel
+              );
+              const showResponseModelInTooltip = Boolean(
+                responseModel && (!resolvedModel || responseModel !== resolvedModel)
+              );
+              const modelTooltipLines = [
+                requestedModel,
+                showResolvedModel ? resolvedModel : '',
+              ].filter(Boolean);
+              if (showResponseModelInTooltip) {
+                modelTooltipLines.push(`${t('monitoring.response_model')}: ${responseModel}`);
+              }
+              if (hasResponseModelMismatch) {
+                modelTooltipLines.push(t('monitoring.model_mismatch'));
+              }
               const reasoningEffort = formatOptionalText(row.reasoningEffort);
               const serviceTier = formatOptionalText(row.serviceTier);
               const requestServiceTier = formatOptionalText(row.requestServiceTier);
@@ -1287,9 +1341,7 @@ export function RealtimeEventsPanel({
                   <td>
                     <div
                       className={`${styles.primaryCell} ${styles.realtimeModelCell}`}
-                      title={[requestedModel, showResolvedModel ? resolvedModel : '']
-                        .filter(Boolean)
-                        .join('\n')}
+                      title={modelTooltipLines.join('\n')}
                     >
                       <span className={`${styles.monoCell} ${styles.realtimeModelText}`}>
                         {requestedModel}
@@ -1298,6 +1350,18 @@ export function RealtimeEventsPanel({
                         <small className={`${styles.monoCell} ${styles.realtimeModelText}`}>
                           {resolvedModel}
                         </small>
+                      ) : null}
+                      {hasResponseModelMismatch ? (
+                        <div className={styles.realtimeModelResponseLine}>
+                          <small
+                            className={`${styles.monoCell} ${styles.realtimeModelText} ${styles.realtimeModelResponseText}`}
+                          >
+                            {`↳ ${responseModel}`}
+                          </small>
+                          <span className={styles.realtimeModelMismatchBadge}>
+                            {t('monitoring.model_mismatch')}
+                          </span>
+                        </div>
                       ) : null}
                     </div>
                   </td>
@@ -1407,8 +1471,17 @@ export function RealtimeEventsPanel({
                       t={t}
                     />
                   </td>
-                  <td className={styles.realtimeCostColumn}>
-                    {hasPrices ? formatUsd(row.totalCost, 3) : '--'}
+                  <td
+                    className={styles.realtimeCostColumn}
+                    title={
+                      pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
+                    }
+                  >
+                    {pricingUnavailable
+                      ? UNAVAILABLE_COST_DISPLAY
+                      : hasPrices
+                        ? formatUsd(row.totalCost, 3)
+                        : '--'}
                   </td>
                 </tr>
               );

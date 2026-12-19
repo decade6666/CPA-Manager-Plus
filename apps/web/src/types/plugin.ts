@@ -24,6 +24,7 @@ export interface PluginMetadata {
   githubRepository: string;
   logo: string;
   configFields: PluginConfigField[];
+  credentialProvider?: string;
 }
 
 export interface PluginMenu {
@@ -32,10 +33,74 @@ export interface PluginMenu {
   description: string;
 }
 
+export interface PluginManagementRoute {
+  method: string;
+  path: string;
+}
+
+export interface PluginLocaleEntry {
+  name?: string;
+  description?: string;
+}
+
+export interface PluginExtensionUiConfig {
+  nativeKit?: boolean;
+  shell?: 'full-bleed' | 'contained';
+}
+
+export interface PluginExtensionOAuthMeta {
+  flow?: 'browser' | 'device';
+  region?: string;
+  supportsCallback?: boolean;
+  description?: string | Record<string, string>;
+  callbackHint?: string | Record<string, string>;
+  callbackPlaceholder?: string | Record<string, string>;
+}
+
+export interface PluginExtensionProviderMeta {
+  name?: string;
+  locales?: Record<string, PluginLocaleEntry>;
+  logo?: string;
+  logoDark?: string;
+  oauth?: PluginExtensionOAuthMeta;
+}
+
+export interface PluginExtensionDrawerTab {
+  id: string;
+  target: 'account-detail';
+  providers: string[];
+  label: string | Record<string, string>;
+  entry: string;
+  order: number;
+}
+
+export interface PluginExtensionManifest {
+  schemaVersion: 1;
+  ui?: PluginExtensionUiConfig;
+  locales?: Record<string, PluginLocaleEntry>;
+  providers?: Record<string, PluginExtensionProviderMeta>;
+  drawerTabs?: PluginExtensionDrawerTab[];
+}
+
+export type PluginExtensionManifestFetchResult =
+  | { status: 'ok'; manifest: PluginExtensionManifest }
+  | { status: 'absent' }
+  | { status: 'generation_mismatch' }
+  | { status: 'unauthorized'; httpStatus: number }
+  | { status: 'error' };
+
 export interface PluginOAuthProviderEntry {
   identifier: string;
   name?: string;
   logo?: string;
+  logoDark?: string;
+  credentialProvider?: string;
+  flow?: 'browser' | 'device';
+  supportsCallback?: boolean;
+  region?: string;
+  description?: string;
+  callbackHint?: string;
+  callbackPlaceholder?: string;
 }
 
 export interface PluginListEntry {
@@ -43,56 +108,25 @@ export interface PluginListEntry {
   oauthProvider?: string;
   oauthProviders?: string[];
   oauthProviderEntries?: PluginOAuthProviderEntry[];
+  oauthProviderExplicitlyEmpty?: boolean;
+  credentialProvider?: string;
+  credentialProviders?: string[];
+  quotaProvider?: string;
   path: string;
   configured: boolean;
   registered: boolean;
   enabled: boolean;
   effectiveEnabled: boolean;
   supportsOAuth: boolean;
-  supportsQuota: boolean;
-  quotaProvider?: string;
   logo: string;
   configFields: PluginConfigField[];
   menus: PluginMenu[];
   metadata: PluginMetadata | null;
-}
-
-export interface PluginQuotaSubscription {
-  plan: string | null;
-  tierName: string | null;
-  tierId: string | null;
-}
-
-export interface PluginQuotaSummaryItem {
-  key: string;
-  label: string;
-  value: string | number | null;
-  unit: string | null;
-  format: string | null;
-  currency: string | null;
-}
-
-export interface PluginQuotaBucket {
-  id: string;
-  label: string;
-  window?: string;
-  remainingFraction: number;
-  resetTime?: string;
-  description?: string;
-}
-
-export interface PluginQuotaGroup {
-  id: string;
-  label: string;
-  description?: string;
-  buckets: PluginQuotaBucket[];
-}
-
-export interface PluginQuotaResponse {
-  subscription: PluginQuotaSubscription | null;
-  summary: PluginQuotaSummaryItem[];
-  groups: PluginQuotaGroup[];
-  serverTimeOffsetMs: number | null;
+  runtimeGeneration?: number;
+  artifactSha256?: string;
+  fused?: boolean;
+  priority?: number;
+  managementRoutes?: PluginManagementRoute[];
 }
 
 export interface PluginListResponse {
@@ -129,6 +163,7 @@ export interface PluginStoreEntry {
   homepage: string;
   license: string;
   tags: string[];
+  locales?: Record<string, PluginLocaleEntry>;
   installed: boolean;
   installedVersion: string;
   path: string;
@@ -138,7 +173,6 @@ export interface PluginStoreEntry {
   effectiveEnabled: boolean;
   updateAvailable: boolean;
 }
-
 export interface PluginStorePlatform {
   goos: string;
   goarch: string;

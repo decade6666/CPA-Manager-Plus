@@ -11,13 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -37,118 +38,6 @@ type ChildSpec struct {
 	Umask      int
 }
 
-// TimingConfig holds tunable supervision durations. Zero values fall back to
-// the production package constants.
-type TimingConfig struct {
-	InitialBackoff                        time.Duration
-	MaxBackoff                            time.Duration
-	HealthyUptimeReset                    time.Duration
-	SupervisorShortRunWindow              time.Duration
-	SupervisorMaxConsecutiveShortFailures int
-	DrainTimeout                          time.Duration
-	IngressDrainGraceExtra                time.Duration
-	ManagerShutdownTimeout                time.Duration
-	SupervisorShutdownTimeout             time.Duration
-	ProcessGroupKillGrace                 time.Duration
-	SIGKILLReapWait                       time.Duration
-	ChildIODrainTimeout                   time.Duration
-	ReadinessPollInterval                 time.Duration
-	UpgradeWorkerReadyTimeout             time.Duration
-	UpgradeWorkerMaxInitialFailures       int
-	TrialWatchdogTimeout                  time.Duration
-	TrialStabilizationWindow              time.Duration
-}
-
-func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
-	if t.InitialBackoff <= 0 {
-		t.InitialBackoff = InitialRestartBackoff
-	}
-	if t.MaxBackoff <= 0 {
-		t.MaxBackoff = MaxRestartBackoff
-	}
-	if t.HealthyUptimeReset <= 0 {
-		t.HealthyUptimeReset = HealthyUptimeResetThreshold
-	}
-	if t.SupervisorShortRunWindow <= 0 {
-		t.SupervisorShortRunWindow = SupervisorShortRunWindow
-	}
-	if t.SupervisorMaxConsecutiveShortFailures <= 0 {
-		t.SupervisorMaxConsecutiveShortFailures = SupervisorMaxConsecutiveShortFailures
-	}
-	if t.DrainTimeout <= 0 {
-		t.DrainTimeout = parseDrainTimeoutEnv(getenv)
-	}
-	if t.IngressDrainGraceExtra <= 0 {
-		t.IngressDrainGraceExtra = IngressDrainGraceExtra
-	}
-	if t.ManagerShutdownTimeout <= 0 {
-		t.ManagerShutdownTimeout = ManagerShutdownTimeout
-	}
-	if t.SupervisorShutdownTimeout <= 0 {
-		t.SupervisorShutdownTimeout = SupervisorShutdownTimeout
-	}
-	if t.ProcessGroupKillGrace <= 0 {
-		t.ProcessGroupKillGrace = ProcessGroupKillGrace
-	}
-	if t.SIGKILLReapWait <= 0 {
-		t.SIGKILLReapWait = SIGKILLReapWait
-	}
-	if t.ChildIODrainTimeout <= 0 {
-		t.ChildIODrainTimeout = ChildIODrainTimeout
-	}
-	if t.ReadinessPollInterval <= 0 {
-		t.ReadinessPollInterval = DefaultReadinessPollInterval
-	}
-	if t.UpgradeWorkerReadyTimeout <= 0 {
-		t.UpgradeWorkerReadyTimeout = UpgradeWorkerReadyTimeout
-	}
-	if t.UpgradeWorkerMaxInitialFailures <= 0 {
-		t.UpgradeWorkerMaxInitialFailures = UpgradeWorkerMaxInitialFailures
-	}
-	if t.TrialWatchdogTimeout <= 0 {
-		t.TrialWatchdogTimeout = DefaultTrialWatchdogTimeout
-	}
-	if t.TrialStabilizationWindow <= 0 {
-		t.TrialStabilizationWindow = parseTrialStabilizationWindowEnv(getenv)
-	}
-	if t.TrialWatchdogTimeout > 0 && t.TrialWatchdogTimeout < 15*time.Second {
-		maxSoak := min(DefaultTrialStabilizationWindow, t.TrialWatchdogTimeout/3)
-		if maxSoak > 0 && t.TrialStabilizationWindow > maxSoak {
-			t.TrialStabilizationWindow = maxSoak
-		}
-	}
-	return t
-}
-
-func parseTrialStabilizationWindowEnv(getenv func(string) string) time.Duration {
-	if getenv == nil {
-		return DefaultTrialStabilizationWindow
-	}
-	raw := strings.TrimSpace(getenv("CPAMP_TRIAL_STABILIZATION_WINDOW"))
-	if raw == "" {
-		return DefaultTrialStabilizationWindow
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return DefaultTrialStabilizationWindow
-	}
-	return d
-}
-
-func parseDrainTimeoutEnv(getenv func(string) string) time.Duration {
-	if getenv == nil {
-		return DefaultDrainTimeout
-	}
-	raw := strings.TrimSpace(getenv("CPAMP_DRAIN_TIMEOUT"))
-	if raw == "" {
-		return DefaultDrainTimeout
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return DefaultDrainTimeout
-	}
-	return d
-}
 
 // SupervisorConfig configures the process supervisor for the three child services.
 type SupervisorConfig struct {
@@ -156,6 +45,8 @@ type SupervisorConfig struct {
 	ManagerSpec           ChildSpec
 	UpgradeSpec           *ChildSpec
 	UpgradeSocket         string
+	NativeMode            bool
+	NativeRunDir          string
 	IngressSpec           ChildSpec
 	SupervisorTCPAddr     string
 	SupervisorReadyFunc   func(ctx context.Context) bool
@@ -190,14 +81,19 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 	envMap := parseEnvironMap(environ)
 	getenv := func(k string) string { return envMap[k] }
 	timings := (TimingConfig{}).withDefaults(getenv)
+	var preparedCopy PreparedRuntime
+	if prepared != nil {
+		preparedCopy = *prepared
+	}
+	mgrEnv, ingEnv := applyAdaptiveMemoryBudget(&preparedCopy, envMap, DetectEffectiveMemoryLimitBytes())
 
 	return SupervisorConfig{
 		SupervisorSpec: ChildSpec{
 			Name:       "supervisor",
 			Prefix:     "[supervisor] ",
 			Executable: DefaultSupervisorExecutablePath,
-			Dir:        prepared.GatewayDir,
-			Env:        BuildSupervisorChildEnv(prepared, envMap),
+			Dir:        preparedCopy.GatewayDir,
+			Env:        BuildSupervisorChildEnv(&preparedCopy, envMap),
 			UID:        RootUID,
 			GID:        RootGID,
 			ClearSupp:  false,
@@ -206,10 +102,10 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 			Name:       "manager",
 			Prefix:     "[manager] ",
 			Executable: DefaultManagerExecutablePath,
-			Dir:        prepared.DataDir,
-			Env:        BuildManagerChildEnv(prepared, envMap),
-			UID:        prepared.ManagerUID,
-			GID:        prepared.ManagerGID,
+			Dir:        preparedCopy.DataDir,
+			Env:        BuildManagerChildEnv(&preparedCopy, mgrEnv),
+			UID:        preparedCopy.ManagerUID,
+			GID:        preparedCopy.ManagerGID,
 			ClearSupp:  true,
 			HasUmask:   true,
 			Umask:      0o077,
@@ -219,9 +115,9 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 			Prefix:     "[ingress] ",
 			Executable: DefaultIngressExecutablePath,
 			Dir:        "/",
-			Env:        BuildIngressChildEnv(timings.DrainTimeout, envMap),
-			UID:        prepared.IngressUID,
-			GID:        prepared.IngressGID,
+			Env:        BuildIngressChildEnv(timings.DrainTimeout, ingEnv),
+			UID:        preparedCopy.IngressUID,
+			GID:        preparedCopy.IngressGID,
 			ClearSupp:  true,
 		},
 		SupervisorTCPAddr:     prepared.RuntimeAddr,
@@ -232,54 +128,27 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 		Stdout:                os.Stdout,
 		Stderr:                os.Stderr,
 		SetCredentials:        os.Geteuid() == 0,
-		DestinationRoot:       filepath.Join(prepared.SupervisorDir, "destination"),
-		GatewayAuthDir:        prepared.GatewayAuthDir,
-		BeforeSupervisorStart: supervisorPreparation(prepared, envMap, DefaultSystem()),
+		DestinationRoot:       filepath.Join(preparedCopy.SupervisorDir, "destination"),
+		GatewayAuthDir:        preparedCopy.GatewayAuthDir,
+		BeforeSupervisorStart: supervisorPreparation(&preparedCopy, envMap, DefaultSystem()),
 	}
 }
 
-func parseEnvironMap(environ []string) map[string]string {
-	out := make(map[string]string, len(environ))
-	for _, entry := range environ {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			out[k] = v
-		}
-	}
-	return out
-}
 
-func baseScratchEnv(containerEnv map[string]string) map[string]string {
-	pathVal := containerEnv["PATH"]
-	if pathVal == "" {
-		pathVal = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	}
-	env := map[string]string{
-		"PATH": pathVal,
-		"HOME": "/",
-	}
-	if tz := containerEnv["TZ"]; tz != "" {
-		env["TZ"] = tz
-	}
-	return env
-}
-
-func formatEnvMap(env map[string]string) []string {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+env[k])
-	}
-	return out
-}
-
-// BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor.
+// BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor,
+// forwarding only explicit non-empty standard proxy variables from containerEnv.
 func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]string) []string {
 	env := baseScratchEnv(containerEnv)
+	for _, key := range supervisorForwardedProxyEnvKeys {
+		if val := strings.TrimSpace(containerEnv[key]); val != "" {
+			env[key] = val
+		}
+	}
+	for _, key := range []string{"GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT"} {
+		if val := strings.TrimSpace(containerEnv[key]); val != "" {
+			env[key] = val
+		}
+	}
 	for _, kv := range prepared.SupervisorEnv() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env[k] = v
@@ -289,20 +158,6 @@ func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]
 	return formatEnvMap(env)
 }
 
-func stripLauncherOnlyEnvVars(env map[string]string) {
-	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") {
-			delete(env, k)
-		}
-	}
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_ACTIVE_SLOT")
-	delete(env, "CPAMP_BASE_INSTALL_ROOT")
-	delete(env, "CPAMP_BASE_VERSION")
-	delete(env, "CPAMP_RUNNING_SLOT")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_INGRESS_PUBLIC_URL")
-}
 
 // BuildManagerChildEnv builds the environment for cpamp by passing
 // through the container environment (which carries image ENV defaults and user
@@ -391,10 +246,16 @@ func BuildManagerChildEnvWithPublicAddr(
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = tokenFile
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + ingressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + ingressPublicLoopbackAddr
-	env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
-	env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
+	if prepared.SlotControlDisabled {
+		delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
+		delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
+		env["CPAMP_RUNNING_SLOT"] = ""
+	} else {
+		env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
+		env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
+		env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
+	}
 	env["CPAMP_BASE_VERSION"] = baseVersion
-	env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
 	if prepared.TrialHold {
 		env["CPAMP_TRIAL_HOLD"] = "1"
 	} else {
@@ -454,13 +315,15 @@ func BuildIngressChildEnvWithAddrs(
 		ingressControlAddr = DefaultIngressAdminAddr
 	}
 	env := baseScratchEnv(containerEnv)
+	if val := strings.TrimSpace(containerEnv["GOMEMLIMIT"]); val != "" {
+		env["GOMEMLIMIT"] = val
+	}
 	stripLauncherOnlyEnvVars(env)
 	env["CPAMP_INGRESS_ADDR"] = ingressPublicAddr
 	env["CPAMP_MANAGER_URL"] = "http://" + managerAddr
 	env["CPAMP_GATEWAY_URL"] = "http://" + gatewayAddr
 	env["CPAMP_INGRESS_CONTROL_ADDR"] = ingressControlAddr
 	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = drainTimeout.String()
-	delete(env, "CPAMP_RUNTIME_TOKEN")
 	return formatEnvMap(env)
 }
 
@@ -549,12 +412,19 @@ func (w *syncLineWriter) writePrefixedLine(prefix, line string) {
 // Reaping design justification:
 // A single central reaper goroutine owns all child and orphan reaping via
 // syscall.Wait4(-1, &wstatus, syscall.WNOHANG, nil), triggered by SIGCHLD and a
-// short periodic poll. We never call exec.Cmd.Wait(). Instead, child.Start()
+// low-frequency fallback poll (centralReaperFallbackInterval). We never call
+// exec.Cmd.Wait(). Instead, child.Start()
 // and registration of the child's PID in reaper.children[pid] happen while
 // holding reaper.mu, and the reaper loop also holds reaper.mu around Wait4(-1).
 // This guarantees Wait4(-1) can never reap a freshly spawned supervised child
 // before its PID is registered, while any reparented orphan zombie (such as a
 // residual grandchild) is automatically reaped without stealing supervised PIDs.
+// centralReaperFallbackInterval is the safety-net poll interval for reaping.
+// Child exits normally wake the loop immediately via SIGCHLD; this fallback
+// exists only for missed/deduped signals and orphaned zombies. Keeping it at
+// 500ms avoids burning a low-spec CPU with 15ms polling.
+const centralReaperFallbackInterval = 500 * time.Millisecond
+
 type centralReaper struct {
 	mu       sync.Mutex
 	children map[int]*runningChild
@@ -563,6 +433,8 @@ type centralReaper struct {
 	doneCh   chan struct{}
 	stopOnce sync.Once
 }
+
+var shouldHoldReapForTest func(spec ChildSpec, pid int, release func()) bool
 
 func newCentralReaper() *centralReaper {
 	sigchld := make(chan os.Signal, 8)
@@ -587,7 +459,7 @@ func (r *centralReaper) stop() {
 
 func (r *centralReaper) loop() {
 	defer close(r.doneCh)
-	ticker := time.NewTicker(15 * time.Millisecond)
+	ticker := time.NewTicker(centralReaperFallbackInterval)
 	defer ticker.Stop()
 	for {
 		r.reapAvailable()
@@ -608,14 +480,32 @@ func (r *centralReaper) reapAvailable() {
 		wpid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
 		if wpid > 0 {
 			reapedChild, ok := r.children[wpid]
-			if ok {
+			held := false
+			if ok && reapedChild != nil && shouldHoldReapForTest != nil {
+				child := reapedChild
+				st := status
+				held = shouldHoldReapForTest(child.spec, wpid, func() {
+					r.mu.Lock()
+					if r.children[wpid] == child {
+						delete(r.children, wpid)
+						child.waitStatus = st
+						child.reaped = true
+						close(child.exitCh)
+					}
+					r.mu.Unlock()
+					if child.onReap != nil {
+						child.onReap(st)
+					}
+				})
+			}
+			if ok && !held {
 				delete(r.children, wpid)
 				reapedChild.waitStatus = status
 				reapedChild.reaped = true
 				close(reapedChild.exitCh)
 			}
 			r.mu.Unlock()
-			if ok && reapedChild != nil && reapedChild.onReap != nil {
+			if ok && !held && reapedChild != nil && reapedChild.onReap != nil {
 				reapedChild.onReap(status)
 			}
 			continue
@@ -791,6 +681,37 @@ func (s *managedService) recordNonZeroExit() {
 	s.notifyExit()
 }
 
+// currentPID reports the pid of the child the service last started, or 0 when
+// none is running. A service whose supervision loop is slow to return but whose
+// child was already terminated reports no live owner of an upgrade socket.
+func (s *managedService) currentPID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil {
+		return 0
+	}
+	return s.current.pid
+}
+
+// waitReaped waits until the service has no live child and reports whether that
+// was observed before ctx ended.
+func (s *managedService) waitReaped(ctx context.Context) bool {
+	for {
+		s.mu.Lock()
+		gone := s.current == nil
+		s.mu.Unlock()
+		if gone {
+			return true
+		}
+		select {
+		case <-s.exitNotify:
+		case <-ctx.Done():
+			return false
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
 func (s *managedService) startCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -867,8 +788,9 @@ func RunSupervisor(ctx context.Context, cfg SupervisorConfig) error {
 }
 
 // RunSupervisorWithSlotTransition runs child supervision and returns a non-nil
-// *ExecTransition when an online slot activate, rollback, or 60s trial rollback
-// requests an in-place unix.Exec replacement of cpamp-launcher.
+// *ExecTransition when an online slot activate, rollback, 60s trial rollback,
+// or Native upgrade activation restart (SIGUSR1) requests an in-place
+// unix.Exec replacement of cpamp-launcher.
 func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) (*ExecTransition, error) {
 	cfg.Timings = cfg.Timings.withDefaults(os.Getenv)
 	if cfg.Stdout == nil {
@@ -898,6 +820,28 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 	shutdownCtx, beginShutdown := context.WithCancel(context.Background())
 	defer beginShutdown()
 
+	var activationRequested atomic.Bool
+	opCtx, cancelOp := context.WithCancel(ctx)
+	defer cancelOp()
+	if cfg.NativeMode && cfg.UpgradeSpec != nil {
+		activationSigCh := make(chan os.Signal, 1)
+		signal.Notify(activationSigCh, syscall.SIGUSR1)
+		sigDone := make(chan struct{})
+		go func() {
+			defer close(sigDone)
+			select {
+			case <-activationSigCh:
+				activationRequested.Store(true)
+				cancelOp()
+			case <-opCtx.Done():
+			}
+		}()
+		defer func() {
+			cancelOp()
+			<-sigDone
+			signal.Stop(activationSigCh)
+		}()
+	}
 	fatalErrCh := make(chan error, 1)
 
 	supSvc := newManagedService(cfg.SupervisorSpec)
@@ -975,18 +919,19 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		return ""
 	}
+	var trialDeadline time.Time
 	if cfg.Trial != nil {
 		var upgradeExitCh <-chan struct{}
 		if upgradeSvc != nil {
 			upgradeExitCh = upgradeSvc.exitNotify
 		}
-		deadline := time.Now().UTC().Add(cfg.Timings.TrialWatchdogTimeout)
+		trialDeadline = time.Now().UTC().Add(cfg.Timings.TrialWatchdogTimeout)
 		if cfg.SlotControl != nil {
-			cfg.SlotControl.SetTrialDeadline(deadline)
+			cfg.SlotControl.SetTrialDeadline(trialDeadline)
 			defer cfg.SlotControl.ClearTrialDeadline()
 		}
 		go func() {
-			timer := time.NewTimer(time.Until(deadline))
+			timer := time.NewTimer(time.Until(trialDeadline))
 			defer timer.Stop()
 			defer func() {
 				if cfg.SlotControl != nil {
@@ -994,7 +939,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 				}
 			}()
 			for {
-				if shutdownCtx.Err() == nil && ctx.Err() == nil {
+				if shutdownCtx.Err() == nil && opCtx.Err() == nil {
 					if supSvc.nonZeroFailureCount() > 0 || supSvc.startCount() > 1 || (supSvc.startCount() == 1 && !supSvc.isCurrentlyRunning()) {
 						recordTrialFailure(FailureCodeSupervisorStartupFailed)
 						return
@@ -1017,7 +962,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 					return
 				case <-shutdownCtx.Done():
 					return
-				case <-ctx.Done():
+				case <-opCtx.Done():
 					return
 				case <-supSvc.exitNotify:
 				case <-upgradeExitCh:
@@ -1040,16 +985,63 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 	}
 	defer shutdownControlServer()
 
+	var (
+		upgradeCtx         context.Context
+		cancelUpgrade      context.CancelFunc
+		upgradeSupervision sync.WaitGroup
+	)
+	if upgradeSvc != nil {
+		// The worker's supervision loop runs until this launcher decides it is
+		// stopped. It is not derived from shutdownCtx: a degraded hand-off cancels
+		// only that loop's own context, and a request to shut the launcher down
+		// must still let the stop path terminate and reap the child first.
+		upgradeCtx, cancelUpgrade = context.WithCancel(context.Background())
+		defer cancelUpgrade()
+	}
+
+	// startUpgradeWorker runs the worker's supervision loop under a WaitGroup so
+	// the stop below can bound its exit wait instead of reading doneCh alone.
+	startUpgradeWorker := func(firstStart chan struct{}) {
+		upgradeSupervision.Add(1)
+		go func() {
+			defer upgradeSupervision.Done()
+			superviseService(upgradeCtx, upgradeSvc, reaper, cfg, stdoutW, stderrW, false, firstStart, nil)
+		}()
+	}
+
+	stopUpgradeWorker := func(loopDone <-chan struct{}, ctx context.Context) error {
+		return stopUpgradeWorkerService(ctx, upgradeSvc, cancelUpgrade, loopDone, reaper, cfg.Timings, stderrW)
+	}
+
+	waitUpgradeSupervision := func(ctx context.Context) {
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			upgradeSupervision.Wait()
+		}()
+		reapTimer := time.NewTimer(upgradeWorkerReapTimeout(cfg.Timings))
+		defer reapTimer.Stop()
+		select {
+		case <-exited:
+		case <-reapTimer.C:
+		case <-ctx.Done():
+		}
+	}
+
 	shutdownAll := func() {
+		beginShutdown()
 		var upgradeStopped chan struct{}
 		if upgradeSvc != nil {
 			upgradeSvc.mu.Lock()
-			upgradeSvc.stopped = true
+			alreadyStopped := upgradeSvc.stopped
 			upgradeSvc.mu.Unlock()
 			upgradeStopped = make(chan struct{})
 			go func() {
 				defer close(upgradeStopped)
-				stopSingleService(upgradeSvc, reaper, cfg.Timings.ManagerShutdownTimeout, false, 0, cfg.Timings.SIGKILLReapWait, cfg.Timings.ChildIODrainTimeout, stderrW)
+				if !alreadyStopped {
+					_ = stopUpgradeWorker(nil, shutdownCtx)
+				}
+				waitUpgradeSupervision(shutdownCtx)
 			}()
 		}
 		shutdownServices(ingSvc, mgrSvc, supSvc, reaper, cfg.Timings, stderrW)
@@ -1078,11 +1070,50 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		return tr, nil
 	}
 
+	relaunchForActivation := func() (*ExecTransition, error) {
+		stopTrialWatchdog()
+		if cfg.SlotControl != nil {
+			cfg.SlotControl.ClearTrialDeadline()
+		}
+		shutdownControlServer()
+		beginShutdown()
+		shutdownAll()
+		reaper.stop()
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		select {
+		case err := <-fatalErrCh:
+			return nil, err
+		default:
+		}
+		relaunchPath := resolveCurrentLauncherPath(cfg)
+		if relaunchPath == "" {
+			return nil, errors.New("native activation relaunch failed: current launcher executable path is unavailable")
+		}
+		if cfg.OnBeforeExec != nil {
+			cfg.OnBeforeExec()
+		}
+		stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
+			"native upgrade activation requested restart; re-executing %s",
+			relaunchPath,
+		))
+		sink.flushAndStop(cfg.Timings.SIGKILLReapWait)
+		return &ExecTransition{
+			Path: relaunchPath,
+			Args: cloneArgsOrDefault(cfg.LauncherArgs, relaunchPath),
+			Env:  buildLauncherExecEnv(cfg.BaseEnviron, cfg.BaseInstallRoot, cfg.BaseVersion, cfg.ActiveSlot),
+		}, nil
+	}
+
 	shutdownAndReturn := func() (*ExecTransition, error) {
 		if cfg.Trial != nil {
 			if failCode := getTrialFailure(); failCode != "" {
 				return rollbackTrialAndReturn(failCode)
 			}
+		}
+		if activationRequested.Load() && ctx.Err() == nil {
+			return relaunchForActivation()
 		}
 		beginShutdown()
 		shutdownControlServer()
@@ -1127,7 +1158,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		shutdownAll()
 		return nil, err
-	case <-ctx.Done():
+	case <-opCtx.Done():
 		return shutdownAndReturn()
 	}
 
@@ -1138,7 +1169,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 				return tcpProbeReady(checkCtx, cfg.SupervisorTCPAddr, cfg.Timings.ReadinessPollInterval)
 			}
 		}
-		if err := waitForReadiness(ctx, shutdownCtx, "runtime supervisor", stderrW, supReadyCheck, cfg.Timings.ReadinessPollInterval); err != nil {
+		if err := waitForReadiness(opCtx, shutdownCtx, "runtime supervisor", stderrW, supReadyCheck, cfg.Timings.ReadinessPollInterval); err != nil {
 			return shutdownAndReturn()
 		}
 	}
@@ -1154,16 +1185,17 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		shutdownAll()
 		return nil, err
-	case <-ctx.Done():
+	case <-opCtx.Done():
 		return shutdownAndReturn()
 	default:
 	}
 
 	if upgradeSvc != nil {
 		upgradeFirstStart := make(chan struct{})
-		go superviseService(shutdownCtx, upgradeSvc, reaper, cfg, stdoutW, stderrW, false, upgradeFirstStart, nil)
+		startUpgradeWorker(upgradeFirstStart)
+
 		ready, warnReason, fatalErr, canceled := waitUpgradeWorkerStartup(
-			ctx,
+			opCtx,
 			shutdownCtx,
 			upgradeSvc,
 			upgradeFirstStart,
@@ -1185,11 +1217,39 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 			if cfg.Trial != nil {
 				return rollbackTrialAndReturn(FailureCodeManagerStartupFailed)
 			}
+			// Stop the upgrade worker and wait, bounded by an explicit reap
+			// deadline, for its supervision loop and child exit to settle before
+			// starting Manager so an alive or unreaped worker cannot race Manager
+			// startup or stall startup indefinitely when opCtx remains active.
+			stopErr := stopUpgradeWorker(upgradeSvc.doneCh, opCtx)
+			if shutdownCtx.Err() != nil || opCtx.Err() != nil || getTrialFailure() != "" {
+				return shutdownAndReturn()
+			}
+			if stopErr != nil {
+				shutdownAll()
+				return nil, stopErr
+			}
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
-				"upgrade worker not ready (%s); proceeding to start manager and ingress in degraded recovery mode",
+				"upgrade worker not ready (%s); stopped upgrade worker and proceeding to start manager and ingress in degraded recovery mode",
 				warnReason,
 			))
 		}
+	}
+
+	switch {
+	case shutdownCtx.Err() != nil, opCtx.Err() != nil:
+		return shutdownAndReturn()
+	case getTrialFailure() != "":
+		return rollbackTrialAndReturn(getTrialFailure())
+	}
+	select {
+	case err := <-fatalErrCh:
+		if cfg.Trial != nil {
+			return rollbackTrialAndReturn(FailureCodeSupervisorStartupFailed)
+		}
+		shutdownAll()
+		return nil, err
+	default:
 	}
 
 	mgrFirstStart := make(chan struct{})
@@ -1215,7 +1275,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		shutdownAll()
 		return nil, err
-	case <-ctx.Done():
+	case <-opCtx.Done():
 		return shutdownAndReturn()
 	}
 
@@ -1224,7 +1284,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		if cfg.Trial != nil {
 			bootstrapURL = ""
 		}
-		if err := waitForReadiness(ctx, shutdownCtx, "manager", stderrW, func(checkCtx context.Context) bool {
+		if err := waitForReadiness(opCtx, shutdownCtx, "manager", stderrW, func(checkCtx context.Context) bool {
 			if cfg.Trial != nil {
 				return trialManagerHealthOK(checkCtx, trialReadinessHTTPClient(cfg.Timings.ReadinessPollInterval), cfg.ManagerHealthURL)
 			}
@@ -1245,7 +1305,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		shutdownAll()
 		return nil, err
-	case <-ctx.Done():
+	case <-opCtx.Done():
 		return shutdownAndReturn()
 	default:
 	}
@@ -1274,13 +1334,13 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 			}
 			shutdownAll()
 			return nil, err
-		case <-ctx.Done():
+		case <-opCtx.Done():
 			return shutdownAndReturn()
 		}
 
 		pubProbeAddr := NormalizeTCPProbeAddr(cfg.IngressPublicTCPAddr)
 		if pubProbeAddr != "" {
-			if err := waitForReadiness(ctx, shutdownCtx, "ingress public", stderrW, func(checkCtx context.Context) bool {
+			if err := waitForReadiness(opCtx, shutdownCtx, "ingress public", stderrW, func(checkCtx context.Context) bool {
 				return tcpProbeReady(checkCtx, pubProbeAddr, cfg.Timings.ReadinessPollInterval)
 			}, cfg.Timings.ReadinessPollInterval); err != nil {
 				return shutdownAndReturn()
@@ -1288,7 +1348,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		adminProbeAddr := NormalizeTCPProbeAddr(cfg.IngressAdminTCPAddr)
 		if adminProbeAddr != "" {
-			if err := waitForReadiness(ctx, shutdownCtx, "ingress admin", stderrW, func(checkCtx context.Context) bool {
+			if err := waitForReadiness(opCtx, shutdownCtx, "ingress admin", stderrW, func(checkCtx context.Context) bool {
 				return tcpProbeReady(checkCtx, adminProbeAddr, cfg.Timings.ReadinessPollInterval)
 			}, cfg.Timings.ReadinessPollInterval); err != nil {
 				return shutdownAndReturn()
@@ -1297,7 +1357,14 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 	}
 
 	if cfg.Trial != nil {
-		if failCode := runTrialStabilizationSoak(ctx, shutdownCtx, cfg, reaper, supSvc, mgrSvc, ingSvc, fatalErrCh, getTrialFailure); failCode != "" {
+		var trialRequiredGateObserved atomic.Bool
+		if failCode := waitForTrialEmbeddedReadinessWithGate(opCtx, shutdownCtx, cfg, trialDeadline, reaper, supSvc, mgrSvc, ingSvc, fatalErrCh, getTrialFailure, syncLineIoWriter{w: stderrW}, &trialRequiredGateObserved); failCode != "" {
+			if failCode == "canceled" {
+				return shutdownAndReturn()
+			}
+			return rollbackTrialAndReturn(failCode)
+		}
+		if failCode := runTrialStabilizationSoakWithGate(opCtx, shutdownCtx, cfg, reaper, supSvc, mgrSvc, ingSvc, fatalErrCh, getTrialFailure, &trialRequiredGateObserved); failCode != "" {
 			if failCode == "canceled" {
 				return shutdownAndReturn()
 			}
@@ -1308,17 +1375,21 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		}
 		var preCommitFailCode string
 		committedState, commitErr := persistCommittedTrialState(*cfg.Trial, func() error {
-			if err := ctx.Err(); err != nil {
+			if err := opCtx.Err(); err != nil {
 				return err
 			}
 			if code := checkTrialProcessesHealthy(); code != "" {
 				preCommitFailCode = code
 				return fmt.Errorf("trial child unhealthy before commit: %s", code)
 			}
+			if code := checkTrialChildrenReadyForCommit(opCtx, shutdownCtx, cfg, trialDeadline, checkTrialProcessesHealthy, getTrialFailure, &trialRequiredGateObserved); code != "" {
+				preCommitFailCode = code
+				return fmt.Errorf("trial child readiness lost before commit: %s", code)
+			}
 			return nil
 		})
 		if commitErr != nil {
-			if ctx.Err() != nil && preCommitFailCode == "" && getTrialFailure() == "" {
+			if opCtx.Err() != nil && preCommitFailCode == "" && getTrialFailure() == "" {
 				return shutdownAndReturn()
 			}
 			code := firstNonEmptyString(preCommitFailCode, getTrialFailure(), SlotCodeInternalError)
@@ -1332,7 +1403,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 			cfg.SlotControl.ClearTrialDeadline()
 		}
 		mgrSvc.stripEnvKey("CPAMP_TRIAL_HOLD")
-		released := finalizeCommittedTrialRelease(ctx, *cfg.Trial, committedState, syncLineIoWriter{w: stderrW})
+		released := finalizeCommittedTrialRelease(opCtx, *cfg.Trial, committedState, syncLineIoWriter{w: stderrW})
 		if !released {
 			mgrSvc.terminateCurrentForReload()
 		}
@@ -1397,7 +1468,7 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 		shutdownControlServer()
 		shutdownAll()
 		return nil, err
-	case <-ctx.Done():
+	case <-opCtx.Done():
 		return shutdownAndReturn()
 	}
 }
@@ -1557,20 +1628,6 @@ func superviseService(
 	}
 }
 
-// nextRestartBackoff computes the wait duration before the next restart and the
-// subsequent exponential backoff state. If the exited process ran for at least
-// timings.HealthyUptimeReset, the backoff resets to timings.InitialBackoff first.
-func nextRestartBackoff(currentBackoff, uptime time.Duration, timings TimingConfig) (waitDur, nextBackoff time.Duration) {
-	if uptime >= timings.HealthyUptimeReset {
-		currentBackoff = timings.InitialBackoff
-	}
-	waitDur = currentBackoff
-	nextBackoff = currentBackoff * 2
-	if nextBackoff > timings.MaxBackoff {
-		nextBackoff = timings.MaxBackoff
-	}
-	return waitDur, nextBackoff
-}
 
 func shutdownServices(
 	ingSvc, mgrSvc, supSvc *managedService,
@@ -1615,15 +1672,21 @@ func stopSingleService(
 		return
 	}
 
-	_ = syscall.Kill(child.pid, syscall.SIGTERM)
+	if child.pid > 0 {
+		_ = syscall.Kill(child.pid, syscall.SIGTERM)
+	}
 
 	timer := time.NewTimer(timeout)
 	select {
 	case <-child.exitCh:
 		timer.Stop()
 	case <-timer.C:
-		_ = syscall.Kill(-child.pgid, syscall.SIGKILL)
-		_ = syscall.Kill(child.pid, syscall.SIGKILL)
+		if child.pgid > 0 {
+			_ = syscall.Kill(-child.pgid, syscall.SIGKILL)
+		}
+		if child.pid > 0 {
+			_ = syscall.Kill(child.pid, syscall.SIGKILL)
+		}
 		if !waitChildExitAfterSIGKILL(child, reaper, sigkillReapWait) {
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
 				"%s (pid %d) did not exit within %s after SIGKILL; continuing shutdown",
@@ -1640,6 +1703,76 @@ func stopSingleService(
 	waitChildIODone(child, svc.spec.Name, ioDrainTimeout, stderrW)
 }
 
+func upgradeWorkerReapTimeout(timings TimingConfig) time.Duration {
+	wait := timings.SIGKILLReapWait + timings.ChildIODrainTimeout
+	if wait <= 0 {
+		wait = SIGKILLReapWait + ChildIODrainTimeout
+	}
+	return wait
+}
+
+// stopUpgradeWorkerService terminates the upgrade worker child, bounds the
+// supervision-loop and reaper waits by an explicit reap deadline independent of
+// long-lived opCtx, and fails closed with an error if the child survives or
+// remains unreaped when degraded Manager hand-off is requested (loopDone != nil).
+func stopUpgradeWorkerService(
+	ctx context.Context,
+	upgradeSvc *managedService,
+	cancelUpgrade context.CancelFunc,
+	loopDone <-chan struct{},
+	reaper *centralReaper,
+	timings TimingConfig,
+	stderrW *syncLineWriter,
+) error {
+	if upgradeSvc == nil {
+		return nil
+	}
+	upgradeSvc.mu.Lock()
+	upgradeSvc.stopped = true
+	upgradeSvc.mu.Unlock()
+	if cancelUpgrade != nil {
+		cancelUpgrade()
+	}
+	stopSingleService(upgradeSvc, reaper, timings.ManagerShutdownTimeout, false, 0, timings.SIGKILLReapWait, timings.ChildIODrainTimeout, stderrW)
+	if loopDone == nil {
+		return nil
+	}
+
+	reapBudget := upgradeWorkerReapTimeout(timings)
+	reapDeadlineTime := time.Now().Add(reapBudget)
+	reapDeadline := time.NewTimer(reapBudget)
+	defer reapDeadline.Stop()
+
+	select {
+	case <-loopDone:
+	case <-reapDeadline.C:
+		stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
+			"upgrade worker supervision did not exit within bounded reap deadline (%s)",
+			reapBudget,
+		))
+	case <-ctx.Done():
+		stderrW.writePrefixedLine("[launcher] ", "upgrade worker supervision did not exit before shutdown; continuing")
+		return ctx.Err()
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pid := upgradeSvc.currentPID(); pid > 0 && childPidAlive(pid) {
+		return fmt.Errorf("upgrade worker process %d survived the bounded shutdown wait; refusing to start Manager while it may still own the upgrade socket", pid)
+	}
+	reapCtx, cancelReap := context.WithDeadline(ctx, reapDeadlineTime)
+	reaped := upgradeSvc.waitReaped(reapCtx)
+	cancelReap()
+	if !reaped {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("upgrade worker was not reaped within the bounded shutdown wait; refusing to start Manager while its exit is unobserved")
+	}
+	return nil
+}
+
 func waitChildExitAfterSIGKILL(child *runningChild, reaper *centralReaper, wait time.Duration) bool {
 	if wait <= 0 {
 		wait = SIGKILLReapWait
@@ -1648,7 +1781,9 @@ func waitChildExitAfterSIGKILL(child *runningChild, reaper *centralReaper, wait 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		reaper.reapAvailable()
+		if reaper != nil {
+			reaper.reapAvailable()
+		}
 		select {
 		case <-child.exitCh:
 			return true
@@ -1834,24 +1969,6 @@ func waitUpgradeWorkerStartup(
 	}
 }
 
-func tcpProbeReady(_ context.Context, addr string, timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = DefaultReadinessPollInterval
-	}
-	conn, err := net.DialTimeout("tcp", addr, timeout*2)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func readinessHTTPClient(interval time.Duration) *http.Client {
-	if interval <= 0 {
-		interval = DefaultReadinessPollInterval
-	}
-	return &http.Client{Timeout: interval * 2}
-}
 
 func trialReadinessHTTPClient(interval time.Duration) *http.Client {
 	if interval <= 0 {
@@ -1891,6 +2008,376 @@ func trialManagerHealthOK(ctx context.Context, client *http.Client, healthURL st
 	return payload.OK
 }
 
+type trialEmbeddedReadinessResponse struct {
+	Supported bool
+	Required  bool   `json:"required"`
+	Ready     bool   `json:"ready"`
+	Failed    bool   `json:"failed"`
+	Reason    string `json:"reason"`
+}
+
+var (
+	errTrialReadinessAuth        = errors.New("trial readiness unauthorized")
+	errTrialReadinessUnavailable = errors.New("trial readiness unavailable")
+)
+
+func trialEmbeddedReadinessURL(cfg SupervisorConfig) string {
+	if cfg.Trial != nil {
+		if addr := strings.TrimSpace(cfg.Trial.ManagerAddr); addr != "" {
+			return "http://" + addr + "/internal/v1/trial/readiness"
+		}
+	}
+	if healthURL := strings.TrimSpace(cfg.ManagerHealthURL); healthURL != "" {
+		if parsed, err := url.Parse(healthURL); err == nil && parsed.Host != "" {
+			parsed.Path = "/internal/v1/trial/readiness"
+			parsed.RawPath = ""
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			return parsed.String()
+		}
+	}
+	return ""
+}
+
+func queryTrialEmbeddedReadiness(ctx context.Context, client *http.Client, readinessURL, token string) (trialEmbeddedReadinessResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, readinessURL, nil)
+	if err != nil {
+		return trialEmbeddedReadinessResponse{}, err
+	}
+	if strings.TrimSpace(token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return trialEmbeddedReadinessResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return trialEmbeddedReadinessResponse{Supported: false, Ready: true}, nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return trialEmbeddedReadinessResponse{}, fmt.Errorf("%w: status=%d", errTrialReadinessAuth, resp.StatusCode)
+	case http.StatusServiceUnavailable:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return trialEmbeddedReadinessResponse{}, errTrialReadinessUnavailable
+	case http.StatusOK:
+		var wire struct {
+			Required *bool   `json:"required"`
+			Ready    *bool   `json:"ready"`
+			Failed   *bool   `json:"failed"`
+			Reason   *string `json:"reason"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&wire); err != nil {
+			return trialEmbeddedReadinessResponse{}, fmt.Errorf("decode trial readiness response: %w", err)
+		}
+		if wire.Required == nil || wire.Ready == nil || wire.Failed == nil {
+			return trialEmbeddedReadinessResponse{}, errors.New("incomplete trial readiness response")
+		}
+		reason := ""
+		if wire.Reason != nil {
+			reason = *wire.Reason
+		}
+		return trialEmbeddedReadinessResponse{
+			Supported: true,
+			Required:  *wire.Required,
+			Ready:     *wire.Ready,
+			Failed:    *wire.Failed,
+			Reason:    reason,
+		}, nil
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return trialEmbeddedReadinessResponse{}, fmt.Errorf("unexpected trial readiness status %d", resp.StatusCode)
+	}
+}
+
+func evaluateTrialReadinessDecision(res trialEmbeddedReadinessResponse, requiredGateObserved *atomic.Bool) (ready bool, terminalFail bool) {
+	if !res.Supported {
+		if requiredGateObserved != nil && requiredGateObserved.Load() {
+			return false, true
+		}
+		return true, false
+	}
+	if res.Required && requiredGateObserved != nil {
+		requiredGateObserved.Store(true)
+	}
+	if res.Failed {
+		return false, true
+	}
+	if !res.Ready {
+		return false, false
+	}
+	return true, false
+}
+
+func checkTrialChildProcesses(
+	reaper *centralReaper,
+	supSvc, mgrSvc, ingSvc *managedService,
+	getTrialFailure func() string,
+) string {
+	if reaper != nil {
+		reaper.reapAvailable()
+	}
+	if failCode := getTrialFailure(); failCode != "" {
+		return failCode
+	}
+	if supSvc.startCount() != 1 || supSvc.nonZeroFailureCount() > 0 || !supSvc.isCurrentlyRunning() {
+		return FailureCodeSupervisorStartupFailed
+	}
+	if mgrSvc.startCount() != 1 || mgrSvc.nonZeroFailureCount() > 0 || !mgrSvc.isCurrentlyRunning() {
+		return FailureCodeManagerStartupFailed
+	}
+	if ingSvc.startCount() != 1 || ingSvc.nonZeroFailureCount() > 0 || !ingSvc.isCurrentlyRunning() {
+		return FailureCodeIngressStartupFailed
+	}
+	return ""
+}
+
+func waitForTrialEmbeddedReadiness(
+	ctx context.Context,
+	shutdownCtx context.Context,
+	cfg SupervisorConfig,
+	trialDeadline time.Time,
+	reaper *centralReaper,
+	supSvc, mgrSvc, ingSvc *managedService,
+	fatalErrCh <-chan error,
+	getTrialFailure func() string,
+	stderr io.Writer,
+) string {
+	var observed atomic.Bool
+	return waitForTrialEmbeddedReadinessWithGate(ctx, shutdownCtx, cfg, trialDeadline, reaper, supSvc, mgrSvc, ingSvc, fatalErrCh, getTrialFailure, stderr, &observed)
+}
+
+func waitForTrialEmbeddedReadinessWithGate(
+	ctx context.Context,
+	shutdownCtx context.Context,
+	cfg SupervisorConfig,
+	trialDeadline time.Time,
+	reaper *centralReaper,
+	supSvc, mgrSvc, ingSvc *managedService,
+	fatalErrCh <-chan error,
+	getTrialFailure func() string,
+	stderr io.Writer,
+	requiredGateObserved *atomic.Bool,
+) string {
+	readinessURL := trialEmbeddedReadinessURL(cfg)
+	if readinessURL == "" {
+		return ""
+	}
+	token := ""
+	if cfg.Trial != nil {
+		token = cfg.Trial.LauncherToken
+	}
+	timeout := cfg.Timings.TrialEmbeddedReadyTimeout
+	if timeout <= 0 {
+		timeout = DefaultTrialEmbeddedReadyTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if !trialDeadline.IsZero() && trialDeadline.Before(deadline) {
+		deadline = trialDeadline
+	}
+	waitBudget := time.Until(deadline)
+	if waitBudget <= 0 {
+		if failCode := getTrialFailure(); failCode != "" {
+			return failCode
+		}
+		return FailureCodeTrialTimeout
+	}
+
+	pollInterval := cfg.Timings.TrialEmbeddedReadyPollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultTrialEmbeddedReadyPoll
+	}
+	httpClient := trialReadinessHTTPClient(max(pollInterval, 500*time.Millisecond))
+
+	waitCtx, waitCancel := context.WithDeadline(ctx, deadline)
+	defer waitCancel()
+	stopShutdownCancel := context.AfterFunc(shutdownCtx, waitCancel)
+	defer stopShutdownCancel()
+
+	pollTicker := time.NewTicker(pollInterval)
+	defer pollTicker.Stop()
+
+	lastReason := "not_ready"
+	check := func() (done bool, failCode string) {
+		if code := checkTrialChildProcesses(reaper, supSvc, mgrSvc, ingSvc, getTrialFailure); code != "" {
+			return true, code
+		}
+		if waitCtx.Err() != nil {
+			if failCode := getTrialFailure(); failCode != "" {
+				return true, failCode
+			}
+			if shutdownCtx.Err() != nil || ctx.Err() != nil {
+				return true, "canceled"
+			}
+			return true, FailureCodeTrialTimeout
+		}
+		res, err := queryTrialEmbeddedReadiness(waitCtx, httpClient, readinessURL, token)
+		if failCode := getTrialFailure(); failCode != "" {
+			return true, failCode
+		}
+		if shutdownCtx.Err() != nil || ctx.Err() != nil {
+			return true, "canceled"
+		}
+		if waitCtx.Err() != nil {
+			return true, FailureCodeTrialTimeout
+		}
+		if err != nil {
+			if errors.Is(err, errTrialReadinessAuth) {
+				return true, FailureCodeManagerStartupFailed
+			}
+			lastReason = err.Error()
+			return false, ""
+		}
+		ready, terminalFail := evaluateTrialReadinessDecision(res, requiredGateObserved)
+		if terminalFail {
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "[launcher] embedded runtime trial failed: %s\n", firstNonEmptyString(res.Reason, "trial_readiness_rejected"))
+			}
+			return true, FailureCodeEmbeddedRuntimeFailed
+		}
+		if ready {
+			return true, ""
+		}
+		if res.Reason != "" {
+			lastReason = res.Reason
+		}
+		return false, ""
+	}
+
+	if done, failCode := check(); done {
+		return failCode
+	}
+	if stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "[launcher] waiting up to %s for embedded runtime readiness (reason=%s)\n", waitBudget.Round(time.Millisecond), lastReason)
+	}
+
+	for {
+		select {
+		case <-waitCtx.Done():
+			if failCode := getTrialFailure(); failCode != "" {
+				return failCode
+			}
+			if shutdownCtx.Err() != nil || ctx.Err() != nil {
+				return "canceled"
+			}
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "[launcher] embedded runtime readiness wait timed out after %s (reason=%s)\n", waitBudget.Round(time.Millisecond), lastReason)
+			}
+			return FailureCodeTrialTimeout
+		case <-pollTicker.C:
+			if done, failCode := check(); done {
+				return failCode
+			}
+		case <-supSvc.exitNotify:
+			if failCode := checkTrialChildProcesses(reaper, supSvc, mgrSvc, ingSvc, getTrialFailure); failCode != "" {
+				return failCode
+			}
+		case <-mgrSvc.exitNotify:
+			if failCode := checkTrialChildProcesses(reaper, supSvc, mgrSvc, ingSvc, getTrialFailure); failCode != "" {
+				return failCode
+			}
+		case <-ingSvc.exitNotify:
+			if failCode := checkTrialChildProcesses(reaper, supSvc, mgrSvc, ingSvc, getTrialFailure); failCode != "" {
+				return failCode
+			}
+		case <-fatalErrCh:
+			return FailureCodeSupervisorStartupFailed
+		case <-shutdownCtx.Done():
+			if failCode := getTrialFailure(); failCode != "" {
+				return failCode
+			}
+			return "canceled"
+		case <-ctx.Done():
+			if failCode := getTrialFailure(); failCode != "" {
+				return failCode
+			}
+			return "canceled"
+		}
+	}
+}
+
+func checkTrialSupervisorReady(ctx context.Context, cfg SupervisorConfig, probeTimeout time.Duration) bool {
+	if cfg.SupervisorTCPAddr != "" && !tcpProbeReady(ctx, cfg.SupervisorTCPAddr, probeTimeout) {
+		return false
+	}
+	if cfg.SupervisorReadyFunc != nil {
+		probeCtx, cancelProbe := context.WithTimeout(ctx, probeTimeout)
+		ok := cfg.SupervisorReadyFunc(probeCtx)
+		cancelProbe()
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func checkTrialChildrenReadyForCommit(
+	ctx context.Context,
+	shutdownCtx context.Context,
+	cfg SupervisorConfig,
+	trialDeadline time.Time,
+	checkProcesses func() string,
+	getTrialFailure func() string,
+	requiredGateObserved *atomic.Bool,
+) string {
+	probeTimeout := max(cfg.Timings.ReadinessPollInterval, 250*time.Millisecond)
+	recheckBudget := max(cfg.Timings.ReadinessPollInterval*2, 500*time.Millisecond)
+	if recheckBudget > 5*time.Second {
+		recheckBudget = 5 * time.Second
+	}
+	if !trialDeadline.IsZero() {
+		remaining := time.Until(trialDeadline)
+		if remaining <= 0 {
+			return firstNonEmptyString(getTrialFailure(), FailureCodeTrialTimeout)
+		}
+		if remaining < recheckBudget {
+			recheckBudget = remaining
+		}
+	}
+	recheckCtx, cancelRecheck := context.WithTimeout(ctx, recheckBudget)
+	defer cancelRecheck()
+	stopShutdownCancel := context.AfterFunc(shutdownCtx, cancelRecheck)
+	defer stopShutdownCancel()
+
+	if !checkTrialSupervisorReady(recheckCtx, cfg, probeTimeout) {
+		if code := checkProcesses(); code != "" {
+			return code
+		}
+		return FailureCodeSupervisorStartupFailed
+	}
+	httpClient := trialReadinessHTTPClient(max(cfg.Timings.ReadinessPollInterval, 500*time.Millisecond))
+	if cfg.ManagerHealthURL != "" && !trialManagerHealthOK(recheckCtx, httpClient, cfg.ManagerHealthURL) {
+		if code := checkProcesses(); code != "" {
+			return code
+		}
+		return FailureCodeManagerStartupFailed
+	}
+	readinessURL := trialEmbeddedReadinessURL(cfg)
+	if readinessURL != "" {
+		readinessToken := ""
+		if cfg.Trial != nil {
+			readinessToken = cfg.Trial.LauncherToken
+		}
+		res, err := queryTrialEmbeddedReadiness(recheckCtx, httpClient, readinessURL, readinessToken)
+		if code := checkProcesses(); code != "" {
+			return code
+		}
+		if err != nil {
+			if errors.Is(err, errTrialReadinessAuth) {
+				return FailureCodeManagerStartupFailed
+			}
+			return FailureCodeEmbeddedRuntimeFailed
+		}
+		ready, terminalFail := evaluateTrialReadinessDecision(res, requiredGateObserved)
+		if terminalFail || !ready {
+			return FailureCodeEmbeddedRuntimeFailed
+		}
+	}
+	return ""
+}
+
 func runTrialStabilizationSoak(
 	ctx context.Context,
 	shutdownCtx context.Context,
@@ -1900,39 +2387,56 @@ func runTrialStabilizationSoak(
 	fatalErrCh <-chan error,
 	getTrialFailure func() string,
 ) string {
+	var observed atomic.Bool
+	return runTrialStabilizationSoakWithGate(ctx, shutdownCtx, cfg, reaper, supSvc, mgrSvc, ingSvc, fatalErrCh, getTrialFailure, &observed)
+}
+
+func runTrialStabilizationSoakWithGate(
+	ctx context.Context,
+	shutdownCtx context.Context,
+	cfg SupervisorConfig,
+	reaper *centralReaper,
+	supSvc, mgrSvc, ingSvc *managedService,
+	fatalErrCh <-chan error,
+	getTrialFailure func() string,
+	requiredGateObserved *atomic.Bool,
+) string {
 	pubProbeAddr := NormalizeTCPProbeAddr(cfg.IngressPublicTCPAddr)
 	adminProbeAddr := NormalizeTCPProbeAddr(cfg.IngressAdminTCPAddr)
 	probeTimeout := max(cfg.Timings.ReadinessPollInterval, 250*time.Millisecond)
-	httpClient := trialReadinessHTTPClient(cfg.Timings.ReadinessPollInterval)
+	httpClient := trialReadinessHTTPClient(max(cfg.Timings.ReadinessPollInterval, 500*time.Millisecond))
+	readinessURL := trialEmbeddedReadinessURL(cfg)
+	readinessToken := ""
+	if cfg.Trial != nil {
+		readinessToken = cfg.Trial.LauncherToken
+	}
 
 	checkProcesses := func() string {
-		if reaper != nil {
-			reaper.reapAvailable()
-		}
-		if failCode := getTrialFailure(); failCode != "" {
-			return failCode
-		}
-		if supSvc.startCount() != 1 || supSvc.nonZeroFailureCount() > 0 || !supSvc.isCurrentlyRunning() {
-			return FailureCodeSupervisorStartupFailed
-		}
-		if mgrSvc.startCount() != 1 || mgrSvc.nonZeroFailureCount() > 0 || !mgrSvc.isCurrentlyRunning() {
-			return FailureCodeManagerStartupFailed
-		}
-		if ingSvc.startCount() != 1 || ingSvc.nonZeroFailureCount() > 0 || !ingSvc.isCurrentlyRunning() {
-			return FailureCodeIngressStartupFailed
-		}
-		return ""
+		return checkTrialChildProcesses(reaper, supSvc, mgrSvc, ingSvc, getTrialFailure)
 	}
 
 	checkOnce := func() string {
 		if failCode := checkProcesses(); failCode != "" {
 			return failCode
 		}
-		if cfg.SupervisorTCPAddr != "" && !tcpProbeReady(ctx, cfg.SupervisorTCPAddr, probeTimeout) {
+		if !checkTrialSupervisorReady(ctx, cfg, probeTimeout) {
 			return FailureCodeSupervisorStartupFailed
 		}
 		if cfg.ManagerHealthURL != "" && !trialManagerHealthOK(ctx, httpClient, cfg.ManagerHealthURL) {
 			return FailureCodeManagerStartupFailed
+		}
+		if readinessURL != "" {
+			res, err := queryTrialEmbeddedReadiness(ctx, httpClient, readinessURL, readinessToken)
+			if err != nil {
+				if errors.Is(err, errTrialReadinessAuth) {
+					return FailureCodeManagerStartupFailed
+				}
+				return FailureCodeEmbeddedRuntimeFailed
+			}
+			ready, terminalFail := evaluateTrialReadinessDecision(res, requiredGateObserved)
+			if terminalFail || !ready {
+				return FailureCodeEmbeddedRuntimeFailed
+			}
 		}
 		if pubProbeAddr != "" && !tcpProbeReady(ctx, pubProbeAddr, probeTimeout) {
 			return FailureCodeIngressStartupFailed
@@ -1942,7 +2446,6 @@ func runTrialStabilizationSoak(
 		}
 		return checkProcesses()
 	}
-
 	if failCode := checkOnce(); failCode != "" {
 		return failCode
 	}
@@ -1999,49 +2502,6 @@ func runTrialStabilizationSoak(
 		}
 	}
 }
-func managerBootstrapURL(healthURL string) string {
-	if strings.HasSuffix(healthURL, "/health") {
-		return strings.TrimSuffix(healthURL, "/health") + "/.well-known/cpamp-bootstrap"
-	}
-	return ""
-}
-
-func httpEndpointStatusOK(ctx context.Context, client *http.Client, healthURL, bootstrapURL string) bool {
-	status, ok := httpGetStatus(ctx, client, healthURL)
-	if !ok {
-		return false
-	}
-	if status == http.StatusOK {
-		return true
-	}
-	if status != http.StatusServiceUnavailable || bootstrapURL == "" {
-		return false
-	}
-	// Check the in-memory read-only shell at /.well-known/cpamp-bootstrap/ui
-	// before probing /.well-known/cpamp-bootstrap. Before startup admission
-	// settles (and after BeginWritableStartup on store-open failure), /ui
-	// answers 404, so Ingress still waits; once read-only discovery is mounted,
-	// /ui answers 200 immediately without waiting on a large SQLite snapshot.
-	uiStatus, uiOK := httpGetStatus(ctx, client, strings.TrimRight(bootstrapURL, "/")+"/ui")
-	if uiOK && uiStatus == http.StatusOK {
-		return true
-	}
-	bootStatus, ok := httpGetStatus(ctx, client, bootstrapURL)
-	return ok && bootStatus == http.StatusOK
-}
-
-func httpGetStatus(ctx context.Context, client *http.Client, targetURL string) (int, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode, true
-}
 
 func buildSysProcAttr(spec ChildSpec, setCreds bool) *syscall.SysProcAttr {
 	attr := &syscall.SysProcAttr{
@@ -2058,4 +2518,15 @@ func buildSysProcAttr(spec ChildSpec, setCreds bool) *syscall.SysProcAttr {
 		attr.Credential = cred
 	}
 	return attr
+}
+
+// childPidAlive reports whether pid is still a live (possibly reaped-by-init but
+// not yet gone) process. An unknown permission result counts as alive so the
+// refusal stays fail-closed.
+func childPidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }

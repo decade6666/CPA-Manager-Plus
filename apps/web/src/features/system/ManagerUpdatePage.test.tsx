@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { Select } from '@/components/ui/Select';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
+import { pickDefaultNativeAsset } from './ManagerUpdateDrawer';
 import type * as ManagerUpdateApiModule from './managerUpdateApi';
 import {
   ManagerSelfUpdateError,
@@ -110,6 +111,10 @@ vi.mock('./managerUpdateApi', async (importOriginal) => {
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, values?: Record<string, unknown>) => {
+      if (values?.expected !== undefined && values?.actual !== undefined) {
+        return `${key}:${values.expected}:${values.actual}`;
+      }
+      if (values?.host !== undefined) return key + ':' + values.host;
       if (values?.version) return key + ':' + values.version;
       if (values?.image) return key + ':' + values.image;
       if (values?.seconds !== undefined) return key + ':' + values.seconds;
@@ -883,7 +888,7 @@ describe('ManagerUpdatePage', () => {
     expect(content).not.toContain('manager_updates.badge_pending');
   });
 
-  it('passes pinned image to docker_compose_hint and quotes special characters via sanitizeShellArg', async () => {
+  it('renders pinned image above simplified docker_compose_hint and quotes special characters via sanitizeShellArg', async () => {
     const target = release('v2.0.0-beta.2');
     target.distribution.docker.images = [
       {
@@ -906,7 +911,9 @@ describe('ManagerUpdatePage', () => {
     });
 
     const expectedImage = `seakee/cpamp$(id)'test:2.0.0-beta.2-full;echo@${FULL_DIGEST}`;
-    expect(text(renderer!.root)).toContain(`manager_updates.docker_compose_hint:${expectedImage}`);
+    expect(text(renderer!.root)).toContain(expectedImage);
+    expect(text(renderer!.root)).toContain('manager_updates.docker_compose_hint');
+    expect(text(renderer!.root)).not.toContain(`manager_updates.docker_compose_hint:${expectedImage}`);
 
     await act(async () => {
       renderer!.root.findByProps({ id: 'manager-docker-mode-run' }).props.onClick({});
@@ -958,7 +965,7 @@ describe('ManagerUpdatePage', () => {
     );
   });
 
-  it('includes docker-compose.v2-embedded.yml and {{image}} guidance in docker_compose_hint across all locales', () => {
+  it('uses concise non-duplicated docker_compose_hint copy across all locales', () => {
     const locales = [
       ['en.json', enLocale],
       ['zh-CN.json', zhCNLocale],
@@ -968,8 +975,9 @@ describe('ManagerUpdatePage', () => {
     for (const [name, locale] of locales) {
       const hint = locale.manager_updates.docker_compose_hint;
       expect(hint, `${name} docker_compose_hint`).toContain('docker-compose.yml');
-      expect(hint, `${name} docker_compose_hint`).toContain('docker-compose.v2-embedded.yml');
-      expect(hint, `${name} docker_compose_hint`).toContain('{{image}}');
+      expect(hint, `${name} docker_compose_hint`).toContain('image:');
+      expect(hint, `${name} docker_compose_hint`).not.toContain('docker-compose.v2-embedded.yml');
+      expect(hint, `${name} docker_compose_hint`).not.toContain('{{image}}');
     }
   });
 
@@ -6504,5 +6512,1568 @@ describe('ManagerUpdatePage', () => {
       button('manager_updates.drawer_release_empty_go_offline').props.onClick();
     });
     expect(text(drawer())).toContain('manager_updates.drawer_dropzone_title');
+  });
+
+  it('selects matching linux/arm64 slot asset size and enables direct slot upgrade on dual-arch releases', async () => {
+    const target = release('v2.0.0-beta.3');
+    target.distribution.slot = {
+      assets: [
+        {
+          name: 'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+          platform: 'linux/amd64',
+          sha256: 'sha256:' + 'c'.repeat(64),
+          size: 1024 * 1024,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+        {
+          name: 'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz',
+          platform: 'linux/arm64',
+          sha256: 'sha256:' + 'd'.repeat(64),
+          size: Math.round(3.5 * 1024 * 1024),
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+      ],
+    };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/arm64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.2',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const content = text(cpampCard);
+    expect(content).toContain('3.5 MB');
+    expect(content).not.toContain('1.0 MB');
+    expect(
+      cpampCard.findAll(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.slot_source_github')
+      )
+    ).toHaveLength(1);
+  });
+
+  it('disables direct slot upgrade and omits amd64 slot size when host_platform is linux/arm64 and release only ships linux/amd64 slot', async () => {
+    const target = release('v2.0.0-beta.2');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/arm64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const content = text(cpampCard);
+    expect(content).not.toContain('1.0 MB');
+    expect(
+      cpampCard.findAll(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.slot_source_github')
+      )
+    ).toHaveLength(0);
+    expect(
+      cpampCard.findAll(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_cta')
+      )
+    ).toHaveLength(0);
+  });
+
+  it('prefers server-reported host_platform over browser navigator when choosing default native asset in drawer', async () => {
+    const originalUserAgent = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userAgent');
+    const originalPlatform = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    Object.defineProperty(globalThis.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    });
+    Object.defineProperty(globalThis.navigator, 'platform', {
+      configurable: true,
+      value: 'MacIntel',
+    });
+    try {
+      const target = release('v2.0.0-beta.3');
+      target.distribution.native.assets = [
+        'cpamp-native-v2_v2.0.0-beta.3_linux_amd64.tar.gz',
+        'cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz',
+      ];
+      mocks.updates.status = {
+        ...mocks.updates.status!,
+        deployment_variant: 'native',
+        host_platform: 'linux/arm64',
+        target,
+      };
+      await renderPage();
+      await act(async () => {
+        button('manager_updates.open_release_drawer').props.onClick();
+      });
+
+      const assetSelect = renderer!.root.findByProps({ id: 'manager-native-asset' });
+      expect(assetSelect.props.value).toBe('cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz');
+      const directLink = renderer!.root.find(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes(
+            'releases/download/v2.0.0-beta.3/cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz'
+          )
+      );
+      expect(directLink).toBeDefined();
+      expect(text(drawer())).toContain('cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz');
+    } finally {
+      if (originalUserAgent) {
+        Object.defineProperty(globalThis.navigator, 'userAgent', originalUserAgent);
+      }
+      if (originalPlatform) {
+        Object.defineProperty(globalThis.navigator, 'platform', originalPlatform);
+      }
+    }
+  });
+
+  it('falls back to browser navigator detection for default native asset when host_platform is absent', async () => {
+    const originalUserAgent = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userAgent');
+    const originalPlatform = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    Object.defineProperty(globalThis.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (X11; Linux aarch64)',
+    });
+    Object.defineProperty(globalThis.navigator, 'platform', {
+      configurable: true,
+      value: 'Linux aarch64',
+    });
+    try {
+      const target = release('v2.0.0-beta.3');
+      target.distribution.native.assets = [
+        'cpamp-native-v2_v2.0.0-beta.3_linux_amd64.tar.gz',
+        'cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz',
+      ];
+      mocks.updates.status = {
+        ...mocks.updates.status!,
+        deployment_variant: 'native',
+        host_platform: undefined,
+        target,
+      };
+      await renderPage();
+      await act(async () => {
+        button('manager_updates.open_release_drawer').props.onClick();
+      });
+
+      const assetSelect = renderer!.root.findByProps({ id: 'manager-native-asset' });
+      expect(assetSelect.props.value).toBe('cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz');
+    } finally {
+      if (originalUserAgent) {
+        Object.defineProperty(globalThis.navigator, 'userAgent', originalUserAgent);
+      }
+      if (originalPlatform) {
+        Object.defineProperty(globalThis.navigator, 'platform', originalPlatform);
+      }
+    }
+  });
+
+  it('renders prepare_operation error_detail in banner and drawer notice without duplicating download_failed', async () => {
+    vi.useFakeTimers();
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    mocks.prepareSlot.mockResolvedValueOnce({
+      ...mocks.updates.status.self_update!,
+      prepare_operation: {
+        id: 'op-detail-1',
+        target_version: 'v2.0.0-beta.3',
+        phase: 'downloading',
+        received_bytes: 0,
+        total_bytes: 1024,
+        error_code: '',
+      },
+    });
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      self_update: {
+        ...mocks.updates.status.self_update!,
+        prepare_operation: {
+          id: 'op-detail-1',
+          target_version: 'v2.0.0-beta.3',
+          phase: 'failed',
+          received_bytes: 0,
+          total_bytes: 1024,
+          error_code: 'download_failed',
+          error_detail: 'github.com: HTTP 502',
+        },
+      },
+    });
+
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.update_now_cta').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.update_now_confirm').props.onClick();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const cardAlert = cpampCard.find((node) => node.type === 'div' && node.props.role === 'alert');
+    expect(text(cardAlert)).toContain('manager_updates.slot_error_download_failed');
+    expect(
+      cardAlert.findAll((node) => node.type === 'code' && text(node) === 'github.com: HTTP 502')
+    ).toHaveLength(1);
+
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    const drawerAlert = drawer().find((node) => node.type === 'div' && node.props.role === 'alert');
+    expect(text(drawerAlert)).toContain('manager_updates.slot_error_download_failed');
+    expect(
+      drawerAlert.findAll((node) => node.type === 'code' && text(node) === 'github.com: HTTP 502')
+    ).toHaveLength(1);
+
+    // Offline upload failure also surfaces sanitized error_detail in banner and drawer notice.
+    mocks.uploadSlot.mockResolvedValueOnce({
+      ...mocks.updates.status.self_update!,
+      prepare_operation: {
+        id: 'op-detail-upload',
+        target_version: 'v2.0.0-beta.3',
+        phase: 'failed',
+        received_bytes: 512,
+        total_bytes: 1024,
+        error_code: 'archive_invalid',
+        error_detail: 'size mismatch: expected 1024 bytes, got 512',
+      },
+    });
+    const drawerFileInput = drawer().findByProps({ id: 'manager-drawer-offline-file' });
+    const uploadPkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      { type: 'application/gzip' }
+    );
+    await act(async () => {
+      drawerFileInput.props.onChange({ target: { files: [uploadPkg], value: '' } });
+    });
+    await act(async () => {
+      await button('manager_updates.stage_only_upload_cta').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const uploadDrawerAlert = drawer().find(
+      (node) => node.type === 'div' && node.props.role === 'alert'
+    );
+    expect(text(uploadDrawerAlert)).toContain('manager_updates.slot_error_archive_invalid');
+    expect(
+      uploadDrawerAlert.findAll(
+        (node) => node.type === 'code' && text(node) === 'size mismatch: expected 1024 bytes, got 512'
+      )
+    ).toHaveLength(1);
+
+    // When prepare fails without error_detail, neither banner nor drawer duplicates the error code.
+    mocks.prepareSlot.mockResolvedValueOnce({
+      ...mocks.updates.status.self_update!,
+      prepare_operation: {
+        id: 'op-detail-2',
+        target_version: 'v2.0.0-beta.3',
+        phase: 'failed',
+        received_bytes: 0,
+        total_bytes: 1024,
+        error_code: 'download_failed',
+      },
+    });
+    await act(async () => {
+      button('manager_updates.update_now_cta').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.update_now_confirm').props.onClick();
+    });
+
+    const cardAlertNoDetail = cpampCard.find(
+      (node) => node.type === 'div' && node.props.role === 'alert'
+    );
+    expect(text(cardAlertNoDetail)).toContain('manager_updates.slot_error_download_failed');
+    expect(cardAlertNoDetail.findAll((node) => node.type === 'code')).toHaveLength(0);
+    const drawerAlertNoDetail = drawer().find(
+      (node) => node.type === 'div' && node.props.role === 'alert'
+    );
+    expect(text(drawerAlertNoDetail)).toContain('manager_updates.slot_error_download_failed');
+    expect(drawerAlertNoDetail.findAll((node) => node.type === 'code')).toHaveLength(0);
+  });
+
+  it('renders exact offline package filename, direct and mirror download links, and unified note in inline upload mode and offline drawer with air-gapped fallback', async () => {
+    const target = release('v2.0.0-beta.3');
+    target.distribution.slot = {
+      assets: [
+        {
+          name: 'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+          platform: 'linux/amd64',
+          sha256: 'sha256:' + 'c'.repeat(64),
+          size: 1024 * 1024,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+        {
+          name: 'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz',
+          platform: 'linux/arm64',
+          sha256: 'sha256:' + 'd'.repeat(64),
+          size: Math.round(3.5 * 1024 * 1024),
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+      ],
+    };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/arm64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.2',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const expectedDirectUrl =
+      'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz';
+    const expectedMirrorUrl = `https://ghfast.top/${expectedDirectUrl}`;
+
+    // 1. Inline upload mode shows exact filename, platform, size, direct & mirror links, and unified note.
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const inlineGuide = cpampCard.findByProps({ 'data-testid': 'offline-slot-package-guide' });
+    expect(text(inlineGuide)).toContain('cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz');
+    expect(text(inlineGuide)).toContain('linux/arm64');
+    expect(text(inlineGuide)).toContain('3.5 MB');
+    expect(text(inlineGuide)).toContain('manager_updates.offline_package_unified_note');
+    const inlineDirectLink = inlineGuide.find(
+      (node) => node.type === 'a' && node.props.href === expectedDirectUrl
+    );
+    expect(inlineDirectLink.props.target).toBe('_blank');
+    expect(inlineDirectLink.props.rel).toBe('noopener noreferrer');
+    const inlineMirrorLink = inlineGuide.find(
+      (node) => node.type === 'a' && node.props.href === expectedMirrorUrl
+    );
+    expect(inlineMirrorLink.props.target).toBe('_blank');
+    expect(inlineMirrorLink.props.rel).toBe('noopener noreferrer');
+
+    // 2. Offline drawer tab renders the same matched package info, links, and unified note.
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    const drawerGuide = drawer().findByProps({ 'data-testid': 'offline-slot-package-guide' });
+    expect(text(drawerGuide)).toContain('cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz');
+    expect(text(drawerGuide)).toContain('linux/arm64');
+    expect(text(drawerGuide)).toContain('3.5 MB');
+    expect(text(drawerGuide)).toContain('manager_updates.offline_package_unified_note');
+    expect(
+      drawerGuide.find((node) => node.type === 'a' && node.props.href === expectedDirectUrl)
+    ).toBeDefined();
+    expect(
+      drawerGuide.find((node) => node.type === 'a' && node.props.href === expectedMirrorUrl)
+    ).toBeDefined();
+    expect(
+      drawerGuide.find(
+        (node) =>
+          node.type === 'a' && node.props.href === 'https://github.com/cpamp-hq/cpamp/releases'
+      )
+    ).toBeDefined();
+
+    // 3. Air-gapped / no target checked yet falls back to expected filename pattern and Releases link.
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      state: 'never_checked',
+      target: undefined,
+    };
+    await renderPage();
+    const fallbackGuide = drawer().findByProps({ 'data-testid': 'offline-slot-package-guide' });
+    expect(text(fallbackGuide)).toContain('cpamp-slot_<version>_linux_amd64.tar.gz');
+    expect(text(fallbackGuide)).toContain('linux/amd64');
+    expect(text(fallbackGuide)).toContain('manager_updates.offline_package_unified_note');
+    expect(
+      fallbackGuide.findAll(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes('/releases/download/')
+      )
+    ).toHaveLength(0);
+    expect(
+      fallbackGuide.find(
+        (node) =>
+          node.type === 'a' && node.props.href === 'https://github.com/cpamp-hq/cpamp/releases'
+      )
+    ).toBeDefined();
+  });
+
+  it('blocks native installer and mismatched architecture slot archives before upload while allowing custom tar.gz filenames', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const nativePkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-native-v2_v2.0.0-beta.3_linux_amd64.tar.gz',
+      { type: 'application/gzip' }
+    );
+    const wrongArchPkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz',
+      { type: 'application/gzip' }
+    );
+    const customNamedPkg = new File([new Uint8Array([1, 2, 3])], 'slot.tar.gz', {
+      type: 'application/gzip',
+    });
+    const matchingPkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      { type: 'application/gzip' }
+    );
+
+    // Inline upload mode validation.
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const inlineInput = cpampCard.findByProps({ id: 'manager-slot-upload-file' });
+
+    await act(async () => {
+      inlineInput.props.onChange({ target: { files: [nativePkg], value: '' } });
+    });
+    expect(text(cpampCard)).toContain('manager_updates.slot_upload_wrong_native_package');
+    expect(
+      cpampCard.find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      inlineInput.props.onChange({ target: { files: [wrongArchPkg], value: '' } });
+    });
+    expect(text(cpampCard)).toContain(
+      'manager_updates.slot_upload_arch_mismatch:linux/amd64:linux/arm64'
+    );
+    expect(
+      cpampCard.find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      inlineInput.props.onChange({ target: { files: [customNamedPkg], value: '' } });
+    });
+    expect(text(cpampCard)).not.toContain('manager_updates.slot_upload_wrong_native_package');
+    expect(text(cpampCard)).not.toContain('manager_updates.slot_upload_arch_mismatch');
+    expect(
+      cpampCard.find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(false);
+
+    // Offline drawer validation.
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    const drawerInput = drawer().findByProps({ id: 'manager-drawer-offline-file' });
+
+    await act(async () => {
+      drawerInput.props.onChange({ target: { files: [nativePkg], value: '' } });
+    });
+    expect(text(drawer())).toContain('manager_updates.slot_upload_wrong_native_package');
+    expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(true);
+    expect(
+      drawer().find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      drawerInput.props.onChange({ target: { files: [wrongArchPkg], value: '' } });
+    });
+    expect(text(drawer())).toContain(
+      'manager_updates.slot_upload_arch_mismatch:linux/amd64:linux/arm64'
+    );
+    expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(true);
+    expect(
+      drawer().find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      drawerInput.props.onChange({ target: { files: [matchingPkg], value: '' } });
+    });
+    expect(text(drawer())).not.toContain('manager_updates.slot_upload_arch_mismatch');
+    expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(false);
+    expect(
+      drawer().find(
+        (node) => node.type === 'button' && text(node).includes('manager_updates.update_now_upload_cta')
+      ).props.disabled
+    ).toBe(false);
+    expect(mocks.uploadSlot).not.toHaveBeenCalled();
+  });
+
+  it('hydrates persisted failed prepare_operation error_detail on initial load and dismisses it on mode switch', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: {
+          id: 'slot-prep-hydrated-fail',
+          target_version: 'v2.0.0-beta.3',
+          phase: 'failed',
+          received_bytes: 0,
+          total_bytes: 28240540,
+          error_code: 'download_failed',
+          error_detail: 'github.com: dial tcp: i/o timeout',
+        },
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const banner = renderer!.root.findByProps({ role: 'alert' });
+    expect(text(banner)).toContain('manager_updates.slot_error_download_failed');
+    expect(text(banner)).toContain('github.com: dial tcp: i/o timeout');
+    expect(text(banner)).not.toContain('download_failed（download_failed）');
+
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    expect(text(drawer())).toContain('github.com: dial tcp: i/o timeout');
+
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+  });
+
+  it('promotes safe URL-only release notes into the release_notes link, suppresses unsafe URL-only notes, and still renders multi-line text notes', async () => {
+    const notesBodyNodes = () =>
+      drawer().findAll(
+        (node) =>
+          typeof node.props?.className === 'string' &&
+          node.props.className.includes('drawerNotesBody')
+      );
+
+    const safeNotesUrl = 'https://cpamp-docs.seakee.dev/next/releases/v2.0.0-beta.2.html';
+    const targetWithSafeUrl = release('v2.0.0-beta.2');
+    targetWithSafeUrl.content.notes = { en: safeNotesUrl };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      target: targetWithSafeUrl,
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+
+    const releaseLink = drawer().find(
+      (node) => node.type === 'a' && text(node).includes('manager_updates.release_notes')
+    );
+    expect(releaseLink.props.href).toBe(safeNotesUrl);
+    expect(text(drawer())).not.toContain(safeNotesUrl);
+    expect(notesBodyNodes()).toHaveLength(0);
+
+    // Unsafe single-line URL is suppressed from body and falls back to canonical GitHub release URL.
+    const unsafeNotesUrl = 'https://evil.example/untrusted-notes';
+    const targetWithUnsafeUrl = release('v2.0.0-beta.3');
+    targetWithUnsafeUrl.content.notes = { en: unsafeNotesUrl };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      target: targetWithUnsafeUrl,
+    };
+    await renderPage();
+    const fallbackLink = drawer().find(
+      (node) => node.type === 'a' && text(node).includes('manager_updates.release_notes')
+    );
+    expect(fallbackLink.props.href).toBe(
+      'https://github.com/cpamp-hq/cpamp/releases/tag/v2.0.0-beta.3'
+    );
+    expect(text(drawer())).not.toContain(unsafeNotesUrl);
+    expect(notesBodyNodes()).toHaveLength(0);
+
+    // Multi-line release-notes text renders normally in the card body and keeps canonical releaseUrl.
+    const targetWithTextNotes = release('v2.0.0-beta.4');
+    targetWithTextNotes.content.notes = { en: 'First improvement\nSecond improvement' };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      target: targetWithTextNotes,
+    };
+    await renderPage();
+    const textNotesLink = drawer().find(
+      (node) => node.type === 'a' && text(node).includes('manager_updates.release_notes')
+    );
+    expect(textNotesLink.props.href).toBe(
+      'https://github.com/cpamp-hq/cpamp/releases/tag/v2.0.0-beta.4'
+    );
+    expect(notesBodyNodes()).toHaveLength(1);
+    expect(notesBodyNodes()[0].findAllByType('p')).toHaveLength(2);
+    expect(text(notesBodyNodes()[0])).toContain('First improvement');
+    expect(text(notesBodyNodes()[0])).toContain('Second improvement');
+  });
+
+  it('switches CPAMP reassurance copy to upload-specific copy when sourceMode is upload', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const cpampCard = () =>
+      renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    expect(text(cpampCard())).toContain('manager_updates.callout_one_click_reassurance');
+    expect(text(cpampCard())).not.toContain('manager_updates.callout_one_click_upload_reassurance');
+
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    expect(text(cpampCard())).toContain('manager_updates.callout_one_click_upload_reassurance');
+    expect(text(cpampCard())).not.toContain('manager_updates.callout_one_click_reassurance:');
+
+    await act(async () => {
+      button('manager_updates.slot_source_cdn').props.onClick();
+    });
+    expect(text(cpampCard())).toContain('manager_updates.callout_one_click_reassurance');
+    expect(text(cpampCard())).not.toContain('manager_updates.callout_one_click_upload_reassurance');
+  });
+
+  it('omits count badge on the offline tab and displays staged-slot count on the Staged Slots card header', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      active_slot: 'v2.0.0-beta.2',
+      self_update: {
+        supported: true,
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: true,
+        rollback_target_version: 'v2.0.0-beta.1',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: ['v2.0.0-beta.3', 'v2.0.0-beta.2'],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+
+    const offlineTabBtn = drawer().find(
+      (node) =>
+        node.type === 'button' &&
+        node.props.role === 'tab' &&
+        text(node).includes('manager_updates.drawer_tab_offline')
+    );
+    expect(text(offlineTabBtn)).toBe('manager_updates.drawer_tab_offline');
+
+    const stagedSection = drawer().find(
+      (node) => node.type === 'section' && text(node).includes('manager_updates.drawer_staged_title')
+    );
+    const stagedHeading = stagedSection.find((node) => node.type === 'h4').parent!;
+    expect(text(stagedHeading)).toContain('manager_updates.drawer_staged_title');
+    expect(text(stagedHeading)).toContain('2');
+  });
+
+  it('collapses optional manual Docker/Native upgrade commands by default when selfUpdateSupported and direct, and expands when toggled or unsupported', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+
+    const upgradeSection = () => drawer().findByProps({ id: 'manager-upgrade-steps' });
+    expect(text(upgradeSection())).toContain('manager_updates.manual_base_upgrade_optional');
+    expect(text(upgradeSection())).toContain('manager_updates.manual_base_upgrade_hint');
+    expect(text(upgradeSection())).not.toContain('manager_updates.docker_command_label');
+    expect(
+      drawer().findAll((node) => node.props.id === 'manager-upgrade-steps-body')
+    ).toHaveLength(0);
+
+    const toggleBtn = () =>
+      upgradeSection().find(
+        (node) => node.type === 'button' && node.props['aria-controls'] === 'manager-upgrade-steps-body'
+      );
+    expect(toggleBtn().props['aria-expanded']).toBe(false);
+
+    await act(async () => {
+      toggleBtn().props.onClick();
+    });
+    expect(toggleBtn().props['aria-expanded']).toBe(true);
+    expect(text(upgradeSection())).toContain('manager_updates.docker_command_label');
+    expect(drawer().findByProps({ id: 'manager-upgrade-steps-body' })).toBeDefined();
+
+    await act(async () => {
+      toggleBtn().props.onClick();
+    });
+    expect(toggleBtn().props['aria-expanded']).toBe(false);
+    expect(text(upgradeSection())).not.toContain('manager_updates.docker_command_label');
+
+    // When slotErrorGuidance.suggestManualUpgrade becomes true (e.g. min_base_epoch_not_met) while the drawer is open,
+    // the optional manual upgrade section expands automatically.
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: {
+        ...mocks.updates.status!.self_update!,
+        prepare_operation: {
+          id: 'slot-prep-epoch',
+          target_version: 'v2.0.0-beta.3',
+          phase: 'failed',
+          received_bytes: 0,
+          total_bytes: 28240540,
+          error_code: 'min_base_epoch_not_met',
+        },
+      },
+    };
+    await renderPage();
+    expect(toggleBtn().props['aria-expanded']).toBe(true);
+    expect(text(upgradeSection())).toContain('manager_updates.docker_command_label');
+
+    // On a fresh host where selfUpdateSupported is false, manual upgrade commands stay expanded by default without the optional toggle.
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: undefined,
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+    expect(text(upgradeSection())).toContain('manager_updates.upgrade_to:v2.0.0-beta.3');
+    expect(text(upgradeSection())).toContain('manager_updates.docker_command_label');
+    expect(
+      upgradeSection().findAll(
+        (node) => node.type === 'button' && node.props['aria-controls'] === 'manager-upgrade-steps-body'
+      )
+    ).toHaveLength(0);
+  });
+
+  it('renders structured release notes bullets on main card (max 3) and full bullets, upgrade note, inline code chips, and compact minimum_cpa_badge in drawer', async () => {
+    const target = release('v2.0.0-beta.4');
+    target.compatibility.minimum_cpa_version = '8.1.29';
+    target.content.summary = {
+      en: 'First improvement for linux/amd64; Second hardening with cpampctl upgrade; Third sysctl fs.nr_open=1048576 check; Fourth cleanup detail. Supports direct in-app upgrade from v2.0.0-beta.1.',
+    };
+    target.distribution.slot = {
+      assets: [
+        {
+          name: 'cpamp-slot_v2.0.0-beta.4_linux_amd64.tar.gz',
+          platform: 'linux/amd64',
+          sha256: 'sha256:' + 'a'.repeat(64),
+          size: 27 * 1024 * 1024,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+      ],
+    };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    expect(text(cpampCard)).toContain('manager_updates.minimum_cpa_badge:8.1.29');
+    expect(text(cpampCard)).toContain('27.0 MB');
+    expect(text(cpampCard)).not.toContain('manager_updates.minimum_cpa:8.1.29');
+    const mainCardBullets = cpampCard.findAllByType('li');
+    expect(mainCardBullets).toHaveLength(3);
+    expect(text(mainCardBullets[0])).toBe('First improvement for linux/amd64');
+    expect(text(mainCardBullets[1])).toBe('Second hardening with cpampctl upgrade');
+    expect(text(mainCardBullets[2])).toBe('Third sysctl fs.nr_open=1048576 check');
+    expect(text(cpampCard)).not.toContain('Fourth cleanup detail');
+    expect(text(cpampCard)).not.toContain('Supports direct in-app upgrade');
+    const mainCardCodeTexts = cpampCard.findAllByType('code').map((node) => text(node));
+    expect(mainCardCodeTexts).toEqual([
+      'linux/amd64',
+      'cpampctl upgrade',
+      'fs.nr_open=1048576',
+    ]);
+
+    await act(async () => {
+      button('manager_updates.open_release_drawer').props.onClick();
+    });
+    const drawerRoot = drawer();
+    expect(text(drawerRoot)).toContain('manager_updates.minimum_cpa_badge:8.1.29');
+    expect(text(drawerRoot)).toContain('27.0 MB');
+    expect(drawerRoot.findAllByProps({ role: 'note' })).toHaveLength(0);
+    const drawerBullets = drawerRoot.findAllByType('li');
+    expect(drawerBullets).toHaveLength(4);
+    expect(text(drawerBullets[3])).toBe('Fourth cleanup detail');
+    expect(text(drawerRoot)).toContain('Supports direct in-app upgrade from v2.0.0-beta.1.');
+  });
+
+  it('supports customizable mirror prefix synced across inline upload, offline drawer, and CDN tab, fail-closed invalid mirror, and copy download link', async () => {
+    const target = release('v2.0.0-beta.3');
+    target.distribution.slot = {
+      assets: [
+        {
+          name: 'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz',
+          platform: 'linux/arm64',
+          sha256: 'sha256:' + 'b'.repeat(64),
+          size: 10 * 1024 * 1024,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        },
+      ],
+    };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/arm64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      },
+    };
+    await renderPage();
+
+    const expectedDirectUrl =
+      'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz';
+
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    const cpampCard = () => renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const inlineGuide = () =>
+      cpampCard().findByProps({ 'data-testid': 'offline-slot-package-guide' });
+
+    const initialMirrorLink = inlineGuide().find(
+      (node) => node.type === 'a' && node.props.href === `https://ghfast.top/${expectedDirectUrl}`
+    );
+    expect(text(initialMirrorLink)).toContain(
+      'manager_updates.offline_package_download_mirror_host:ghfast.top'
+    );
+
+    // Copy link copies active mirror URL and displays copied feedback.
+    const inlineCopyBtn = inlineGuide().find(
+      (node) => node.type === 'button' && text(node).includes('manager_updates.offline_package_copy_link')
+    );
+    await act(async () => {
+      await inlineCopyBtn.props.onClick();
+    });
+    expect(mocks.copy).toHaveBeenCalledWith(`https://ghfast.top/${expectedDirectUrl}`);
+    expect(text(inlineGuide())).toContain('common.copied');
+
+    // Custom mirror editor starts collapsed, expands on click, and updates live across presets and custom input.
+    const inlineToggle = () =>
+      inlineGuide().find(
+        (node) =>
+          node.type === 'button' &&
+          text(node).includes('manager_updates.offline_package_customize_mirror')
+      );
+    expect(inlineToggle().props['aria-expanded']).toBe(false);
+    await act(async () => {
+      inlineToggle().props.onClick();
+    });
+    expect(inlineToggle().props['aria-expanded']).toBe(true);
+
+    const secondPresetBtn = inlineGuide().find(
+      (node) => node.type === 'button' && text(node) === 'https://gh-proxy.com/'
+    );
+    await act(async () => {
+      secondPresetBtn.props.onClick();
+    });
+    expect(
+      text(
+        inlineGuide().find(
+          (node) =>
+            node.type === 'a' && node.props.href === `https://gh-proxy.com/${expectedDirectUrl}`
+        )
+      )
+    ).toContain('manager_updates.offline_package_download_mirror_host:gh-proxy.com');
+
+    await act(async () => {
+      inlineGuide()
+        .find((node) => node.type === 'input' && node.props.type === 'url')
+        .props.onChange({ target: { value: 'https://mirror.example.com/gh' } });
+    });
+    expect(
+      text(
+        inlineGuide().find(
+          (node) =>
+            node.type === 'a' &&
+            node.props.href === `https://mirror.example.com/gh/${expectedDirectUrl}`
+        )
+      )
+    ).toContain('manager_updates.offline_package_download_mirror_host:mirror.example.com');
+
+    // Syncs to CDN tab input.
+    await act(async () => {
+      button('manager_updates.slot_source_cdn').props.onClick();
+    });
+    expect(cpampCard().findByProps({ id: 'manager-slot-cdn-prefix' }).props.value).toBe(
+      'https://mirror.example.com/gh'
+    );
+
+    // Syncs to Offline drawer guide; invalid custom URL fails closed and falls back to direct URL on copy.
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    const drawerGuide = () => drawer().findByProps({ 'data-testid': 'offline-slot-package-guide' });
+    expect(
+      text(
+        drawerGuide().find(
+          (node) =>
+            node.type === 'a' &&
+            node.props.href === `https://mirror.example.com/gh/${expectedDirectUrl}`
+        )
+      )
+    ).toContain('manager_updates.offline_package_download_mirror_host:mirror.example.com');
+
+    const drawerToggle = drawerGuide().find(
+      (node) =>
+        node.type === 'button' &&
+        text(node).includes('manager_updates.offline_package_customize_mirror')
+    );
+    await act(async () => {
+      drawerToggle.props.onClick();
+    });
+    const drawerMirrorInput = drawerGuide().find(
+      (node) => node.type === 'input' && node.props.type === 'url'
+    );
+    await act(async () => {
+      drawerMirrorInput.props.onChange({ target: { value: 'http://insecure.local/' } });
+    });
+    expect(text(drawerGuide())).toContain('manager_updates.slot_cdn_prefix_invalid');
+    expect(
+      drawerGuide().findAll(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes(expectedDirectUrl) &&
+          node.props.href !== expectedDirectUrl
+      )
+    ).toHaveLength(0);
+
+    mocks.copy.mockClear();
+    const drawerCopyBtn = drawerGuide().find(
+      (node) => node.type === 'button' && text(node).includes('manager_updates.offline_package_copy_link')
+    );
+    await act(async () => {
+      await drawerCopyBtn.props.onClick();
+    });
+    expect(mocks.copy).toHaveBeenCalledWith(expectedDirectUrl);
+
+    // Reset button restores default preset.
+    const drawerResetBtn = drawerGuide().find(
+      (node) => node.type === 'button' && text(node) === 'common.reset'
+    );
+    await act(async () => {
+      drawerResetBtn.props.onClick();
+    });
+    expect(
+      drawerGuide().find(
+        (node) => node.type === 'a' && node.props.href === `https://ghfast.top/${expectedDirectUrl}`
+      )
+    ).toBeDefined();
+  });
+
+  it('keeps auto-opened CPAMP mirror editor open during incremental correction from invalid CDN prefix and guards unmounted copy callbacks', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      },
+    };
+
+    await renderPage();
+    const cpampSection = () =>
+      renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+
+    // 1. Enter invalid prefix in CDN tab, then switch to manual upload (editor auto-opens).
+    await act(async () => {
+      button('manager_updates.slot_source_cdn').props.onClick();
+    });
+    await act(async () => {
+      cpampSection()
+        .findByProps({ id: 'manager-slot-cdn-prefix' })
+        .props.onChange({ target: { value: 'http://invalid.local' } });
+    });
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+
+    const inlineGuide = () =>
+      cpampSection().findByProps({ 'data-testid': 'offline-slot-package-guide' });
+    const findUrlInput = () =>
+      inlineGuide().findAll((node) => node.type === 'input' && node.props.type === 'url');
+    expect(findUrlInput()).toHaveLength(1);
+    // 2. Correct incrementally to a valid intermediate URL, then continue editing: editor stays mounted!
+    await act(async () => {
+      findUrlInput()[0].props.onChange({ target: { value: 'https://mirror.example.com' } });
+    });
+    expect(findUrlInput()).toHaveLength(1);
+    await act(async () => {
+      findUrlInput()[0].props.onChange({ target: { value: 'https://mirror.example.com/proxy/' } });
+    });
+    expect(findUrlInput()).toHaveLength(1);
+
+    // 3. Explicit toggle closes the editor cleanly once valid.
+    const toggleBtn = inlineGuide().find(
+      (node) =>
+        node.type === 'button' &&
+        text(node).includes('manager_updates.offline_package_customize_mirror')
+    );
+    await act(async () => {
+      toggleBtn.props.onClick();
+    });
+    expect(findUrlInput()).toHaveLength(0);
+
+    // 4. Deferred copyToClipboard resolving after unmount must not schedule a timer or throw.
+    let resolveCopy!: (value: boolean) => void;
+    mocks.copy.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCopy = resolve;
+        })
+    );
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    setTimeoutSpy.mockClear();
+    const copyBtn = inlineGuide().find(
+      (node) =>
+        node.type === 'button' && text(node).includes('manager_updates.offline_package_copy_link')
+    );
+    const pendingCopy = copyBtn.props.onClick();
+    await act(async () => {
+      renderer!.unmount();
+      renderer = undefined;
+    });
+    await act(async () => {
+      resolveCopy(true);
+      await pendingCopy;
+    });
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    setTimeoutSpy.mockRestore();
+  });
+
+  it('fails closed with invalid_response instead of crashing when slot prepare or upload returns a malformed payload without staged_slots', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      },
+    };
+    mocks.prepareSlot.mockResolvedValueOnce({} as unknown as SelfUpdateStatus);
+
+    await renderPage();
+
+    await act(async () => {
+      button('manager_updates.update_now_cta').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.update_now_confirm').props.onClick();
+    });
+
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_failed');
+    expect(text(renderer!.root)).not.toContain("reading 'includes'");
+
+    // Also verify malformed {} payload from uploadManagerSlot fails closed cleanly.
+    mocks.uploadSlot.mockResolvedValueOnce({} as unknown as SelfUpdateStatus);
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    const file = new File(['archive'], 'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'manager-slot-upload-file' })
+        .props.onChange({ target: { files: [file] } });
+    });
+    await act(async () => {
+      button('manager_updates.update_now_upload_cta').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.update_now_confirm').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_failed');
+    expect(text(renderer!.root)).not.toContain("reading 'includes'");
+  });
+  it('auto-detects version and enforces architecture validation for browser duplicate-download suffixes like (1) and (2)', async () => {
+    const target = release('v2.0.0-beta.3');
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      host_platform: 'linux/amd64',
+      target,
+      self_update: {
+        supported: true,
+        state: 'none',
+        active_slot: '',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: false,
+        rollback_target_version: '',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: [],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/'],
+      },
+    };
+    await renderPage();
+
+    const duplicateMatchingPkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-slot_v2.0.0-beta.3_linux_amd64 (1).tar.gz',
+      { type: 'application/gzip' }
+    );
+    const duplicateWrongArchPkg = new File(
+      [new Uint8Array([1, 2, 3])],
+      'cpamp-slot_v2.0.0-beta.3_linux_arm64 (2).tar.gz',
+      { type: 'application/gzip' }
+    );
+
+    // Inline upload catches wrong arch even with " (2)" suffix.
+    await act(async () => {
+      button('manager_updates.slot_source_upload').props.onClick();
+    });
+    const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
+    const inlineInput = cpampCard.findByProps({ id: 'manager-slot-upload-file' });
+    await act(async () => {
+      inlineInput.props.onChange({ target: { files: [duplicateWrongArchPkg], value: '' } });
+    });
+    expect(text(cpampCard)).toContain(
+      'manager_updates.slot_upload_arch_mismatch:linux/amd64:linux/arm64'
+    );
+
+    await act(async () => {
+      inlineInput.props.onChange({ target: { files: [duplicateMatchingPkg], value: '' } });
+    });
+    expect(text(cpampCard)).not.toContain('manager_updates.slot_upload_arch_mismatch');
+
+    // Offline drawer auto-detects version from " (1)" duplicate filename and blocks wrong arch " (2)".
+    await act(async () => {
+      button('manager_updates.open_offline_install').props.onClick();
+    });
+    const drawerInput = drawer().findByProps({ id: 'manager-drawer-offline-file' });
+    await act(async () => {
+      drawerInput.props.onChange({ target: { files: [duplicateMatchingPkg], value: '' } });
+    });
+    expect(text(drawer())).toContain('v2.0.0-beta.3');
+    expect(text(drawer())).not.toContain('manager_updates.slot_upload_arch_mismatch');
+    expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(false);
+
+    await act(async () => {
+      drawerInput.props.onChange({ target: { files: [duplicateWrongArchPkg], value: '' } });
+    });
+    expect(text(drawer())).toContain(
+      'manager_updates.slot_upload_arch_mismatch:linux/amd64:linux/arm64'
+    );
+    expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(true);
+  });
+
+  it('maintains 4-locale key and placeholder parity and coherent copy updates across en, zh-CN, zh-TW, and ru', () => {
+    const locales = [
+      ['en', enLocale],
+      ['zh-CN', zhCNLocale],
+      ['zh-TW', zhTWLocale],
+      ['ru', ruLocale],
+    ] as const;
+    const extractPlaceholders = (value: string) =>
+      Array.from(value.matchAll(/\{\{[^}]+\}\}/g), (match) => match[0]).sort();
+    const assertSectionParity = (
+      enNode: Record<string, unknown>,
+      locNode: Record<string, unknown>,
+      prefix: string
+    ) => {
+      const keys = Object.keys(enNode).sort();
+      expect(Object.keys(locNode).sort(), `${prefix} keys`).toEqual(keys);
+      for (const key of keys) {
+        const enVal = enNode[key];
+        const locVal = locNode[key];
+        if (typeof enVal === 'string') {
+          expect(typeof locVal, `${prefix}.${key} type`).toBe('string');
+          expect(extractPlaceholders(locVal as string), `${prefix}.${key} placeholders`).toEqual(
+            extractPlaceholders(enVal)
+          );
+        } else if (enVal && typeof enVal === 'object') {
+          expect(locVal && typeof locVal === 'object', `${prefix}.${key} object`).toBe(true);
+          assertSectionParity(
+            enVal as Record<string, unknown>,
+            locVal as Record<string, unknown>,
+            `${prefix}.${key}`
+          );
+        }
+      }
+    };
+
+    for (const [name, locale] of locales) {
+      assertSectionParity(
+        enLocale.manager_updates as unknown as Record<string, unknown>,
+        locale.manager_updates as unknown as Record<string, unknown>,
+        `${name}.manager_updates`
+      );
+      assertSectionParity(
+        enLocale.cpa_updates as unknown as Record<string, unknown>,
+        locale.cpa_updates as unknown as Record<string, unknown>,
+        `${name}.cpa_updates`
+      );
+      expect(locale.manager_updates.open_offline_install, `${name} offline label parity`).toBe(
+        locale.manager_updates.drawer_tab_offline
+      );
+      expect(
+        locale.manager_updates.callout_one_click_upload_reassurance,
+        `${name} upload reassurance placeholder`
+      ).toContain('{{version}}');
+      expect(locale.manager_updates.minimum_cpa_badge, `${name} minimum_cpa_badge`).toContain(
+        '{{version}}'
+      );
+      expect(
+        locale.manager_updates.offline_package_download_mirror_host,
+        `${name} manager mirror host placeholder`
+      ).toContain('{{host}}');
+      expect(
+        locale.cpa_updates.offline_package_download_mirror_host,
+        `${name} cpa mirror host placeholder`
+      ).toContain('{{host}}');
+      expect(locale.manager_updates.docker_variant_slim, `${name} slim label`).toContain('CPA');
+      expect(locale.cpa_updates.source_github, `${name} source_github`).toBe(
+        locale.manager_updates.slot_source_github
+      );
+      expect(locale.cpa_updates.source_cdn, `${name} source_cdn`).toBe(
+        locale.manager_updates.slot_source_cdn
+      );
+      expect(locale.cpa_updates.source_upload, `${name} source_upload`).toBe(
+        locale.manager_updates.slot_source_upload
+      );
+    }
+
+    expect(zhCNLocale.manager_updates.docker_variant_slim).toBe('Slim（不含 CPA，按需拉取）');
+    expect(zhTWLocale.manager_updates.docker_variant_slim).toBe('Slim（不含 CPA，按需拉取）');
+    expect(enLocale.manager_updates.docker_variant_slim).toBe('Slim (without CPA, fetched on demand)');
+    expect(ruLocale.manager_updates.docker_variant_slim).toBe(
+      'Slim (без CPA, загрузка по требованию)'
+    );
+    expect(zhCNLocale.manager_updates.open_offline_install).toBe('离线包与版本');
+    expect(zhTWLocale.manager_updates.open_offline_install).toBe('離線包與版本');
+    expect(enLocale.manager_updates.open_offline_install).toBe('Offline & Versions');
+    expect(ruLocale.manager_updates.open_offline_install).toBe('Офлайн и версии');
+  });
+
+  it('pickDefaultNativeAsset matches _<os>_<arch>. boundary cleanly across all 6 platforms', () => {
+    const assets = [
+      'cpamp_v2.0.0_windows-helper_linux_amd64.tar.gz',
+      'cpamp_v2.0.0_linux_amd64.tar.gz',
+      'cpamp_v2.0.0_linux_arm64.tar.gz',
+      'cpamp_v2.0.0_darwin_amd64.tar.gz',
+      'cpamp_v2.0.0_darwin_arm64.tar.gz',
+      'cpamp_v2.0.0_windows_amd64.tar.gz',
+      'cpamp_v2.0.0_windows_amd64.zip',
+      'cpamp_v2.0.0_windows_arm64.zip',
+    ];
+
+    expect(pickDefaultNativeAsset(assets, 'windows/amd64')).toBe('cpamp_v2.0.0_windows_amd64.zip');
+    expect(pickDefaultNativeAsset(assets, 'windows/arm64')).toBe('cpamp_v2.0.0_windows_arm64.zip');
+    expect(pickDefaultNativeAsset(assets, 'darwin/arm64')).toBe('cpamp_v2.0.0_darwin_arm64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'darwin/amd64')).toBe('cpamp_v2.0.0_darwin_amd64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'linux/arm64')).toBe('cpamp_v2.0.0_linux_arm64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'linux/amd64')).toBe(
+      'cpamp_v2.0.0_windows-helper_linux_amd64.tar.gz'
+    );
+  });
+
+  it('pickDefaultNativeAsset returns null for known hostPlatform when no exact os+arch asset exists', () => {
+    const assets = [
+      'cpamp-native-v2_v2.0.0_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz',
+    ];
+    expect(pickDefaultNativeAsset(assets, 'darwin/arm64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'windows/amd64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'darwin/amd64')).toBe(
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz'
+    );
+    expect(pickDefaultNativeAsset(assets, '')).toBeTruthy();
+  });
+
+  it('hides online slot self-update controls cleanly on native windows/amd64 and darwin/arm64 when self_update.supported is false', async () => {
+    for (const hostPlatform of ['windows/amd64', 'darwin/arm64'] as const) {
+      mocks.updates.status = {
+        current_version: 'v2.0.0',
+        source_commit: 'abc1234',
+        channel_preference: 'stable',
+        channel: 'stable',
+        automatic: true,
+        stale: false,
+        last_success_at: '2026-12-14T00:00:00Z',
+        deployment_variant: 'native',
+        host_platform: hostPlatform,
+        state: 'update_available',
+        upgrade_action: 'direct',
+        self_update: {
+          supported: false,
+          state: 'none',
+          active_slot: '',
+          base_version: 'v2.0.0',
+          running_version: 'v2.0.0',
+          rollback_available: false,
+          rollback_target_version: '',
+          rollback_same_schema: false,
+          rollback_blocked_reason: '',
+          staged_slots: [],
+          prepare_operation: null,
+          last_failure_code: '',
+          last_rolled_back_slot: '',
+          cdn_presets: [],
+        },
+        target: {
+          schema_version: 2,
+          release: {
+            version: 'v2.1.0',
+            stage: 'stable',
+            source_commit: 'def5678',
+          },
+          content: {
+            summary: { en: 'Native release' },
+            notes: { en: 'Native release notes' },
+          },
+          update: {
+            breaking: false,
+            migration_required: false,
+            minimum_direct_upgrade_version: null,
+            upgrade_guide_url: '',
+          },
+          compatibility: {
+            minimum_cpa_version: null,
+          },
+          distribution: {
+            docker: {
+              version_tag: 'v2.1.0',
+              images: [],
+            },
+            native: {
+              assets: [
+                'cpamp_v2.1.0_linux_amd64.tar.gz',
+                'cpamp_v2.1.0_darwin_arm64.tar.gz',
+                'cpamp_v2.1.0_windows_amd64.zip',
+              ],
+            },
+            slot: {
+              assets: [
+                {
+                  name: 'cpamp-slot_v2.1.0_linux_amd64.tar.gz',
+                  platform: 'linux/amd64',
+                  size: 123456,
+                  sha256: 'a'.repeat(64),
+                  min_base_epoch: 1,
+                  schema_generation: 1,
+                },
+              ],
+            },
+          },
+        },
+      };
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ManagerUpdatePage panelVersion="v2.0.0" />
+          </MemoryRouter>
+        );
+      });
+
+      const buttons = renderer.root.findAllByType('button');
+      const buttonTexts = buttons.map((b) =>
+        b.children
+          .filter((c): c is string => typeof c === 'string')
+          .join('')
+      );
+      expect(buttonTexts.join(' ')).not.toContain('manager_updates.slot_update_now');
+      expect(mocks.prepareSlot).not.toHaveBeenCalled();
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    }
   });
 });

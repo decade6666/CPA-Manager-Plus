@@ -17,6 +17,8 @@ import {
   normalizeCodexModelId,
 } from '@/utils/quota/codexQuota';
 import type { QuotaModelScope, QuotaModelScopeKind } from '@/types';
+import { normalizeXaiInferenceUserAgent } from '@/utils/quota/constants';
+import { sanitizeXaiUpstreamDiagnosticText } from '@/utils/quota/xaiErrors';
 import {
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   clampPositiveInteger,
@@ -62,9 +64,10 @@ const sanitizeInspectionSettingsForStorage = (
   timeout: clampPositiveInteger(settings.timeout, DEFAULT_CODEX_INSPECTION_SETTINGS.timeout),
   retries: Math.max(0, Math.floor(normalizeNumberValue(settings.retries) ?? 0)),
   userAgent: readString(settings.userAgent) || DEFAULT_CODEX_INSPECTION_SETTINGS.userAgent,
-  xaiInferenceUserAgent:
-    readString(settings.xaiInferenceUserAgent) ||
-    DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferenceUserAgent,
+  xaiInferenceUserAgent: normalizeXaiInferenceUserAgent(
+    settings.xaiInferenceUserAgent,
+    DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferenceUserAgent
+  ),
   xaiInferenceEnabled: readBoolean(settings.xaiInferenceEnabled, false),
   xaiInferenceModel:
     readString(settings.xaiInferenceModel) || DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferenceModel,
@@ -73,6 +76,7 @@ const sanitizeInspectionSettingsForStorage = (
   usedPercentThreshold:
     normalizeNumberValue(settings.usedPercentThreshold) ??
     DEFAULT_CODEX_INSPECTION_SETTINGS.usedPercentThreshold,
+  quotaWindowMode: settings.quotaWindowMode,
   sampleSize: Math.max(0, Math.floor(normalizeNumberValue(settings.sampleSize) ?? 0)),
 });
 
@@ -91,6 +95,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: input.xaiInferenceModel,
     xaiInferencePrompt: input.xaiInferencePrompt,
     usedPercentThreshold: input.usedPercentThreshold,
+    quotaWindowMode: input.quotaWindowMode,
     sampleSize: input.sampleSize,
   });
 
@@ -109,6 +114,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: configurable.xaiInferenceModel,
     xaiInferencePrompt: configurable.xaiInferencePrompt,
     usedPercentThreshold: configurable.usedPercentThreshold,
+    quotaWindowMode: configurable.quotaWindowMode,
     sampleSize: configurable.sampleSize,
   };
 };
@@ -310,7 +316,7 @@ const serializeResultItemForStorage = (
   usedPercent: item.usedPercent,
   isQuota: item.isQuota,
   autoRecoverEligible: item.autoRecoverEligible,
-  error: item.error,
+  error: sanitizeStoredText(item.error),
   planType: readNullableString(item.planType),
   quotaWindows: (item.quotaWindows ?? []).map(serializeQuotaWindow),
   quotaInventoryObserved: item.quotaInventoryObserved === true,
@@ -356,7 +362,7 @@ const hydrateStoredResultItem = (
     usedPercent: readNullableNumber(value.usedPercent),
     isQuota: readBoolean(value.isQuota, false),
     autoRecoverEligible: readBoolean(value.autoRecoverEligible, false),
-    error: readString(value.error),
+    error: sanitizeStoredText(value.error),
     planType: readNullableString(value.planType),
     quotaWindows: Array.isArray(value.quotaWindows)
       ? value.quotaWindows
@@ -411,17 +417,59 @@ const isSensitiveLogDetailKey = (key: string): boolean => {
     normalized.includes('token') ||
     normalized.includes('secret') ||
     normalized.includes('authorization') ||
-    normalized.includes('key')
+    normalized.includes('key') ||
+    normalized.includes('cookie') ||
+    normalized.includes('password') ||
+    normalized.includes('passwd') ||
+    normalized.includes('credential')
   );
 };
 
-const sanitizeStringifiedJson = (value: string): string => {
-  try {
-    const sanitized = JSON.stringify(sanitizeLogDetailValue(JSON.parse(value)));
-    return sanitized ?? value;
-  } catch {
-    return value;
+const PRESERVED_LOG_IDENTITY_KEYS: Record<string, true> = {
+  account: true,
+  filename: true,
+  displayaccount: true,
+  accountsnapshot: true,
+  authindex: true,
+};
+
+const SAFE_XAI_NUMERIC_IDENTITY_PATTERN =
+  /^xai-\d{6,20}(?:\.json|@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:\.json)?)?$/i;
+const SAFE_XAI_UUID_IDENTITY_PATTERN =
+  /^xai-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.json)?$/i;
+
+const sanitizePreservedIdentityText = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (
+    SAFE_XAI_NUMERIC_IDENTITY_PATTERN.test(trimmed) ||
+    SAFE_XAI_UUID_IDENTITY_PATTERN.test(trimmed)
+  ) {
+    return trimmed;
   }
+  return sanitizeStringifiedJson(trimmed);
+};
+
+const sanitizePreservedIdentityValue = (value: unknown): unknown => {
+  if (typeof value === 'string') return sanitizePreservedIdentityText(value);
+  if (Array.isArray(value)) return value.map(sanitizePreservedIdentityValue);
+  if (isRecord(value)) return sanitizeLogDetailValue(value);
+  return value;
+};
+
+const sanitizeStringifiedJson = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === 'object') {
+      const sanitized = JSON.stringify(sanitizeLogDetailValue(parsed));
+      return sanitized ?? sanitizeXaiUpstreamDiagnosticText(value);
+    }
+  } catch {
+    // Fall back to upstream diagnostic text scrubbing below.
+  }
+  return sanitizeXaiUpstreamDiagnosticText(value);
 };
 
 const sanitizeLogDetailValue = (value: unknown): unknown => {
@@ -432,7 +480,14 @@ const sanitizeLogDetailValue = (value: unknown): unknown => {
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => [
       key,
-      isSensitiveLogDetailKey(key) ? '[redacted]' : sanitizeLogDetailValue(item),
+      isSensitiveLogDetailKey(key)
+        ? '[redacted]'
+        : Object.prototype.hasOwnProperty.call(
+              PRESERVED_LOG_IDENTITY_KEYS,
+              key.toLowerCase()
+            )
+          ? sanitizePreservedIdentityValue(item)
+          : sanitizeLogDetailValue(item),
     ])
   );
 };
@@ -459,6 +514,13 @@ const sanitizeLogMessageParams = (
     // gate as `detail`: a credential-shaped name is dropped instead of being kept
     // for a later language switch to print.
     if (isSensitiveLogDetailKey(key)) continue;
+    if (
+      typeof item === 'string' &&
+      Object.prototype.hasOwnProperty.call(PRESERVED_LOG_IDENTITY_KEYS, key.toLowerCase())
+    ) {
+      params[key] = sanitizePreservedIdentityText(item);
+      continue;
+    }
     const param = sanitizeLogMessageParam(item);
     if (param !== undefined) params[key] = param;
   }

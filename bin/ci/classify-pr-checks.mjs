@@ -16,6 +16,7 @@ const CHECK_NAMES = [
   'docker',
   'docker_all_images',
   'release_content',
+  'arm64_linux',
 ];
 
 const FORBIDDEN_INVISIBLE_CODE_POINTS = new Set([
@@ -135,6 +136,7 @@ const triggersWindowsPreflight = (filePath) =>
   managerServerModuleFile(filePath, 'internal/config') ||
   managerServerModuleFile(filePath, 'internal/service/legacypreflight') ||
   managerServerModuleFile(filePath, 'internal/command/legacypreflight') ||
+  managerServerModuleFile(filePath, 'internal/command/cpaexport') ||
   triggersWindowsSQLite(filePath) ||
   managerServerDependencyFile(filePath) ||
   filePath === 'bin/release/package-native.sh';
@@ -149,6 +151,7 @@ const triggersBundleBoundary = (filePath) =>
   managerServerDependencyFile(filePath);
 
 const triggersManagerRuntime = (filePath) =>
+  filePath === 'bin/release/cpa-v8-pins.json' ||
   filePath === 'apps/manager-server/cmd/cpa-manager-plus/main.go' ||
   filePath === 'apps/manager-server/internal/app/app.go' ||
   filePath === 'apps/manager-server/internal/config/config.go' ||
@@ -157,6 +160,9 @@ const triggersManagerRuntime = (filePath) =>
   managerServerModuleFile(filePath, 'internal/http/controller/cpaupdate') ||
   managerServerModuleFile(filePath, 'internal/command/runtimeconfig') ||
   managerServerModuleFile(filePath, 'internal/service/cpaupdate') ||
+  managerServerModuleFile(filePath, 'internal/service/freshstrategy') ||
+  filePath === 'apps/manager-server/internal/service/cpa/legacy_adoption.go' ||
+  filePath === 'apps/runtime-supervisor/internal/privateconfig/authority.go' ||
   managerServerModuleFile(filePath, 'internal/service/runtime') ||
   managerServerModuleFile(filePath, 'internal/repository/setting') ||
   managerServerModuleFile(filePath, 'internal/service/bootstrap') ||
@@ -195,6 +201,7 @@ const triggersRuntimeLifecycle = (filePath) =>
 const triggersNativeControl = (filePath) =>
   startsWithPath(filePath, 'bin/native') ||
   filePath === 'bin/release/package-native.sh' ||
+  filePath === 'bin/release/cpa-v8-pins.json' ||
   // Native packaging consumes the same license collector and evidence
   // generator as the images, so any change there must rerun its tests.
   filePath === 'bin/release/collect-third-party-licenses.py' ||
@@ -240,7 +247,16 @@ const triggersDockerAllImages = (filePath) =>
 const triggersReleaseContent = (filePath) =>
   startsWithPath(filePath, 'docs/release-notes') ||
   startsWithPath(filePath, 'docs/release-posts') ||
-  filePath === 'bin/release/validate-release.mjs';
+  filePath === 'bin/release/validate-release.mjs' ||
+  filePath === 'bin/release/cpa-v8-pins.json';
+
+const triggersArm64Linux = (filePath) =>
+  startsWithPath(filePath, 'apps/manager-server') ||
+  startsWithPath(filePath, 'apps/runtime-supervisor') ||
+  startsWithPath(filePath, 'bin/native') ||
+  filePath === 'bin/release/package-native.sh' ||
+  filePath === 'Dockerfile' ||
+  startsWithPath(filePath, 'docker/runtime');
 
 export const classifyChangedFiles = (changedFiles) => {
   const files = normalizeChangedFiles(changedFiles);
@@ -263,6 +279,7 @@ export const classifyChangedFiles = (changedFiles) => {
     docker: files.some(triggersDocker),
     docker_all_images: files.some(triggersDockerAllImages),
     release_content: files.some(triggersReleaseContent),
+    arm64_linux: files.some(triggersArm64Linux),
   };
 };
 

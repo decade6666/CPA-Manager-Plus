@@ -1,6 +1,10 @@
 import {
+  DEFAULT_SELECTED_METRICS,
   USAGE_ANALYTICS_DEFAULT_FILTERS,
   USAGE_ANALYTICS_TABS,
+  USAGE_HEATMAP_METRICS,
+  USAGE_HEATMAP_SCALE_MODES,
+  USAGE_METRICS,
   type UsageAnalyticsCacheStatus,
   type UsageAnalyticsCustomRange,
   type UsageAnalyticsFiltersState,
@@ -9,38 +13,111 @@ import {
   type UsageAnalyticsStatus,
   type UsageAnalyticsTab,
   type UsageAnalyticsTimeRange,
+  type UsageHeatmapMetricKey,
+  type UsageHeatmapScaleMode,
+  type UsageMetricKey,
+  type UsageTrendMetricKey,
 } from './usageAnalyticsModel';
+import {
+  VISIBLE_TIME_RANGES,
+  getCustomQuickRangeBounds,
+  isLegacyCustomTimeRange,
+} from '@/components/usage/timeRangePresets';
 
 export const USAGE_ANALYTICS_UI_STATE_STORAGE_KEY = 'usageAnalytics.uiState';
+
+export type UsageAnalyticsDisplayState = {
+  trendMetric: UsageTrendMetricKey;
+  heatmapMetric: UsageHeatmapMetricKey;
+  heatmapScaleMode: UsageHeatmapScaleMode;
+  selectedMetrics: UsageMetricKey[];
+  showAllModels: boolean;
+  credentialWarningsForSelectionOnly: boolean;
+  advancedOpen: boolean;
+};
 
 export type UsageAnalyticsUiState = {
   activeTab: UsageAnalyticsTab;
   filters: UsageAnalyticsFiltersState;
+  display: UsageAnalyticsDisplayState;
 };
 
 export type UsageAnalyticsUiStatePatch = {
   activeTab?: UsageAnalyticsTab;
   filters?: Partial<UsageAnalyticsFiltersState>;
+  display?: Partial<UsageAnalyticsDisplayState>;
 };
 
-const TIME_RANGE_SET = new Set<UsageAnalyticsTimeRange>([
-  '24h',
-  'today',
-  'yesterday',
-  '7d',
-  '30d',
-  'custom',
-]);
+const TIME_RANGE_SET = new Set<UsageAnalyticsTimeRange>(VISIBLE_TIME_RANGES);
 const GRANULARITY_SET = new Set<UsageAnalyticsGranularity>(['auto', 'hour', 'day']);
 const STATUS_SET = new Set<UsageAnalyticsStatus>(['all', 'success', 'failed']);
 const LATENCY_SET = new Set<UsageAnalyticsLatencyFilter>(['all', '3000', '10000', '30000']);
 const CACHE_STATUS_SET = new Set<UsageAnalyticsCacheStatus>(['all', 'hit', 'miss']);
 const TAB_SET = new Set<UsageAnalyticsTab>(USAGE_ANALYTICS_TABS);
+const TREND_METRIC_VALID: Record<UsageTrendMetricKey, true> = {
+  requestCount: true,
+  totalTokens: true,
+  estimatedCost: true,
+};
 
-const normalizeTimeRange = (value: unknown): UsageAnalyticsTimeRange =>
-  typeof value === 'string' && TIME_RANGE_SET.has(value as UsageAnalyticsTimeRange)
-    ? (value as UsageAnalyticsTimeRange)
-    : USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange;
+const isTrendMetricKey = (value: unknown): value is UsageTrendMetricKey =>
+  typeof value === 'string' &&
+  Object.prototype.hasOwnProperty.call(TREND_METRIC_VALID, value);
+
+const isHeatmapMetricKey = (value: unknown): value is UsageHeatmapMetricKey =>
+  typeof value === 'string' &&
+  (USAGE_HEATMAP_METRICS as readonly string[]).includes(value);
+
+const isHeatmapScaleMode = (value: unknown): value is UsageHeatmapScaleMode =>
+  typeof value === 'string' &&
+  (USAGE_HEATMAP_SCALE_MODES as readonly string[]).includes(value);
+
+const isMetricKey = (value: unknown): value is UsageMetricKey =>
+  typeof value === 'string' && USAGE_METRICS.some((metric) => metric.key === value);
+
+export const USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE: UsageAnalyticsDisplayState = {
+  trendMetric: 'requestCount',
+  heatmapMetric: 'requestCount',
+  heatmapScaleMode: 'absolute',
+  selectedMetrics: [...DEFAULT_SELECTED_METRICS],
+  showAllModels: false,
+  credentialWarningsForSelectionOnly: false,
+  advancedOpen: false,
+};
+
+export const getDefaultUsageAnalyticsDisplayState = (): UsageAnalyticsDisplayState => ({
+  ...USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE,
+  selectedMetrics: [...USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE.selectedMetrics],
+});
+
+type NormalizedTimeRange = {
+  timeRange: UsageAnalyticsTimeRange;
+  customRange: UsageAnalyticsCustomRange | null;
+};
+
+const normalizeTimeRange = (
+  value: unknown,
+  customRange: UsageAnalyticsCustomRange | null,
+  nowMs: number
+): NormalizedTimeRange => {
+  if (typeof value === 'string' && TIME_RANGE_SET.has(value as UsageAnalyticsTimeRange)) {
+    const timeRange = value as UsageAnalyticsTimeRange;
+    if (timeRange === 'custom') {
+      return customRange
+        ? { timeRange, customRange }
+        : { timeRange: USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange, customRange: null };
+    }
+    return { timeRange, customRange: null };
+  }
+  if (typeof value === 'string' && isLegacyCustomTimeRange(value)) {
+    const bounds = getCustomQuickRangeBounds(value, nowMs);
+    return {
+      timeRange: 'custom',
+      customRange: { startMs: bounds.startMs, endMs: bounds.endMs },
+    };
+  }
+  return { timeRange: USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange, customRange: null };
+};
 
 const normalizeGranularity = (value: unknown): UsageAnalyticsGranularity =>
   typeof value === 'string' && GRANULARITY_SET.has(value as UsageAnalyticsGranularity)
@@ -93,20 +170,68 @@ const normalizeCustomRange = (value: unknown): UsageAnalyticsCustomRange | null 
   return { startMs, endMs };
 };
 
+export const normalizeUsageAnalyticsDisplayState = (
+  value: unknown
+): UsageAnalyticsDisplayState => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return getDefaultUsageAnalyticsDisplayState();
+  }
+
+  const record = value as Record<string, unknown>;
+  const defaults = USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE;
+  const selectedMetrics: UsageMetricKey[] = [];
+  if (Array.isArray(record.selectedMetrics)) {
+    const seen = new Set<UsageMetricKey>();
+    for (const item of record.selectedMetrics) {
+      if (!isMetricKey(item) || seen.has(item)) continue;
+      seen.add(item);
+      selectedMetrics.push(item);
+    }
+  }
+
+  return {
+    trendMetric: isTrendMetricKey(record.trendMetric) ? record.trendMetric : defaults.trendMetric,
+    heatmapMetric: isHeatmapMetricKey(record.heatmapMetric)
+      ? record.heatmapMetric
+      : defaults.heatmapMetric,
+    heatmapScaleMode: isHeatmapScaleMode(record.heatmapScaleMode)
+      ? record.heatmapScaleMode
+      : defaults.heatmapScaleMode,
+    selectedMetrics:
+      selectedMetrics.length > 0 ? selectedMetrics : [...defaults.selectedMetrics],
+    showAllModels:
+      typeof record.showAllModels === 'boolean' ? record.showAllModels : defaults.showAllModels,
+    credentialWarningsForSelectionOnly:
+      typeof record.credentialWarningsForSelectionOnly === 'boolean'
+        ? record.credentialWarningsForSelectionOnly
+        : defaults.credentialWarningsForSelectionOnly,
+    advancedOpen:
+      typeof record.advancedOpen === 'boolean' ? record.advancedOpen : defaults.advancedOpen,
+  };
+};
+
 export const getDefaultUsageAnalyticsUiState = (): UsageAnalyticsUiState => ({
   activeTab: 'overview',
   filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+  display: getDefaultUsageAnalyticsDisplayState(),
 });
 
-export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFiltersState => {
+export const normalizeUsageAnalyticsFilters = (
+  value: unknown,
+  nowMs: number = Date.now()
+): UsageAnalyticsFiltersState => {
   const defaults = USAGE_ANALYTICS_DEFAULT_FILTERS;
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return defaults;
   }
 
   const record = value as Record<string, unknown>;
-  const customRange = normalizeCustomRange(record.customRange);
-  const timeRange = normalizeTimeRange(record.timeRange);
+  const normalizedRange = normalizeTimeRange(
+    record.timeRange,
+    normalizeCustomRange(record.customRange),
+    nowMs
+  );
+  const { timeRange, customRange } = normalizedRange;
   const apiKeyId = typeof record.apiKeyId === 'string' ? record.apiKeyId.trim() : '';
   const apiKeyHashes =
     apiKeyId && Array.isArray(record.apiKeyHashes)
@@ -120,7 +245,7 @@ export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFi
         )
       : [];
   return {
-    timeRange: timeRange === 'custom' && !customRange ? defaults.timeRange : timeRange,
+    timeRange,
     customRange,
     granularity: normalizeGranularity(record.granularity),
     model: normalizeSelectValue(record.model),
@@ -140,26 +265,43 @@ export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFi
   };
 };
 
-export const normalizeUsageAnalyticsUiState = (value: unknown): UsageAnalyticsUiState => {
+export const normalizeUsageAnalyticsUiState = (
+  value: unknown,
+  nowMs: number = Date.now()
+): UsageAnalyticsUiState => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return getDefaultUsageAnalyticsUiState();
   }
 
+  const record = value as Record<string, unknown>;
   return {
-    activeTab: normalizeActiveTab((value as Record<string, unknown>).activeTab),
-    filters: normalizeUsageAnalyticsFilters((value as Record<string, unknown>).filters),
+    activeTab: normalizeActiveTab(record.activeTab),
+    filters: normalizeUsageAnalyticsFilters(record.filters, nowMs),
+    display: normalizeUsageAnalyticsDisplayState(record.display),
   };
 };
 
-export const readUsageAnalyticsUiState = (): UsageAnalyticsUiState => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+const getStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
+
+export const readUsageAnalyticsUiState = (
+  nowMs: number = Date.now()
+): UsageAnalyticsUiState => {
+  const storage = getStorage();
+  if (!storage) {
     return getDefaultUsageAnalyticsUiState();
   }
 
   try {
-    const raw = window.localStorage.getItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY);
+    const raw = storage.getItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY);
     if (raw) {
-      return normalizeUsageAnalyticsUiState(JSON.parse(raw));
+      return normalizeUsageAnalyticsUiState(JSON.parse(raw), nowMs);
     }
   } catch {
     // Ignore storage failures and fall back to defaults.
@@ -193,7 +335,8 @@ const queryHasAnyFilter = (params: URLSearchParams) =>
 
 export const buildUsageAnalyticsUiStateFromSearchParams = (
   params: URLSearchParams,
-  fallback: UsageAnalyticsUiState = getDefaultUsageAnalyticsUiState()
+  fallback: UsageAnalyticsUiState = getDefaultUsageAnalyticsUiState(),
+  nowMs: number = Date.now()
 ): UsageAnalyticsUiState => {
   const apiKeyIdParam = params.get('apiKeyId')?.trim() || '';
   const activeTab = params.has('tab')
@@ -205,6 +348,7 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
     return {
       activeTab,
       filters: fallback.filters,
+      display: fallback.display,
     };
   }
 
@@ -220,15 +364,17 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
 
   const timeRangeParam = params.get('time_range');
-  if (params.has('time_range')) {
-    record.timeRange = timeRangeParam;
-    if (timeRangeParam !== 'custom') {
-      record.customRange = null;
-    }
-  }
-  if (hasRange && (!params.has('time_range') || timeRangeParam === 'custom')) {
+  if (hasRange) {
+    // Explicit bounds are the source of truth for custom ranges, regardless of
+    // the accompanying time_range label.
     record.timeRange = 'custom';
     record.customRange = { startMs: fromMs, endMs: toMs };
+  } else if (params.has('time_range') && isLegacyCustomTimeRange(timeRangeParam)) {
+    record.timeRange = 'custom';
+    record.customRange = getCustomQuickRangeBounds(timeRangeParam, nowMs);
+  } else if (params.has('time_range')) {
+    record.timeRange = timeRangeParam;
+    record.customRange = null;
   }
   if (params.has('granularity')) record.granularity = params.get('granularity');
   if (params.has('model')) record.model = params.get('model');
@@ -243,7 +389,8 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
 
   return {
     activeTab,
-    filters: normalizeUsageAnalyticsFilters(record),
+    filters: normalizeUsageAnalyticsFilters(record, nowMs),
+    display: fallback.display,
   };
 };
 
@@ -259,7 +406,9 @@ const setNonDefaultParam = (
   }
 };
 
-export const buildUsageAnalyticsSearchParams = (state: UsageAnalyticsUiState) => {
+export const buildUsageAnalyticsSearchParams = (
+  state: Pick<UsageAnalyticsUiState, 'activeTab' | 'filters'>
+) => {
   const normalized = normalizeUsageAnalyticsUiState(state);
   const { activeTab, filters } = normalized;
   const defaults = USAGE_ANALYTICS_DEFAULT_FILTERS;
@@ -306,7 +455,8 @@ export const buildUsageAnalyticsSearchParams = (state: UsageAnalyticsUiState) =>
 };
 
 export const writeUsageAnalyticsUiState = (state: UsageAnalyticsUiStatePatch) => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  const storage = getStorage();
+  if (!storage) return;
 
   try {
     const current = readUsageAnalyticsUiState();
@@ -317,14 +467,15 @@ export const writeUsageAnalyticsUiState = (state: UsageAnalyticsUiStatePatch) =>
     if (persistableFilters.apiKeyHash === '__no_matching_api_key_id__') {
       persistableFilters.apiKeyHash = USAGE_ANALYTICS_DEFAULT_FILTERS.apiKeyHash;
     }
+    const mergedDisplay = state.display
+      ? { ...current.display, ...state.display }
+      : current.display;
     const next = normalizeUsageAnalyticsUiState({
       activeTab: state.activeTab ?? current.activeTab,
       filters: persistableFilters,
+      display: mergedDisplay,
     });
-    window.localStorage.setItem(
-      USAGE_ANALYTICS_UI_STATE_STORAGE_KEY,
-      JSON.stringify(next)
-    );
+    storage.setItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage failures and keep the runtime state in memory only.
   }

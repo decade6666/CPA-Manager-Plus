@@ -1,10 +1,13 @@
 import axios, { AxiosError, type AxiosResponse } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildOfflineCPADownloadGuidance,
+  CPA_RELEASES_URL,
   CPA_UPDATE_MAX_UPLOAD_BYTES,
   cpaUpdateApi,
   canPrepareCPAUpdate,
   isValidHttpsCDNPrefix,
+  normalizeCPAHostPlatform,
   type CPAUpdatePhase,
   type CPAUpdateStatus,
 } from './cpaUpdateApi';
@@ -461,4 +464,212 @@ describe('accepted CPA update HTTP contract', () => {
       expect(request).not.toHaveBeenCalled();
     }
   );
+
+  it('attaches withCredentials only for exact same-origin Manager URLs when edge-auth opt-in is enabled', async () => {
+    vi.stubGlobal('window', { location: new URL('https://manager.test/console') });
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    try {
+      request.mockResolvedValueOnce(response(updateStatus()));
+      await cpaUpdateApi.status(connection);
+      expect(request).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          url: 'https://manager.test/usage-service/runtime/updates',
+          withCredentials: true,
+          headers: expect.objectContaining({ Authorization: 'Bearer test-key' }),
+        })
+      );
+
+      request.mockResolvedValueOnce(response(updateStatus()));
+      await cpaUpdateApi.status({ base: 'https://other-manager.test/v0/management', key: 'test-key' });
+      expect(request.mock.calls[1]?.[0]).not.toHaveProperty('withCredentials');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('buildOfflineCPADownloadGuidance', () => {
+  it('builds GitHub direct and default mirror download URLs for linux/amd64', () => {
+    const guidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'linux/amd64',
+    });
+
+    expect(guidance).toEqual({
+      releasesUrl: CPA_RELEASES_URL,
+      matchedFilename: 'CLIProxyAPI_8.1.18_linux_amd64.tar.gz',
+      matchedPlatform: 'linux/amd64',
+      directDownloadUrl:
+        'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz',
+      mirrorDownloadUrl:
+        'https://ghfast.top/https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz',
+      mirrorHost: 'ghfast.top',
+      activeMirrorPrefix: 'https://ghfast.top/',
+      customPrefixInvalid: false,
+      expectedPattern: 'CLIProxyAPI_8.1.18_linux_amd64.tar.gz',
+    });
+  });
+
+  it('uses aarch64 archive naming for linux/arm64 and prefers valid custom selectedCdnPrefix', () => {
+    const guidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'linux/arm64',
+      cdnPresets: ['https://gh-proxy.com/'],
+      selectedCdnPrefix: '  https://mirror.example.com/gh///  ',
+    });
+
+    expect(guidance).toEqual({
+      releasesUrl: CPA_RELEASES_URL,
+      matchedFilename: 'CLIProxyAPI_8.1.18_linux_aarch64.tar.gz',
+      matchedPlatform: 'linux/arm64',
+      directDownloadUrl:
+        'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_aarch64.tar.gz',
+      mirrorDownloadUrl:
+        'https://mirror.example.com/gh/https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_aarch64.tar.gz',
+      mirrorHost: 'mirror.example.com',
+      activeMirrorPrefix: 'https://mirror.example.com/gh/',
+      customPrefixInvalid: false,
+      expectedPattern: 'CLIProxyAPI_8.1.18_linux_aarch64.tar.gz',
+    });
+
+    const aliasGuidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'LINUX/AARCH64',
+    });
+    expect(aliasGuidance.matchedPlatform).toBe('linux/arm64');
+    expect(aliasGuidance.matchedFilename).toBe('CLIProxyAPI_8.1.18_linux_aarch64.tar.gz');
+  });
+
+  it('fails closed on invalid non-empty selectedCdnPrefix and falls back to first valid preset only when empty', () => {
+    const invalidCustomGuidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://cdn.example.org/'],
+      selectedCdnPrefix: 'https://127.0.0.1/',
+    });
+    expect(invalidCustomGuidance.directDownloadUrl).toBe(
+      'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz'
+    );
+    expect(invalidCustomGuidance.mirrorDownloadUrl).toBe('');
+    expect(invalidCustomGuidance.mirrorHost).toBe('');
+    expect(invalidCustomGuidance.activeMirrorPrefix).toBe('');
+    expect(invalidCustomGuidance.customPrefixInvalid).toBe(true);
+
+    const presetFallbackGuidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://cdn.example.org/'],
+      selectedCdnPrefix: '   ',
+    });
+    expect(presetFallbackGuidance.mirrorDownloadUrl).toBe(
+      'https://cdn.example.org/https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz'
+    );
+    expect(presetFallbackGuidance.mirrorHost).toBe('cdn.example.org');
+    expect(presetFallbackGuidance.activeMirrorPrefix).toBe('https://cdn.example.org/');
+    expect(presetFallbackGuidance.customPrefixInvalid).toBe(false);
+
+    const noMirrorGuidance = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://192.168.1.10/'],
+      selectedCdnPrefix: '',
+    });
+    expect(noMirrorGuidance.directDownloadUrl).toBe(
+      'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz'
+    );
+    expect(noMirrorGuidance.mirrorDownloadUrl).toBe('');
+    expect(noMirrorGuidance.mirrorHost).toBe('');
+    expect(noMirrorGuidance.activeMirrorPrefix).toBe('');
+    expect(noMirrorGuidance.customPrefixInvalid).toBe(false);
+  });
+
+  it('returns air-gapped fallback patterns and Releases URL when targetVersion or hostPlatform is missing or invalid', () => {
+    const airGappedArm64 = buildOfflineCPADownloadGuidance({
+      targetVersion: undefined,
+      hostPlatform: 'linux/arm64',
+    });
+    expect(airGappedArm64).toEqual({
+      releasesUrl: CPA_RELEASES_URL,
+      matchedFilename: '',
+      matchedPlatform: 'linux/arm64',
+      directDownloadUrl: '',
+      mirrorDownloadUrl: '',
+      mirrorHost: '',
+      activeMirrorPrefix: '',
+      customPrefixInvalid: false,
+      expectedPattern: 'CLIProxyAPI_<version>_linux_aarch64.tar.gz',
+    });
+
+    const unknownPlatform = buildOfflineCPADownloadGuidance({
+      targetVersion: '8.1.18',
+      hostPlatform: undefined,
+    });
+    expect(unknownPlatform).toEqual({
+      releasesUrl: CPA_RELEASES_URL,
+      matchedFilename: '',
+      matchedPlatform: '',
+      directDownloadUrl: '',
+      mirrorDownloadUrl: '',
+      mirrorHost: '',
+      activeMirrorPrefix: '',
+      customPrefixInvalid: false,
+      expectedPattern: 'CLIProxyAPI_8.1.18_linux_<amd64|aarch64>.tar.gz',
+    });
+    for (const invalidVersion of ['v8.1.18', '8.1.18-beta.1', '08.1.18', '../evil']) {
+      const invalidGuidance = buildOfflineCPADownloadGuidance({
+        targetVersion: invalidVersion,
+        hostPlatform: 'linux/amd64',
+      });
+      expect(invalidGuidance.matchedFilename).toBe('');
+      expect(invalidGuidance.directDownloadUrl).toBe('');
+      expect(invalidGuidance.mirrorDownloadUrl).toBe('');
+      expect(invalidGuidance.expectedPattern).toBe('CLIProxyAPI_<version>_linux_amd64.tar.gz');
+      expect(invalidGuidance.releasesUrl).toBe(CPA_RELEASES_URL);
+    }
+  });
+
+  it('normalizes all 6 platforms and maps macOS/Windows/Linux offline CPA archive guidance', () => {
+    expect(normalizeCPAHostPlatform('linux/x64')).toBe('linux/amd64');
+    expect(normalizeCPAHostPlatform('linux/aarch64')).toBe('linux/arm64');
+    expect(normalizeCPAHostPlatform('darwin/x86_64')).toBe('darwin/amd64');
+    expect(normalizeCPAHostPlatform('darwin/x64')).toBe('darwin/amd64');
+    expect(normalizeCPAHostPlatform('darwin/aarch64')).toBe('darwin/arm64');
+    expect(normalizeCPAHostPlatform('windows/x86_64')).toBe('windows/amd64');
+    expect(normalizeCPAHostPlatform('windows/x64')).toBe('windows/amd64');
+    expect(normalizeCPAHostPlatform('windows/aarch64')).toBe('windows/arm64');
+
+    const cases: Array<{ platform: string; suffix: string }> = [
+      { platform: 'linux/amd64', suffix: 'linux_amd64.tar.gz' },
+      { platform: 'linux/arm64', suffix: 'linux_aarch64.tar.gz' },
+      { platform: 'darwin/amd64', suffix: 'darwin_amd64.tar.gz' },
+      { platform: 'darwin/arm64', suffix: 'darwin_aarch64.tar.gz' },
+      { platform: 'windows/amd64', suffix: 'windows_amd64.zip' },
+      { platform: 'windows/arm64', suffix: 'windows_aarch64.zip' },
+    ];
+
+    for (const { platform, suffix } of cases) {
+      const guidance = buildOfflineCPADownloadGuidance({
+        targetVersion: '8.1.29',
+        hostPlatform: platform,
+      });
+      expect(guidance.matchedPlatform).toBe(platform);
+      expect(guidance.matchedFilename).toBe(`CLIProxyAPI_8.1.29_${suffix}`);
+      expect(guidance.expectedPattern).toBe(`CLIProxyAPI_8.1.29_${suffix}`);
+      expect(guidance.directDownloadUrl).toBe(
+        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.29/CLIProxyAPI_8.1.29_${suffix}`
+      );
+
+      const airGapped = buildOfflineCPADownloadGuidance({
+        targetVersion: undefined,
+        hostPlatform: platform,
+      });
+      expect(airGapped.matchedFilename).toBe('');
+      expect(airGapped.expectedPattern).toBe(`CLIProxyAPI_<version>_${suffix}`);
+    }
+  });
 });

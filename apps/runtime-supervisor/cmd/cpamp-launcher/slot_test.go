@@ -204,10 +204,19 @@ func runSimulatedManagerProcess() {
 	}
 
 	if len(args) >= 2 && args[0] == "upgrade" && args[1] == "worker" {
+		markerFile := strings.TrimSpace(os.Getenv("CPAMP_TEST_UPGRADE_REQUIRED_MARKER"))
 		if len(args) >= 3 && args[2] == "--check" {
 			if beh.FailUpgradeWorkerCheck {
 				fmt.Fprintln(os.Stderr, "simulated upgrade worker check failure")
 				os.Exit(1)
+			}
+			if markerFile != "" {
+				if _, err := os.Stat(markerFile); err == nil {
+					fmt.Fprintln(os.Stdout, `{"required":true}`)
+					os.Exit(0)
+				}
+				fmt.Fprintln(os.Stdout, `{"required":false}`)
+				os.Exit(0)
 			}
 			if beh.FailUpgradeWorkerDaemon {
 				fmt.Fprintln(os.Stdout, `{"required":true}`)
@@ -215,6 +224,10 @@ func runSimulatedManagerProcess() {
 			}
 			fmt.Fprintln(os.Stdout, `{"required":false}`)
 			os.Exit(0)
+		}
+		if markerFile != "" {
+			runSimulatedUpgradeWorkerProcess(markerFile)
+			return
 		}
 		fmt.Fprintln(os.Stderr, "simulated upgrade worker daemon startup failure")
 		os.Exit(1)
@@ -288,6 +301,7 @@ func runSimulatedManagerProcess() {
 			"trial_hold":              trialHoldActive.Load(),
 			"trial_hold_started_true": trialHoldStartedTrue,
 			"trial_release_calls":     releaseCount.Load(),
+			"upgrade_socket":          os.Getenv("CPAMP_UPGRADE_WORKER_SOCKET"),
 		})
 		if beh.CrashManagerDuringSoakAfterMS > 0 {
 			soakCrashOnce.Do(func() {
@@ -335,6 +349,32 @@ func runSimulatedManagerProcess() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"released":true}`))
 	})
+	if readinessFile := strings.TrimSpace(os.Getenv("CPAMP_TEST_TRIAL_READINESS_FILE")); readinessFile != "" {
+		mux.HandleFunc("/internal/v1/trial/readiness", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			tokFile := os.Getenv("CPAMP_LAUNCHER_TOKEN_FILE")
+			rawTok, err := os.ReadFile(tokFile)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			wantAuth := "Bearer " + strings.TrimSpace(string(rawTok))
+			if r.Header.Get("Authorization") != wantAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			payload, err := os.ReadFile(readinessFile)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+		})
+	}
 	mux.HandleFunc("/__test/spawn-sleeper-and-exit-zero", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -370,6 +410,63 @@ func runSimulatedManagerProcess() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	_ = srv.Shutdown(ctx)
 	cancel()
+	os.Exit(0)
+}
+
+func runSimulatedUpgradeWorkerProcess(markerFile string) {
+	if got := strings.TrimSpace(os.Getenv("CPAMP_UPGRADE_RESTART_SIGNAL")); got != "SIGUSR1" {
+		fmt.Fprintf(os.Stderr, "simulated upgrade worker expected CPAMP_UPGRADE_RESTART_SIGNAL=SIGUSR1, got %q\n", got)
+		os.Exit(1)
+	}
+	socketPath := strings.TrimSpace(os.Getenv("CPAMP_UPGRADE_WORKER_SOCKET"))
+	if socketPath == "" {
+		fmt.Fprintln(os.Stderr, "simulated upgrade worker missing CPAMP_UPGRADE_WORKER_SOCKET")
+		os.Exit(1)
+	}
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "simulated upgrade worker mkdir: %v\n", err)
+		os.Exit(1)
+	}
+	_ = os.Remove(socketPath)
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "simulated upgrade worker listen %s: %v\n", socketPath, err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(socketPath)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_ = os.Remove(markerFile)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"activated":true}`))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			_ = syscall.Kill(os.Getppid(), syscall.SIGUSR1)
+		}()
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+	_ = ln.Close()
+	_ = os.Remove(socketPath)
 	os.Exit(0)
 }
 
@@ -425,6 +522,15 @@ func executeSimulatedSnapshotRestore(args []string) error {
 	return nil
 }
 
+func repositoryLicenseBytes(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "LICENSE"))
+	if err != nil {
+		t.Fatalf("read repository LICENSE: %v", err)
+	}
+	return data
+}
+
 // buildSignedSlotArchive builds a deterministic signed .tar.gz slot archive in memory.
 type slotArchiveBuildOptions struct {
 	Version                string
@@ -474,6 +580,10 @@ func buildSignedSlotArchive(t *testing.T, opts slotArchiveBuildOptions) ([]byte,
 	files["share/cpamp/runtime/config.seed.yaml"] = []byte(testSeedYAML)
 	files["share/cpamp/runtime/seed-lineage.json"] = []byte(`{"acceptedSeedIdentities":[]}` + "\n")
 	files["share/cpamp/runtime/cpa-artifact.json"] = []byte(testSlotV8ManifestJSON)
+	files["share/cpamp/release/third-party-inventory.txt"] = []byte(`{"schemaVersion":1,"status":"VERIFIED_LICENSE_COLLECTION","role":"cpamp","components":{}}` + "\n")
+	files["share/cpamp/release/source-dependency-inventory.json"] = []byte(`{"schemaVersion":1,"status":"SOURCE_MANIFESTS_VERIFIED","inputs":{}}` + "\n")
+	files[requiredSlotLicenseFile] = repositoryLicenseBytes(t)
+	files["share/licenses/manager/NOTICE.txt"] = []byte("Manager third-party notices\n")
 	for k, v := range opts.Files {
 		files[k] = v
 	}
@@ -721,6 +831,55 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 			t.Fatalf("expected archive_invalid when missing %s, got %v", reqShare, stageErr)
 		}
 	}
+	for idx, reqShare := range requiredSlotShareFiles {
+		emptyVer := fmt.Sprintf("v2.0.0-beta.%d", 55+idx)
+		emptyShareArchive, emptyShareSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+			Version: emptyVer,
+			Files:   map[string][]byte{reqShare: nil},
+		})
+		_, _, stageErr := store.StageSlotArchive(bytes.NewReader(emptyShareArchive), emptyVer, emptyShareSHA, int64(len(emptyShareArchive)), nil)
+		if slotErrorCode(stageErr, "") != SlotCodeArchiveInvalid || !strings.Contains(stageErr.Error(), reqShare) {
+			t.Fatalf("expected archive_invalid naming %s for zero-byte inventory/share file, got %v", reqShare, stageErr)
+		}
+	}
+
+	// The control-plane MIT license is mandatory and must be non-empty; both archives stay
+	// validly signed so only the license contract (not signature verification) can reject them.
+	cpampNoticeArchive, cpampNoticeSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.70",
+		OmitDefaultFiles: []string{requiredSlotLicenseFile},
+		Files: map[string][]byte{
+			"share/licenses/manager/NOTICE.txt": []byte("Manager third-party notices\n"),
+		},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(cpampNoticeArchive), "v2.0.0-beta.70", cpampNoticeSHA, int64(len(cpampNoticeArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), requiredSlotLicenseFile) {
+		t.Fatalf("expected archive_invalid naming %s when other notices exist but the MIT license is absent, got %v", requiredSlotLicenseFile, err)
+	}
+	emptyLicenseArchive, emptyLicenseSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version: "v2.0.0-beta.71",
+		Files:   map[string][]byte{requiredSlotLicenseFile: nil},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(emptyLicenseArchive), "v2.0.0-beta.71", emptyLicenseSHA, int64(len(emptyLicenseArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), requiredSlotLicenseFile) {
+		t.Fatalf("expected archive_invalid naming %s for an empty MIT license, got %v", requiredSlotLicenseFile, err)
+	}
+	noThirdPartyArchive, noThirdPartySHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.72",
+		OmitDefaultFiles: []string{"share/licenses/manager/NOTICE.txt"},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(noThirdPartyArchive), "v2.0.0-beta.72", noThirdPartySHA, int64(len(noThirdPartyArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when third-party notices under share/licenses/ are absent, got %v", err)
+	}
+	emptyThirdPartyArchive, emptyThirdPartySHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version: "v2.0.0-beta.73",
+		Files:   map[string][]byte{"share/licenses/manager/NOTICE.txt": nil},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(emptyThirdPartyArchive), "v2.0.0-beta.73", emptyThirdPartySHA, int64(len(emptyThirdPartyArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when the only third-party notice under share/licenses/ is zero bytes, got %v", err)
+	}
 	// 2. Non-root owner check enforced when NewSlotStore expects RootUID (0).
 	if os.Geteuid() != RootUID {
 		rootStore := NewSlotStore(cpampRoot, slotsDir, statePath, 1)
@@ -844,6 +1003,284 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 	_ = os.Chmod(slotShareDir, 0o555)
 	if _, err := store.VerifyInstalledSlot("v2.0.0-beta.2"); slotErrorCode(err, "") != SlotCodeArchiveInvalid {
 		t.Fatalf("expected VerifyInstalledSlot to reject stray file in installed slot, got %v", err)
+	}
+}
+
+// legacyBeta5LicenseNoticeFiles are the 4 per-component third-party inventory
+// files shipped by the published v2.0.0-beta.1..beta.5 slot archives. Those
+// legacy archives did not ship share/licenses/manager/NOTICE.txt; these
+// component inventories are the third-party notices under share/licenses/.
+var legacyBeta5LicenseNoticeFiles = []string{
+	"share/licenses/manager/inventory.json",
+	"share/licenses/web/inventory.json",
+	"share/licenses/ingress/inventory.json",
+	"share/licenses/runtime-supervisor/inventory.json",
+}
+
+// legacyBeta5InventoryFiles are the release inventories billed into every
+// published v2.0.0-beta.1..beta.5 slot archive.
+var legacyBeta5InventoryFiles = []string{
+	"share/cpamp/release/third-party-inventory.txt",
+	"share/cpamp/release/source-dependency-inventory.json",
+}
+
+// buildLegacyBeta5SlotArchive builds a signed slot archive whose file set
+// matches the published v2.0.0-beta.5 layout: the beta.1..beta.5 license
+// inventories under share/licenses/ and share/cpamp/release/ are present, and
+// the newer synthetic share/licenses/manager/NOTICE.txt default is omitted.
+// extraOmit removes additional paths while leaving the archive validly signed.
+func buildLegacyBeta5SlotArchive(t *testing.T, extraOmit []string) ([]byte, string) {
+	t.Helper()
+	omit := append([]string{"share/licenses/manager/NOTICE.txt"}, extraOmit...)
+	files := map[string][]byte{
+		"share/cpamp/release/fullweb-manifest.json":              []byte(`{"schemaVersion":1,"source":"embedded-web"}` + "\n"),
+		"share/cpamp/release/public-api-transport-contract.json": []byte(`{"schemaVersion":1,"contract":"public-api-transport"}` + "\n"),
+	}
+	for _, rel := range legacyBeta5LicenseNoticeFiles {
+		files[rel] = []byte(fmt.Sprintf(`{"schemaVersion":1,"component":%q,"dependencies":[]}`+"\n", path.Base(path.Dir(rel))))
+	}
+	return buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.5",
+		OmitDefaultFiles: omit,
+		Files:            files,
+	})
+}
+
+// archiveMemberBytes extracts one named regular-file member from a .tar.gz archive.
+func archiveMemberBytes(t *testing.T, archive []byte, name string) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatalf("open gzip stream: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar entry: %v", err)
+		}
+		if hdr.Name != name {
+			continue
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read archive member %s: %v", name, err)
+		}
+		return data
+	}
+	t.Fatalf("archive member %s not found", name)
+	return nil
+}
+
+func TestLegacyBeta5SlotManifestCompatibilityAndFailClosedLicenseGuards(t *testing.T) {
+	base := t.TempDir()
+	registerSlotTempCleanup(t, base)
+
+	cpampRoot := filepath.Join(base, "cpamp")
+	slotsDir := filepath.Join(cpampRoot, "slots")
+	statePath := filepath.Join(cpampRoot, "slot-state.json")
+	store := NewSlotStoreWithOwner(cpampRoot, slotsDir, statePath, 1, os.Geteuid(), false)
+
+	const legacyVersion = "v2.0.0-beta.5"
+
+	// 1. The published beta.5 layout passes direct manifest/signature verification:
+	//    every legacy license inventory file is declared at mode 0444 with size > 0,
+	//    and the newer synthetic share/licenses/manager/NOTICE.txt is absent.
+	archive, archiveSHA := buildLegacyBeta5SlotArchive(t, nil)
+	rawManifest := archiveMemberBytes(t, archive, SlotManifestFileName)
+	rawSig := archiveMemberBytes(t, archive, SlotSignatureFileName)
+	manifest, err := VerifySlotManifestBytes(rawManifest, rawSig, ExpectedSlotPlatform(), 1, nil)
+	if err != nil {
+		t.Fatalf("legacy %s manifest must verify: %v", legacyVersion, err)
+	}
+	if manifest.Version != legacyVersion {
+		t.Fatalf("legacy manifest version = %q, want %q", manifest.Version, legacyVersion)
+	}
+	for _, rel := range append(append([]string{}, legacyBeta5InventoryFiles...), legacyBeta5LicenseNoticeFiles...) {
+		entry, ok := manifest.Files[rel]
+		if !ok {
+			t.Fatalf("legacy %s manifest is missing required file %s", legacyVersion, rel)
+		}
+		if entry.Mode != "0444" || entry.Size <= 0 {
+			t.Fatalf("legacy %s file %s must declare mode 0444 and non-zero size, got %+v", legacyVersion, rel, entry)
+		}
+	}
+	if _, ok := manifest.Files["share/licenses/manager/NOTICE.txt"]; ok {
+		t.Fatalf("legacy %s manifest unexpectedly declares share/licenses/manager/NOTICE.txt", legacyVersion)
+	}
+
+	// 2. Cold-start staging and post-install verification accept the legacy layout.
+	staged, written, err := store.StageSlotArchive(bytes.NewReader(archive), legacyVersion, archiveSHA, int64(len(archive)), nil)
+	if err != nil {
+		t.Fatalf("StageSlotArchive legacy %s failed: %v", legacyVersion, err)
+	}
+	if written != int64(len(archive)) || staged.Version != legacyVersion {
+		t.Fatalf("unexpected staged manifest/written: %+v %d", staged, written)
+	}
+	if _, err := store.VerifyInstalledSlot(legacyVersion); err != nil {
+		t.Fatalf("VerifyInstalledSlot legacy %s failed: %v", legacyVersion, err)
+	}
+
+	// 3. Fail closed (archive_invalid) when a legacy license file or inventory is
+	//    missing. Each archive stays validly signed so only the license contract can
+	//    reject it. The 4 per-component third-party inventories are guarded as a
+	//    group: the contract requires at least one notice under share/licenses/.
+	singleFileGuards := append(
+		append([]string{}, legacyBeta5InventoryFiles...),
+		"share/licenses/cpamp/LICENSE",
+	)
+	for _, rel := range singleFileGuards {
+		guardedArchive, guardedSHA := buildLegacyBeta5SlotArchive(t, []string{rel})
+		_, _, err := store.StageSlotArchive(bytes.NewReader(guardedArchive), legacyVersion, guardedSHA, int64(len(guardedArchive)), nil)
+		if slotErrorCode(err, "") != SlotCodeArchiveInvalid {
+			t.Fatalf("expected archive_invalid when legacy %s lacks %s, got %v", legacyVersion, rel, err)
+		}
+	}
+
+	// Removing every legacy license inventory under share/licenses/ leaves only
+	// share/licenses/cpamp/LICENSE, so third-party notices are absent and the
+	// archive must fail closed.
+	noNoticesArchive, noNoticesSHA := buildLegacyBeta5SlotArchive(t, legacyBeta5LicenseNoticeFiles)
+	_, _, err = store.StageSlotArchive(bytes.NewReader(noNoticesArchive), legacyVersion, noNoticesSHA, int64(len(noNoticesArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when legacy %s has only the MIT license under share/licenses/, got %v", legacyVersion, err)
+	}
+	if _, err := store.VerifyInstalledSlot(legacyVersion); err != nil {
+		t.Fatalf("already-installed legacy %s slot must stay verifiable after a rejected archive: %v", legacyVersion, err)
+	}
+
+	// 4. Valid beta.6-shaped signed slot (per-component inventory.json + notice files,
+	//    release inventories, and MIT LICENSE) passes VerifySlotManifestBytes,
+	//    StageSlotArchive, and VerifyInstalledSlot.
+	const beta6Version = "v2.0.0-beta.6"
+	beta6Files := map[string][]byte{
+		"share/cpamp/release/fullweb-manifest.json":              []byte(`{"schemaVersion":1,"source":"embedded-web"}` + "\n"),
+		"share/cpamp/release/public-api-transport-contract.json": []byte(`{"schemaVersion":1,"contract":"public-api-transport"}` + "\n"),
+		"share/licenses/manager/go-pkg/LICENSE":                  []byte("Manager dependency MIT license\n"),
+		"share/licenses/web/npm-pkg/LICENSE":                     []byte("Web dependency MIT license\n"),
+	}
+	for _, rel := range legacyBeta5LicenseNoticeFiles {
+		beta6Files[rel] = []byte(fmt.Sprintf(`{"schemaVersion":1,"component":%q,"dependencies":[]}`+"\n", path.Base(path.Dir(rel))))
+	}
+	beta6Archive, beta6SHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          beta6Version,
+		OmitDefaultFiles: []string{"share/licenses/manager/NOTICE.txt"},
+		Files:            beta6Files,
+	})
+	beta6Manifest, err := VerifySlotManifestBytes(
+		archiveMemberBytes(t, beta6Archive, SlotManifestFileName),
+		archiveMemberBytes(t, beta6Archive, SlotSignatureFileName),
+		ExpectedSlotPlatform(),
+		1,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("beta.6-shaped manifest must verify: %v", err)
+	}
+	if beta6Manifest.Version != beta6Version {
+		t.Fatalf("beta.6 manifest version = %q, want %q", beta6Manifest.Version, beta6Version)
+	}
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(beta6Archive), beta6Version, beta6SHA, int64(len(beta6Archive)), nil); err != nil {
+		t.Fatalf("StageSlotArchive %s failed: %v", beta6Version, err)
+	}
+	if _, err := store.VerifyInstalledSlot(beta6Version); err != nil {
+		t.Fatalf("VerifyInstalledSlot %s failed: %v", beta6Version, err)
+	}
+}
+
+// TestPublishedBetaSlotsCompatibility verifies real downloaded GitHub Release
+// cpamp-slot archives (beta.1..beta.6) against the compiled-in production
+// Ed25519 root key and runtime SlotStore staging/installed verification when
+// CPAMP_VERIFY_PUBLISHED_SLOTS_DIR is provided.
+func TestPublishedBetaSlotsCompatibility(t *testing.T) {
+	dir := strings.TrimSpace(os.Getenv("CPAMP_VERIFY_PUBLISHED_SLOTS_DIR"))
+	if dir == "" {
+		t.Skip("CPAMP_VERIFY_PUBLISHED_SLOTS_DIR not set")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read published slots dir %s: %v", dir, err)
+	}
+	keyring, err := BuildTrustedSlotKeyring()
+	if err != nil {
+		t.Fatalf("BuildTrustedSlotKeyring: %v", err)
+	}
+	if _, ok := keyring["cpamp-root-2026-01"]; !ok {
+		t.Fatalf("production keyring missing cpamp-root-2026-01")
+	}
+	var archives []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "cpamp-slot_") && strings.HasSuffix(entry.Name(), ".tar.gz") {
+			archives = append(archives, entry.Name())
+		}
+	}
+	sort.Strings(archives)
+	if len(archives) != 10 {
+		t.Fatalf("expected 10 published beta.1..beta.6 slot archives in %s, found %d (%v)", dir, len(archives), archives)
+	}
+	for _, name := range archives {
+		var platform string
+		switch {
+		case strings.HasSuffix(name, "_linux_amd64.tar.gz"):
+			platform = "linux/amd64"
+		case strings.HasSuffix(name, "_linux_arm64.tar.gz"):
+			platform = "linux/arm64"
+		default:
+			t.Fatalf("unexpected slot archive filename %s", name)
+		}
+		trimmed := strings.TrimPrefix(name, "cpamp-slot_")
+		version := strings.Split(trimmed, "_linux_")[0]
+
+		archivePath := filepath.Join(dir, name)
+		archiveBytes, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		sum := sha256.Sum256(archiveBytes)
+		archiveSHA := "sha256:" + hex.EncodeToString(sum[:])
+
+		rawManifest := archiveMemberBytes(t, archiveBytes, SlotManifestFileName)
+		rawSig := archiveMemberBytes(t, archiveBytes, SlotSignatureFileName)
+		manifest, err := VerifySlotManifestBytes(rawManifest, rawSig, platform, 1, keyring)
+		if err != nil {
+			t.Fatalf("%s VerifySlotManifestBytes(%s) failed: %v", name, platform, err)
+		}
+		if manifest.Version != version || manifest.Platform != platform || manifest.KeyID != "cpamp-root-2026-01" {
+			t.Fatalf("%s VerifySlotManifestBytes metadata mismatch: got version=%q platform=%q key_id=%q", name, manifest.Version, manifest.Platform, manifest.KeyID)
+		}
+
+		base := t.TempDir()
+		registerSlotTempCleanup(t, base)
+		cpampRoot := filepath.Join(base, "cpamp")
+		slotsDir := filepath.Join(cpampRoot, "slots")
+		statePath := filepath.Join(cpampRoot, "slot-state.json")
+		store := NewSlotStoreWithOwner(cpampRoot, slotsDir, statePath, 1, os.Geteuid(), false)
+		store.ExpectedPlatform = platform
+		store.Keyring = keyring
+
+		staged, written, err := store.StageSlotArchive(bytes.NewReader(archiveBytes), version, archiveSHA, int64(len(archiveBytes)), nil)
+		if err != nil {
+			t.Fatalf("%s StageSlotArchive failed: %v", name, err)
+		}
+		if written != int64(len(archiveBytes)) || staged.Version != version {
+			t.Fatalf("%s staged mismatch: got version=%q written=%d want version=%q len=%d", name, staged.Version, written, version, len(archiveBytes))
+		}
+		installed, err := store.VerifyInstalledSlot(version)
+		if err != nil {
+			t.Fatalf("%s VerifyInstalledSlot failed: %v", name, err)
+		}
+		noticeCount := 0
+		for rel := range installed.Files {
+			if strings.HasPrefix(rel, requiredSlotLicensesPrefix) && rel != requiredSlotLicenseFile {
+				noticeCount++
+			}
+		}
+		t.Logf("PASS | %s | platform=%s | version=%s | key_id=%s | files=%d | third_party_files=%d",
+			name, platform, installed.Version, installed.KeyID, len(installed.Files), noticeCount)
 	}
 }
 
@@ -2470,7 +2907,7 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 		SeedLineagePath:         baseInfo.SeedLineagePath,
 		CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
 	}
-	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), map[string]string{})
+	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{})
 	if err != nil {
 		t.Fatalf("prepareNativeFilesystem failed: %v", err)
 	}
@@ -3404,6 +3841,93 @@ func TestTrialChildExitBeforeDurableCommitKeepsTrialHoldAndRollsBack(t *testing.
 	finalSt, exists, err := store.ReadSlotStateIfExists()
 	if err != nil || !exists || finalSt.State != SlotStateRolledBack || finalSt.LastFailureCode != FailureCodeManagerStartupFailed {
 		t.Fatalf("expected rolled_back with manager_startup_failed, got exists=%t err=%v state=%+v", exists, err, finalSt)
+	}
+}
+
+func TestTrialEmbeddedReadinessLossBeforeDurableCommitRollsBack(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := newTestNativeSlotStore(fx)
+
+	slotArchive, slotSHA := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{})
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(slotArchive), "v2.0.0-beta.2", slotSHA, int64(len(slotArchive)), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	snapDir := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-commit-cpa-loss", []byte("clean-pre-loss-db"), []byte("clean-pre-loss-key"))
+	dbPath := filepath.Join(fx.DataDir, "manager.db")
+	keyPath := filepath.Join(fx.DataDir, "secret.bin")
+	if err := os.WriteFile(dbPath, []byte("dirty-pre-loss-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("dirty-pre-loss-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const wantAttempt = "attempt-0011223344556688"
+	if err := store.WriteSlotState(SlotState{
+		SchemaVersion:            1,
+		State:                    SlotStateTrial,
+		ActiveSlot:               "v2.0.0-beta.2",
+		PreviousSlot:             "",
+		BaseVersionAtSwitch:      "v2.0.0-beta.1",
+		TrialID:                  "trial-cpa-loss-pre-commit",
+		TrialBootCount:           1,
+		ActiveAttemptID:          wantAttempt,
+		LastAttemptID:            wantAttempt,
+		SnapshotDir:              snapDir,
+		SchemaGeneration:         2,
+		PreviousSchemaGeneration: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readinessFile := filepath.Join(t.TempDir(), "trial-readiness.json")
+	if err := os.WriteFile(readinessFile, []byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	holdLogFile := filepath.Join(t.TempDir(), "mgr-cpa-loss-hold.log")
+	logs := &lockedBufferWriter{buf: &bytes.Buffer{}}
+	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", holdLogFile, logs)
+	cfg.ManagerSpec.Env = append(cfg.ManagerSpec.Env, "CPAMP_TEST_TRIAL_READINESS_FILE="+readinessFile)
+
+	cfg.beforeTrialCommit = func() {
+		// Simulate CPA entering manual_intervention immediately before durable
+		// slot commit while supervisor, manager, and ingress stay alive.
+		if err := os.WriteFile(readinessFile, []byte(`{"required":true,"ready":false,"failed":true,"reason":"manual_intervention"}`), 0o600); err != nil {
+			t.Errorf("update readinessFile: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	transition, err := RunSupervisorWithSlotTransition(ctx, cfg)
+	if err != nil {
+		t.Fatalf("RunSupervisorWithSlotTransition() unexpected error: %v\nlogs:\n%s", err, logs.String())
+	}
+	if transition == nil || strings.TrimSpace(transition.Path) == "" {
+		t.Fatalf("expected non-nil rollback ExecTransition, got %+v\nlogs:\n%s", transition, logs.String())
+	}
+	holdLogRaw, err := os.ReadFile(holdLogFile)
+	if err != nil {
+		t.Fatalf("read manager hold log: %v", err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(holdLogRaw)), "\n") {
+		if !strings.HasSuffix(line, "hold=1") {
+			t.Fatalf("expected CPAMP_TRIAL_HOLD=1 retained before commit rollback, got %q", line)
+		}
+	}
+
+	gotDB, err := os.ReadFile(dbPath)
+	if err != nil || string(gotDB) != "clean-pre-loss-db" {
+		t.Fatalf("expected manager.db restored after pre-commit CPA loss, got %q err=%v", string(gotDB), err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil || string(gotKey) != "clean-pre-loss-key" {
+		t.Fatalf("expected secret.bin restored after pre-commit CPA loss, got %q err=%v", string(gotKey), err)
+	}
+	finalSt, exists, err := store.ReadSlotStateIfExists()
+	if err != nil || !exists || finalSt.State != SlotStateRolledBack || finalSt.LastFailureCode != FailureCodeEmbeddedRuntimeFailed {
+		t.Fatalf("expected rolled_back with %s, got exists=%t err=%v state=%+v", FailureCodeEmbeddedRuntimeFailed, exists, err, finalSt)
 	}
 }
 

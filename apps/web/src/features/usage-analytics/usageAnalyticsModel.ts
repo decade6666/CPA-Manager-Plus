@@ -3,6 +3,7 @@ import type {
   MonitoringAnalyticsApiKeyStatRow,
   MonitoringAnalyticsApiKeyTimelinePoint,
   MonitoringAnalyticsChannelShareRow,
+  MonitoringAnalyticsCoverage,
   MonitoringAnalyticsCredentialStatRow,
   MonitoringAnalyticsCredentialTimelinePoint,
   MonitoringAnalyticsEventRow,
@@ -12,6 +13,7 @@ import type {
   MonitoringAnalyticsInclude,
   MonitoringAnalyticsModelStat,
   MonitoringAnalyticsResponse,
+  MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsSummary,
   MonitoringAnalyticsSummaryComparison,
   MonitoringAnalyticsTimelinePoint,
@@ -22,6 +24,12 @@ import {
   type ApiKeyDisplayInfo,
 } from '@/features/monitoring/model/apiKeys';
 import { readString } from '@/features/monitoring/model/base';
+import {
+  DEFAULT_VISIBLE_TIME_RANGE,
+  VISIBLE_TIME_RANGES,
+  getUsageVisibleRangeBounds,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
 import { buildMonitoringSourceDisplay } from '@/features/monitoring/model/sourceDisplay';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import type { CredentialInfo } from '@/types/sourceInfo';
@@ -30,10 +38,12 @@ import { lightDataPalette } from '@/utils/dataPalette';
 import {
   calculateCacheHitRate,
   calculateCacheHitRateFromTotals,
+  formatCostMetricValue,
   formatCompactNumber,
   formatUsd,
   getCacheHitTotals,
   normalizeAnalyticsModel,
+  UNAVAILABLE_COST_DISPLAY,
 } from '@/utils/usage';
 
 const CODEX_ACCOUNT_ID_SNAPSHOT_PREFIX = 'codex-account-id:v1:';
@@ -56,7 +66,7 @@ export type UsageAnalyticsTab =
   | 'apiKeys'
   | 'credentials'
   | 'heatmap';
-export type UsageAnalyticsTimeRange = '24h' | 'today' | 'yesterday' | '7d' | '30d' | 'custom';
+export type UsageAnalyticsTimeRange = UsageVisibleTimeRange;
 export type UsageAnalyticsGranularity = 'auto' | 'hour' | 'day';
 export type UsageAnalyticsResolvedGranularity = 'hour' | 'day';
 export type UsageAnalyticsStatus = 'all' | 'success' | 'failed';
@@ -216,6 +226,7 @@ export type UsageRankRow = {
 export type UsageProviderRow = {
   id: string;
   label: string;
+  filterProvider?: string;
   requestCount: number;
   successCount: number;
   failureCount: number;
@@ -483,7 +494,7 @@ export type UsageAnomalyAnalysis = {
 };
 
 export const USAGE_ANALYTICS_DEFAULT_FILTERS: UsageAnalyticsFiltersState = {
-  timeRange: '24h',
+  timeRange: DEFAULT_VISIBLE_TIME_RANGE,
   customRange: null,
   granularity: 'auto',
   model: 'all',
@@ -506,14 +517,7 @@ export const USAGE_ANALYTICS_TABS: UsageAnalyticsTab[] = [
   'heatmap',
 ];
 
-export const USAGE_TIME_RANGES: UsageAnalyticsTimeRange[] = [
-  '24h',
-  'today',
-  'yesterday',
-  '7d',
-  '30d',
-  'custom',
-];
+export const USAGE_TIME_RANGES: UsageAnalyticsTimeRange[] = [...VISIBLE_TIME_RANGES];
 
 export const USAGE_METRICS: UsageMetricDefinition[] = [
   {
@@ -697,21 +701,8 @@ export const getUsageRangeBounds = (
     return { fromMs: range.startMs, toMs: range.endMs };
   }
 
-  switch (filters.timeRange) {
-    case '24h':
-      return { fromMs: nowMs - DAY_MS, toMs: nowMs };
-    case 'today':
-      return { fromMs: localDayStartMs(nowMs), toMs: nowMs };
-    case 'yesterday': {
-      const todayStart = localDayStartMs(nowMs);
-      return { fromMs: todayStart - DAY_MS, toMs: todayStart };
-    }
-    case '30d':
-      return { fromMs: nowMs - 30 * DAY_MS, toMs: nowMs };
-    case '7d':
-    default:
-      return { fromMs: nowMs - 7 * DAY_MS, toMs: nowMs };
-  }
+  const { startMs, endMs } = getUsageVisibleRangeBounds(filters.timeRange, nowMs);
+  return { fromMs: startMs, toMs: endMs };
 };
 
 // Rolling ranges change their exact timestamps on refresh, but the visible query
@@ -724,6 +715,8 @@ export const getUsagePresentationRangeScopeKey = (
   switch (filters.timeRange) {
     case 'today':
     case 'yesterday':
+    case 'this_week':
+    case 'this_month':
       return `${filters.timeRange}:${bounds?.fromMs ?? 'unavailable'}`;
     case 'custom':
       return `custom:${bounds?.fromMs ?? 'unavailable'}:${bounds?.toMs ?? 'unavailable'}`;
@@ -740,15 +733,10 @@ export const resolveUsageGranularity = (
     return filters.granularity;
   }
 
-  if (filters.timeRange === '30d') return 'day';
-  if (
-    filters.timeRange === '24h' ||
-    filters.timeRange === 'today' ||
-    filters.timeRange === 'yesterday' ||
-    filters.timeRange === '7d'
-  ) {
+  if (filters.timeRange === 'today' || filters.timeRange === 'yesterday' || filters.timeRange === 'this_week') {
     return 'hour';
   }
+  if (filters.timeRange === 'this_month') return 'day';
 
   const bounds = getUsageRangeBounds(filters, nowMs);
   if (!bounds) return 'hour';
@@ -833,6 +821,7 @@ export const buildUsageAnalyticsInclude = (
         timeline: true,
         model_stats: true,
         channel_share: true,
+        provider_stats: true,
         api_key_stats: true,
         anomaly_points: true,
       });
@@ -1204,16 +1193,8 @@ const normalizeIntlTimeZone = (timeZone: string | null | undefined) => {
 const partValue = (parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPartTypes) =>
   parts.find((part) => part.type === type)?.value ?? '';
 
-const getHeatmapZonedHour = (timestampMs: number, timeZone: string) => {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-    month: '2-digit',
-    timeZone,
-    weekday: 'short',
-    year: 'numeric',
-  }).formatToParts(new Date(timestampMs));
+const getHeatmapZonedHour = (timestampMs: number, zonedHourFormatter: Intl.DateTimeFormat) => {
+  const parts = zonedHourFormatter.formatToParts(new Date(timestampMs));
   const weekday = WEEKDAY_INDEX_BY_SHORT_NAME[partValue(parts, 'weekday')];
   const hour = Number(partValue(parts, 'hour'));
   const year = partValue(parts, 'year');
@@ -1237,23 +1218,6 @@ const getHeatmapZonedHour = (timestampMs: number, timeZone: string) => {
   };
 };
 
-const formatHeatmapContextDateTime = (timestampMs: number, locale: string, timeZone: string) =>
-  new Intl.DateTimeFormat(locale || undefined, {
-    day: '2-digit',
-    hour: '2-digit',
-    hour12: false,
-    minute: '2-digit',
-    month: '2-digit',
-    timeZone,
-  }).format(new Date(timestampMs));
-
-const formatHeatmapSampleDateLabel = (timestampMs: number, locale: string, timeZone: string) =>
-  new Intl.DateTimeFormat(locale || undefined, {
-    day: '2-digit',
-    month: '2-digit',
-    timeZone,
-  }).format(new Date(timestampMs));
-
 export const buildUsageHeatmapRangeContext = (
   bounds: { fromMs?: number; toMs?: number } | null | undefined,
   locale: string,
@@ -1274,6 +1238,29 @@ export const buildUsageHeatmapRangeContext = (
   }
 
   const safeTimeZone = normalizeIntlTimeZone(timeZone);
+  const effectiveLocale = locale || undefined;
+  const zonedHourFormatter = new Intl.DateTimeFormat('en-US', {
+    day: '2-digit',
+    hour: '2-digit',
+    hourCycle: 'h23',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+    weekday: 'short',
+    year: 'numeric',
+  });
+  const sampleDateFormatter = new Intl.DateTimeFormat(effectiveLocale, {
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+  });
+  const contextDateTimeFormatter = new Intl.DateTimeFormat(effectiveLocale, {
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+    minute: '2-digit',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+  });
   const cellSamples: Record<string, UsageHeatmapCellSample> = {};
   const dateOptionsByKey = new Map<string, UsageHeatmapDateOption>();
   const dateKeys = new Set<string>();
@@ -1282,16 +1269,16 @@ export const buildUsageHeatmapRangeContext = (
 
   for (let timestampMs = startMs; timestampMs < toMs; timestampMs += HOUR_MS) {
     if (timestampMs + HOUR_MS <= fromMs) continue;
-    const zonedHour = getHeatmapZonedHour(timestampMs, safeTimeZone);
+    const zonedHour = getHeatmapZonedHour(timestampMs, zonedHourFormatter);
     if (!zonedHour) continue;
 
     sampleWindowCount += 1;
     dateKeys.add(zonedHour.dateKey);
 
+    const dateLabel = sampleDateFormatter.format(new Date(timestampMs));
     const clippedFromMs = Math.max(timestampMs, fromMs);
     const clippedToMs = Math.min(timestampMs + HOUR_MS, toMs);
     if (clippedFromMs < clippedToMs) {
-      const dateLabel = formatHeatmapSampleDateLabel(timestampMs, locale, safeTimeZone);
       const dateOption = dateOptionsByKey.get(zonedHour.dateKey);
       if (dateOption) {
         dateOption.fromMs = Math.min(dateOption.fromMs, clippedFromMs);
@@ -1322,7 +1309,6 @@ export const buildUsageHeatmapRangeContext = (
       sample.dateKeys.push(zonedHour.dateKey);
     }
 
-    const dateLabel = formatHeatmapSampleDateLabel(timestampMs, locale, safeTimeZone);
     if (
       sample.dateLabels.length < USAGE_HEATMAP_SAMPLE_PREVIEW_LIMIT &&
       !sample.dateLabels.includes(dateLabel)
@@ -1336,8 +1322,8 @@ export const buildUsageHeatmapRangeContext = (
     sample.overflowCount = Math.max(0, sample.sampleCount - sample.dateLabels.length);
   });
 
-  const fromLabel = formatHeatmapContextDateTime(fromMs, locale, safeTimeZone);
-  const toLabel = formatHeatmapContextDateTime(toMs, locale, safeTimeZone);
+  const fromLabel = contextDateTimeFormatter.format(new Date(fromMs));
+  const toLabel = contextDateTimeFormatter.format(new Date(toMs));
   return {
     cellSamples,
     dateOptions: Array.from(dateOptionsByKey.values()).sort(
@@ -1365,6 +1351,31 @@ export const buildUsageHeatmapCellDateOptions = (
 const normalizeProviderLabel = (value: string | undefined) => {
   const normalized = String(value ?? '').trim();
   return normalized || 'Unknown';
+};
+
+const EMPTY_PROVIDER_ROW_ID = 'provider:';
+
+type ProviderIdentity = {
+  id: string;
+  label: string;
+  filterProvider?: string;
+};
+
+const resolveProviderIdentity = (value: string | undefined): ProviderIdentity => {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) {
+    return {
+      id: EMPTY_PROVIDER_ROW_ID,
+      label: 'Unknown',
+      filterProvider: undefined,
+    };
+  }
+  const canonical = trimmed.toLowerCase();
+  return {
+    id: `provider:${canonical}`,
+    label: trimmed,
+    filterProvider: canonical,
+  };
 };
 
 const normalizeMatrixLabel = (value: string | undefined, fallback = '-') => {
@@ -1560,6 +1571,7 @@ const buildModelSpendRows = (
   rows:
     | NonNullable<MonitoringAnalyticsApiKeyStatRow['models']>
     | NonNullable<MonitoringAnalyticsCredentialStatRow['models']>
+    | NonNullable<MonitoringAnalyticsProviderStatRow['models']>
     | undefined
 ): UsageRankRow[] =>
   (rows ?? []).map((row) => ({
@@ -1569,7 +1581,10 @@ const buildModelSpendRows = (
     requestCount: toNumber(row.calls),
     successCount: toNumber(row.success_calls),
     failureCount: toNumber(row.failure_calls),
-    successRate: toNumber(row.success_rate),
+    successRate:
+      row.success_rate !== undefined
+        ? toNumber(row.success_rate)
+        : safeShare(toNumber(row.success_calls), toNumber(row.calls)),
     totalTokens: toNumber(row.total_tokens),
     inputTokens: toNumber(row.input_tokens),
     outputTokens: toNumber(row.output_tokens),
@@ -1735,159 +1750,153 @@ export const buildCredentialRows = (
     );
 };
 
+const mergeProviderModelRow = (modelMap: Map<string, UsageRankRow>, model: UsageRankRow) => {
+  const key = model.model || model.label || '-';
+  const existing = modelMap.get(key);
+  if (!existing) {
+    modelMap.set(key, { ...model, id: key, label: key, model: key });
+    return;
+  }
+  const existingCacheTotals = getRowCacheHitTotals(existing);
+  const modelCacheTotals = getRowCacheHitTotals(model);
+  existing.requestCount += model.requestCount;
+  existing.successCount += model.successCount;
+  existing.failureCount += model.failureCount;
+  existing.successRate = safeShare(existing.successCount, existing.requestCount);
+  existing.totalTokens += model.totalTokens;
+  existing.inputTokens += model.inputTokens;
+  existing.outputTokens += model.outputTokens;
+  existing.cachedTokens += model.cachedTokens;
+  existing.cacheReadTokens += model.cacheReadTokens;
+  existing.cacheCreationTokens += model.cacheCreationTokens;
+  existing.cacheHitTokens = existingCacheTotals.hitTokens + modelCacheTotals.hitTokens;
+  existing.cacheHitInputTokens = existingCacheTotals.inputTokens + modelCacheTotals.inputTokens;
+  existing.cacheHitRate = calculateCacheHitRateFromTotals(
+    existing.cacheHitTokens,
+    existing.cacheHitInputTokens
+  );
+  existing.estimatedCost += model.estimatedCost;
+  existing.lastSeenMs = Math.max(existing.lastSeenMs ?? 0, model.lastSeenMs ?? 0);
+};
+
 const buildProviderModelsFromEntities = (
   rows: UsageRankRow[]
 ): Map<string, Map<string, UsageRankRow>> => {
   const providerModels = new Map<string, Map<string, UsageRankRow>>();
   rows.forEach((row) => {
-    const provider = normalizeProviderLabel(row.provider);
+    const { id: providerId } = resolveProviderIdentity(row.provider);
     const models = row.models && row.models.length > 0 ? row.models : [];
     if (models.length === 0) return;
-    let modelMap = providerModels.get(provider);
+    let modelMap = providerModels.get(providerId);
     if (!modelMap) {
       modelMap = new Map<string, UsageRankRow>();
-      providerModels.set(provider, modelMap);
+      providerModels.set(providerId, modelMap);
     }
-    models.forEach((model) => {
-      const key = model.model || model.label || '-';
-      const existing = modelMap.get(key);
-      if (!existing) {
-        modelMap.set(key, { ...model, id: key, label: key, model: key });
-        return;
-      }
-      const existingCacheTotals = getRowCacheHitTotals(existing);
-      const modelCacheTotals = getRowCacheHitTotals(model);
-      existing.requestCount += model.requestCount;
-      existing.successCount += model.successCount;
-      existing.failureCount += model.failureCount;
-      existing.successRate = safeShare(existing.successCount, existing.requestCount);
-      existing.totalTokens += model.totalTokens;
-      existing.inputTokens += model.inputTokens;
-      existing.outputTokens += model.outputTokens;
-      existing.cachedTokens += model.cachedTokens;
-      existing.cacheReadTokens += model.cacheReadTokens;
-      existing.cacheCreationTokens += model.cacheCreationTokens;
-      existing.cacheHitTokens = existingCacheTotals.hitTokens + modelCacheTotals.hitTokens;
-      existing.cacheHitInputTokens = existingCacheTotals.inputTokens + modelCacheTotals.inputTokens;
-      existing.cacheHitRate = calculateCacheHitRateFromTotals(
-        existing.cacheHitTokens,
-        existing.cacheHitInputTokens
-      );
-      existing.estimatedCost += model.estimatedCost;
-      existing.lastSeenMs = Math.max(existing.lastSeenMs ?? 0, model.lastSeenMs ?? 0);
-    });
+    models.forEach((model) => mergeProviderModelRow(modelMap, model));
   });
   return providerModels;
 };
 
-export const buildProviderRows = (
-  rows: MonitoringAnalyticsChannelShareRow[] = [],
-  apiKeyRows: UsageRankRow[] = [],
-  credentialRows: UsageRankRow[] = [],
+type LatencyAccumulator = {
+  weightedSum: number;
+  weightedWeight: number;
+  unweightedSum: number;
+  unweightedCount: number;
+};
+
+const createLatencyAccumulator = (): LatencyAccumulator => ({
+  weightedSum: 0,
+  weightedWeight: 0,
+  unweightedSum: 0,
+  unweightedCount: 0,
+});
+
+const addLatencySample = (
+  acc: LatencyAccumulator,
+  averageLatencyMs: number | null | undefined,
+  requestCount: number
+) => {
+  if (
+    averageLatencyMs === null ||
+    averageLatencyMs === undefined ||
+    !Number.isFinite(averageLatencyMs)
+  ) {
+    return;
+  }
+  if (requestCount > 0) {
+    acc.weightedSum += averageLatencyMs * requestCount;
+    acc.weightedWeight += requestCount;
+    return;
+  }
+  acc.unweightedSum += averageLatencyMs;
+  acc.unweightedCount += 1;
+};
+
+const resolveAverageLatency = (acc: LatencyAccumulator): number | null => {
+  if (acc.weightedWeight > 0) {
+    return acc.weightedSum / acc.weightedWeight;
+  }
+  if (acc.unweightedCount > 0) {
+    return acc.unweightedSum / acc.unweightedCount;
+  }
+  return null;
+};
+
+const createEmptyProviderRow = (identity: ProviderIdentity): UsageProviderRow => ({
+  id: identity.id,
+  label: identity.label,
+  ...(identity.filterProvider ? { filterProvider: identity.filterProvider } : {}),
+  requestCount: 0,
+  successCount: 0,
+  failureCount: 0,
+  successRate: 0,
+  cacheRate: 0,
+  totalTokens: 0,
+  estimatedCost: 0,
+  averageLatencyMs: null,
+  requestShare: 0,
+  costShare: 0,
+  tokenShare: 0,
+  share: 0,
+  models: [],
+});
+
+const finalizeProviderRows = (
+  entries: Array<{
+    row: UsageProviderRow;
+    models: UsageRankRow[];
+    cacheRate: number;
+    averageLatencyMs: number | null;
+  }>,
   summary?: UsageSummaryMetrics
 ): UsageProviderRow[] => {
-  const providerModels = buildProviderModelsFromEntities(
-    apiKeyRows.some((row) => row.models?.length) ? apiKeyRows : credentialRows
-  );
-  const grouped = new Map<string, UsageProviderRow>();
-  const fallbackRows = new Map<string, UsageRankRow[]>();
-  rows.forEach((row) => {
-    const label = normalizeProviderLabel(row.auth_provider_snapshot);
-    const current =
-      grouped.get(label) ??
-      ({
-        id: label,
-        label,
-        requestCount: 0,
-        successCount: 0,
-        failureCount: 0,
-        successRate: 0,
-        cacheRate: 0,
-        totalTokens: 0,
-        estimatedCost: 0,
-        averageLatencyMs: null,
-        requestShare: 0,
-        costShare: 0,
-        tokenShare: 0,
-        share: 0,
-        models: [],
-      } satisfies UsageProviderRow);
-    const requestCount = toNumber(row.calls);
-    current.requestCount += requestCount;
-    current.successCount += toNumber(row.success);
-    current.failureCount += toNumber(row.failure);
-    current.totalTokens += toNumber(row.tokens);
-    current.estimatedCost += rowTotalCost(row);
-    if (row.average_latency_ms !== null && row.average_latency_ms !== undefined) {
-      current.averageLatencyMs =
-        current.averageLatencyMs === null
-          ? row.average_latency_ms
-          : (current.averageLatencyMs + row.average_latency_ms) / 2;
-    }
-    grouped.set(label, current);
-  });
-
-  if (grouped.size === 0) {
-    [...apiKeyRows, ...credentialRows].forEach((row) => {
-      const label = normalizeProviderLabel(row.provider);
-      const current =
-        grouped.get(label) ??
-        ({
-          id: label,
-          label,
-          requestCount: 0,
-          successCount: 0,
-          failureCount: 0,
-          successRate: 0,
-          cacheRate: 0,
-          totalTokens: 0,
-          estimatedCost: 0,
-          averageLatencyMs: null,
-          requestShare: 0,
-          costShare: 0,
-          tokenShare: 0,
-          share: 0,
-          models: [],
-        } satisfies UsageProviderRow);
-      current.requestCount += row.requestCount;
-      current.successCount += row.successCount;
-      current.failureCount += row.failureCount;
-      current.totalTokens += row.totalTokens;
-      current.estimatedCost += row.estimatedCost;
-      fallbackRows.set(label, [...(fallbackRows.get(label) ?? []), row]);
-      grouped.set(label, current);
-    });
-  }
-
   const totalRequests =
-    summary?.requestCount ?? [...grouped.values()].reduce((sum, row) => sum + row.requestCount, 0);
+    summary?.requestCount ?? entries.reduce((sum, entry) => sum + entry.row.requestCount, 0);
   const totalCost =
-    summary?.estimatedCost ??
-    [...grouped.values()].reduce((sum, row) => sum + row.estimatedCost, 0);
+    summary?.estimatedCost ?? entries.reduce((sum, entry) => sum + entry.row.estimatedCost, 0);
   const totalTokens =
-    summary?.totalTokens ?? [...grouped.values()].reduce((sum, row) => sum + row.totalTokens, 0);
-  return [...grouped.values()]
-    .map((row) => {
-      const models = [...(providerModels.get(row.label)?.values() ?? [])].sort(
+    summary?.totalTokens ?? entries.reduce((sum, entry) => sum + entry.row.totalTokens, 0);
+
+  return entries
+    .map(({ row, models, cacheRate, averageLatencyMs }) => {
+      const sortedModels = [...models].sort(
         (left, right) =>
           right.estimatedCost - left.estimatedCost ||
           right.requestCount - left.requestCount ||
           left.label.localeCompare(right.label)
       );
-      const modelTotal = models.reduce((sum, model) => sum + model.totalTokens, 0);
+      const modelTotal = sortedModels.reduce((sum, model) => sum + model.totalTokens, 0);
       const requestShare = safeShare(row.requestCount, totalRequests);
       return {
         ...row,
         successRate: safeShare(row.successCount, row.requestCount),
-        cacheRate:
-          models.length > 0
-            ? computeRowsCacheHitRate(models)
-            : computeRowsCacheHitRate(fallbackRows.get(row.label) ?? []),
+        cacheRate,
+        averageLatencyMs,
         requestShare,
         costShare: safeShare(row.estimatedCost, totalCost),
         tokenShare: safeShare(row.totalTokens, totalTokens),
         share: requestShare,
-        models: models.map((model) => ({
+        models: sortedModels.map((model) => ({
           ...model,
           share: safeShare(model.totalTokens, modelTotal),
         })),
@@ -1897,25 +1906,227 @@ export const buildProviderRows = (
       (left, right) =>
         right.requestCount - left.requestCount ||
         right.estimatedCost - left.estimatedCost ||
-        left.label.localeCompare(right.label)
+        left.label.localeCompare(right.label) ||
+        left.id.localeCompare(right.id)
     );
 };
 
-const buildMatrixCellsFromEntityRows = (
-  rows: UsageRankRow[],
-  getRowLabel: (row: UsageRankRow) => string,
-  metric: UsageMatrixMetricKey
+export const buildProviderRows = (
+  rows: MonitoringAnalyticsChannelShareRow[] = [],
+  _apiKeyRows: UsageRankRow[] = [],
+  credentialRows: UsageRankRow[] = [],
+  summary?: UsageSummaryMetrics,
+  providerStats: MonitoringAnalyticsProviderStatRow[] = []
+): UsageProviderRow[] => {
+  if (providerStats.length > 0) {
+    const grouped = new Map<
+      string,
+      {
+        row: UsageProviderRow;
+        modelMap: Map<string, UsageRankRow>;
+        latency: LatencyAccumulator;
+        cacheHitTokens: number;
+        cacheHitInputTokens: number;
+        hasCacheTokenTotals: boolean;
+        fallbackRateWeightedSum: number;
+        fallbackRateWeight: number;
+      }
+    >();
+
+    providerStats.forEach((stat) => {
+      const identity = resolveProviderIdentity(stat.provider);
+      let acc = grouped.get(identity.id);
+      if (!acc) {
+        acc = {
+          row: createEmptyProviderRow(identity),
+          modelMap: new Map<string, UsageRankRow>(),
+          latency: createLatencyAccumulator(),
+          cacheHitTokens: 0,
+          cacheHitInputTokens: 0,
+          hasCacheTokenTotals: false,
+          fallbackRateWeightedSum: 0,
+          fallbackRateWeight: 0,
+        };
+        grouped.set(identity.id, acc);
+      } else if (
+        identity.filterProvider &&
+        acc.row.label !== identity.filterProvider &&
+        identity.label === identity.filterProvider
+      ) {
+        acc.row.label = identity.label;
+      }
+      const requestCount = toNumber(stat.calls);
+      acc.row.requestCount += requestCount;
+      acc.row.successCount += toNumber(stat.success_calls);
+      acc.row.failureCount += toNumber(stat.failure_calls);
+      acc.row.totalTokens += toNumber(stat.total_tokens);
+      acc.row.estimatedCost += rowTotalCost(stat);
+      const hasLatencySamples =
+        typeof stat.latency_samples === 'number' && Number.isFinite(stat.latency_samples);
+      if (!hasLatencySamples || stat.latency_samples! > 0) {
+        addLatencySample(
+          acc.latency,
+          stat.average_latency_ms,
+          hasLatencySamples ? stat.latency_samples! : requestCount
+        );
+      }
+      const hasExplicitCacheTotals =
+        typeof stat.cache_hit_tokens === 'number' &&
+        Number.isFinite(stat.cache_hit_tokens) &&
+        typeof stat.cache_hit_input_tokens === 'number' &&
+        Number.isFinite(stat.cache_hit_input_tokens);
+      if (hasExplicitCacheTotals) {
+        acc.cacheHitTokens += stat.cache_hit_tokens ?? 0;
+        acc.cacheHitInputTokens += stat.cache_hit_input_tokens ?? 0;
+        acc.hasCacheTokenTotals = true;
+      } else {
+        const cacheTotals = getCacheHitTotals({
+          inputTokens: stat.input_tokens,
+          cachedTokens: stat.cached_tokens,
+          cacheReadTokens: stat.cache_read_tokens,
+          cacheCreationTokens: stat.cache_creation_tokens,
+        });
+        acc.cacheHitTokens += cacheTotals.hitTokens;
+        acc.cacheHitInputTokens += cacheTotals.inputTokens;
+        if (cacheTotals.inputTokens > 0) {
+          acc.hasCacheTokenTotals = true;
+        }
+      }
+      if (typeof stat.cache_hit_rate === 'number' && Number.isFinite(stat.cache_hit_rate)) {
+        const weight = requestCount > 0 ? requestCount : 1;
+        acc.fallbackRateWeightedSum += stat.cache_hit_rate * weight;
+        acc.fallbackRateWeight += weight;
+      }
+
+      buildModelSpendRows(stat.models).forEach((model) =>
+        mergeProviderModelRow(acc.modelMap, model)
+      );
+    });
+
+    return finalizeProviderRows(
+      [...grouped.values()].map((acc) => {
+        const models = [...acc.modelMap.values()];
+        const cacheRate =
+          models.length > 0
+            ? computeRowsCacheHitRate(models)
+            : acc.hasCacheTokenTotals || acc.cacheHitInputTokens > 0
+              ? calculateCacheHitRateFromTotals(acc.cacheHitTokens, acc.cacheHitInputTokens)
+              : acc.fallbackRateWeight > 0
+                ? acc.fallbackRateWeightedSum / acc.fallbackRateWeight
+                : 0;
+        return {
+          row: acc.row,
+          models,
+          cacheRate,
+          averageLatencyMs: resolveAverageLatency(acc.latency),
+        };
+      }),
+      summary
+    );
+  }
+
+  // Legacy backend fallback: only credentials belong to a single provider;
+  // API keys can route across multiple providers so their totals and models must never be attributed to a provider.
+  const providerModels = buildProviderModelsFromEntities(credentialRows);
+  const grouped = new Map<string, { row: UsageProviderRow; latency: LatencyAccumulator }>();
+  const fallbackRows = new Map<string, UsageRankRow[]>();
+  rows.forEach((row) => {
+    const identity = resolveProviderIdentity(row.auth_provider_snapshot);
+    let acc = grouped.get(identity.id);
+    if (!acc) {
+      acc = {
+        row: createEmptyProviderRow(identity),
+        latency: createLatencyAccumulator(),
+      };
+      grouped.set(identity.id, acc);
+    } else if (
+      identity.filterProvider &&
+      acc.row.label !== identity.filterProvider &&
+      identity.label === identity.filterProvider
+    ) {
+      acc.row.label = identity.label;
+    }
+    const requestCount = toNumber(row.calls);
+    acc.row.requestCount += requestCount;
+    acc.row.successCount += toNumber(row.success);
+    acc.row.failureCount += toNumber(row.failure);
+    acc.row.totalTokens += toNumber(row.tokens);
+    acc.row.estimatedCost += rowTotalCost(row);
+    addLatencySample(acc.latency, row.average_latency_ms, requestCount);
+  });
+
+  if (grouped.size === 0) {
+    credentialRows.forEach((row) => {
+      const identity = resolveProviderIdentity(row.provider);
+      let acc = grouped.get(identity.id);
+      if (!acc) {
+        acc = {
+          row: createEmptyProviderRow(identity),
+          latency: createLatencyAccumulator(),
+        };
+        grouped.set(identity.id, acc);
+      } else if (
+        identity.filterProvider &&
+        acc.row.label !== identity.filterProvider &&
+        identity.label === identity.filterProvider
+      ) {
+        acc.row.label = identity.label;
+      }
+      acc.row.requestCount += row.requestCount;
+      acc.row.successCount += row.successCount;
+      acc.row.failureCount += row.failureCount;
+      acc.row.totalTokens += row.totalTokens;
+      acc.row.estimatedCost += row.estimatedCost;
+      addLatencySample(acc.latency, row.averageLatencyMs, row.requestCount);
+      fallbackRows.set(identity.id, [...(fallbackRows.get(identity.id) ?? []), row]);
+    });
+  }
+
+  return finalizeProviderRows(
+    [...grouped.values()].map(({ row, latency }) => {
+      const models = [...(providerModels.get(row.id)?.values() ?? [])];
+      return {
+        row,
+        models,
+        cacheRate:
+          models.length > 0
+            ? computeRowsCacheHitRate(models)
+            : computeRowsCacheHitRate(fallbackRows.get(row.id) ?? []),
+        averageLatencyMs: resolveAverageLatency(latency),
+      };
+    }),
+    summary
+  );
+};
+
+const buildMatrixCellsFromEntityRows = <T extends { models?: UsageRankRow[] }>(
+  rows: T[],
+  getRowLabel: (row: T) => string,
+  metric: UsageMatrixMetricKey,
+  getRowId: (row: T) => string = getRowLabel
 ): UsageMatrixCell[] => {
   const grouped = new Map<string, Omit<UsageMatrixCell, 'value' | 'share'>>();
+  const rowLabelsById = new Map<string, string>();
   rows.forEach((row) => {
+    const rowId = getRowId(row);
+    const candidateLabel = getRowLabel(row);
+    const existingLabel = rowLabelsById.get(rowId);
+    if (!existingLabel) {
+      rowLabelsById.set(rowId, candidateLabel);
+    } else if (
+      existingLabel !== candidateLabel &&
+      candidateLabel === candidateLabel.toLowerCase()
+    ) {
+      rowLabelsById.set(rowId, candidateLabel);
+    }
+    const rowLabel = rowLabelsById.get(rowId) ?? candidateLabel;
     (row.models ?? []).forEach((model) => {
-      const rowLabel = getRowLabel(row);
       const columnLabel = normalizeMatrixLabel(model.model || model.label);
-      const key = `${rowLabel}\n${columnLabel}`;
+      const key = `${rowId}\n${columnLabel}`;
       const current =
         grouped.get(key) ??
         ({
-          rowId: rowLabel,
+          rowId,
           rowLabel,
           columnId: columnLabel,
           columnLabel,
@@ -1926,6 +2137,7 @@ const buildMatrixCellsFromEntityRows = (
           estimatedCost: 0,
           failureRate: 0,
         } satisfies Omit<UsageMatrixCell, 'value' | 'share'>);
+      current.rowLabel = rowLabel;
       current.requestCount += model.requestCount;
       current.successCount += model.successCount;
       current.failureCount += model.failureCount;
@@ -1937,6 +2149,7 @@ const buildMatrixCellsFromEntityRows = (
   });
   return [...grouped.values()].map((cell) => ({
     ...cell,
+    rowLabel: rowLabelsById.get(cell.rowId) ?? cell.rowLabel,
     value: matrixMetricValue(cell, metric),
     share: 0,
   }));
@@ -1945,43 +2158,50 @@ const buildMatrixCellsFromEntityRows = (
 export const buildUsageMatrix = ({
   apiKeyRows,
   credentialRows,
+  providerRows = [],
   dimension,
   metric,
 }: {
   apiKeyRows: UsageRankRow[];
   credentialRows: UsageRankRow[];
+  providerRows?: UsageProviderRow[];
   dimension: UsageMatrixDimension;
   metric: UsageMatrixMetricKey;
 }): UsageMatrix => {
-  const providerModelRows = apiKeyRows.some((row) => row.models?.length)
-    ? apiKeyRows
-    : credentialRows;
-  const sourceRows =
-    dimension === 'authFileModel'
-      ? credentialRows
-      : dimension === 'providerModel'
-        ? providerModelRows
-        : apiKeyRows;
-  const cells = buildMatrixCellsFromEntityRows(
-    sourceRows,
-    (row) => {
-      if (dimension === 'apiKeyModel') {
-        return normalizeMatrixLabel(
-          resolveUsageApiKeyLabel(row.apiKeyHash || row.id, undefined, row.label)
+  const cells =
+    dimension === 'providerModel'
+      ? providerRows.some((row) => row.models && row.models.length > 0)
+        ? buildMatrixCellsFromEntityRows(
+            providerRows,
+            (row) => normalizeProviderLabel(row.label),
+            metric,
+            (row) => row.id
+          )
+        : buildMatrixCellsFromEntityRows(
+            credentialRows,
+            (row) => normalizeProviderLabel(row.provider),
+            metric,
+            (row) => resolveProviderIdentity(row.provider).id
+          )
+      : buildMatrixCellsFromEntityRows(
+          dimension === 'authFileModel' ? credentialRows : apiKeyRows,
+          (row) =>
+            dimension === 'authFileModel'
+              ? normalizeMatrixLabel(row.authFile || row.label)
+              : normalizeMatrixLabel(
+                  resolveUsageApiKeyLabel(row.apiKeyHash || row.id, undefined, row.label)
+                ),
+          metric
         );
-      }
-      if (dimension === 'authFileModel') return normalizeMatrixLabel(row.authFile || row.label);
-      return normalizeProviderLabel(row.provider);
-    },
-    metric
-  );
-  const orderedRows = Array.from(
+  const orderedRowEntries = Array.from(
     new Map(
       [...cells]
         .sort((left, right) => right.value - left.value)
-        .map((cell) => [cell.rowLabel, cell.rowLabel] as const)
+        .map((cell) => [cell.rowId, { rowId: cell.rowId, rowLabel: cell.rowLabel }] as const)
     ).values()
   ).slice(0, 8);
+  const orderedRowIds = new Set(orderedRowEntries.map((entry) => entry.rowId));
+  const orderedRows = orderedRowEntries.map((entry) => entry.rowLabel);
   const orderedColumns = Array.from(
     new Map(
       [...cells]
@@ -1989,8 +2209,9 @@ export const buildUsageMatrix = ({
         .map((cell) => [cell.columnLabel, cell.columnLabel] as const)
     ).values()
   ).slice(0, 8);
+  const orderedColumnSet = new Set(orderedColumns);
   const visible = cells.filter(
-    (cell) => orderedRows.includes(cell.rowLabel) && orderedColumns.includes(cell.columnLabel)
+    (cell) => orderedRowIds.has(cell.rowId) && orderedColumnSet.has(cell.columnLabel)
   );
   const totalValue = visible.reduce((sum, cell) => sum + cell.value, 0);
   const maxValue = Math.max(1, ...visible.map((cell) => cell.value));
@@ -2207,19 +2428,33 @@ export const buildModelKeyDistribution = (
   }));
 };
 
-export const buildKeyAnomalies = (rows: UsageRankRow[]): UsageKeyAnomalyRow[] =>
-  rows
-    .filter((row) => row.failureCount > 0 || row.share >= 0.2 || row.successRate < 0.96)
+export const buildKeyAnomalies = (
+  rows: UsageRankRow[],
+  options?: { pricingUnavailable?: boolean }
+): UsageKeyAnomalyRow[] => {
+  const pricingUnavailable = Boolean(options?.pricingUnavailable);
+  const severityScore = { high: 3, medium: 2, low: 1 };
+  return rows
+    .filter((row) =>
+      pricingUnavailable
+        ? row.failureCount > 0 || row.successRate < 0.96
+        : row.failureCount > 0 || row.share >= 0.2 || row.successRate < 0.96
+    )
     .map((row) => {
       const failureRate = safeShare(row.failureCount, row.requestCount);
-      const severity: UsageKeyAnomalyRow['severity'] =
-        failureRate >= 0.08 || row.share >= 0.32
+      const severity: UsageKeyAnomalyRow['severity'] = pricingUnavailable
+        ? failureRate >= 0.08
+          ? 'high'
+          : failureRate >= 0.03
+            ? 'medium'
+            : 'low'
+        : failureRate >= 0.08 || row.share >= 0.32
           ? 'high'
           : failureRate >= 0.03 || row.share >= 0.22
             ? 'medium'
             : 'low';
       const reasonKey =
-        row.share >= 0.3
+        !pricingUnavailable && row.share >= 0.3
           ? 'usage_analytics.anomaly_reason_cost_spike'
           : failureRate >= 0.03
             ? 'usage_analytics.anomaly_reason_error_rate'
@@ -2233,13 +2468,15 @@ export const buildKeyAnomalies = (rows: UsageRankRow[]): UsageKeyAnomalyRow[] =>
         row,
       };
     })
-    .sort((left, right) => {
-      const severityScore = { high: 3, medium: 2, low: 1 };
-      return (
+    .sort(
+      (left, right) =>
         severityScore[right.severity] - severityScore[left.severity] ||
-        right.row.estimatedCost - left.row.estimatedCost
-      );
-    });
+        (pricingUnavailable
+          ? right.row.failureCount - left.row.failureCount ||
+            right.row.totalTokens - left.row.totalTokens
+          : right.row.estimatedCost - left.row.estimatedCost)
+    );
+};
 
 export const buildCredentialQuotaRows = (
   rows: UsageRankRow[],
@@ -2615,9 +2852,11 @@ export const adaptUsageAnalyticsData = (
     data?.channel_share ?? [],
     apiKeyRows,
     credentialRows,
-    summary
+    data?.summary ? summary : undefined,
+    data?.provider_stats ?? []
   );
   return {
+    coverage: data?.coverage,
     summary,
     summaryComparison: data?.summary_comparison,
     timeline,
@@ -2642,9 +2881,20 @@ const percentChange = (current: number, previous: number) => {
   return (current - previous) / previous;
 };
 
+export { formatCostMetricValue, UNAVAILABLE_COST_DISPLAY };
+
+export const isPricingUnavailableCoverage = (
+  coverage?: MonitoringAnalyticsCoverage | null
+): boolean => Boolean(coverage?.pricing_unavailable);
+
+export const isComparisonPricingUnavailableCoverage = (
+  coverage?: MonitoringAnalyticsCoverage | null
+): boolean => Boolean(coverage?.comparison_pricing_unavailable);
+
 export const buildUsageSummaryDelta = (
   summary: UsageSummaryMetrics,
-  comparison?: MonitoringAnalyticsSummaryComparison | null
+  comparison?: MonitoringAnalyticsSummaryComparison | null,
+  pricingUnavailable = false
 ): UsageSummaryDelta => {
   if (!comparison) {
     return { hasComparison: false, requestCount: 0, totalTokens: 0, estimatedCost: 0 };
@@ -2653,7 +2903,9 @@ export const buildUsageSummaryDelta = (
     hasComparison: true,
     requestCount: percentChange(summary.requestCount, toNumber(comparison.total_calls)),
     totalTokens: percentChange(summary.totalTokens, toNumber(comparison.total_tokens)),
-    estimatedCost: percentChange(summary.estimatedCost, toNumber(comparison.total_cost)),
+    estimatedCost: pricingUnavailable
+      ? 0
+      : percentChange(summary.estimatedCost, toNumber(comparison.total_cost)),
   };
 };
 

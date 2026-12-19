@@ -2,7 +2,7 @@ import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { JSX, ReactNode } from 'react';
 import type { ClaudeResetStatus } from '@/types';
-import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
+import { getClaudeResetsRemaining, listClaudeResetGrants } from '@/utils/quota/claudeReset';
 import { Button } from '@/components/ui/Button';
 import {
   DrawerEmptyBox,
@@ -30,8 +30,8 @@ import {
 import { useInterval } from '@/hooks/useInterval';
 import { formatCompactNumber, formatUsd } from '@/utils/usage';
 import { QuotaWindowCard } from '../QuotaWindowCard';
-import { PluginQuotaSummary } from '../PluginQuotaSummary';
 import styles from '@/features/accounts/AccountsPage.module.scss';
+import claudeResetStyles from '../ClaudeQuotaReset.module.scss';
 
 type MetricTone = 'blue' | 'green' | 'teal' | 'amber';
 
@@ -104,14 +104,105 @@ const MetricCell = ({ icon, tone, label, value, valueTitle }: MetricCellProps): 
   );
 };
 
+interface ClaudeResetGrantRowsProps {
+  status: ClaudeResetStatus;
+  count: number | null;
+  nowMs: number;
+  locale: string;
+}
+
+const ClaudeResetGrantRows = ({
+  status,
+  count,
+  nowMs,
+  locale,
+}: ClaudeResetGrantRowsProps): JSX.Element => {
+  const { t } = useTranslation();
+  const grants = listClaudeResetGrants(status, nowMs);
+  const cooldownUntilMs = status.cooldownUntil ? Date.parse(status.cooldownUntil) : null;
+  return (
+    <>
+      {!status.eligible || count === 0 ? (
+        <div className={styles.quotaResetAvailabilityNote} role="status">
+          {t(status.eligible ? 'claude_reset.empty' : 'claude_reset.ineligible')}
+        </div>
+      ) : null}
+      {cooldownUntilMs !== null && cooldownUntilMs > nowMs ? (
+        <div
+          className={styles.quotaResetAvailabilityNote}
+          role="status"
+          data-claude-reset-cooldown="true"
+        >
+          {t('claude_reset.cooldown_until', {
+            date: formatQuotaResetTimestamp(cooldownUntilMs, locale),
+          })}
+        </div>
+      ) : null}
+      {grants.length > 0 ? (
+        <div className={styles.quotaResetExpirySection}>
+          <span className={styles.quotaResetExpiryLabel}>
+            {t('codex_quota.reset_credits_expected_expiry_label')}
+          </span>
+          <div className={styles.quotaResetExpiryList}>
+            {grants.map((grant) => (
+              <div
+                key={grant.id}
+                className={styles.quotaResetExpiryItem}
+                data-claude-reset-grant={grant.id}
+              >
+                <span className={styles.quotaResetExpiryLabelGroup}>
+                  <span className={styles.quotaResetExpiryItemName}>{grant.label}</span>
+                  <span className={claudeResetStyles.grantCount}>
+                    {t('claude_reset.count', { left: grant.resetsLeft, total: grant.resetsTotal })}
+                  </span>
+                  {grant.paused ? (
+                    <span className={styles.quotaResetFefoTag} data-claude-reset-paused="true">
+                      {t('claude_reset.paused_badge')}
+                    </span>
+                  ) : null}
+                </span>
+                <strong data-quota-reset-credit-expiry={grant.id}>
+                  {grant.endsAtMs === null
+                    ? t('claude_reset.no_expiry')
+                    : `${t('codex_quota.reset_credit_expiry_remaining_days', {
+                        days: getQuotaResetRemainingDays(grant.endsAtMs, nowMs) ?? 0,
+                      })} · ${formatQuotaResetTimestamp(grant.endsAtMs, locale)}`}
+                </strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+};
+
 interface AccountQuotaTabProps {
   detailView: AccountDetailViewModel;
   windowUsageError: string;
   historyAvailable: boolean;
   historyRefreshing: boolean;
   onRefreshHistory: () => void;
-  onResetQuota: () => void;
+  onResetQuota: (preferredCreditId?: string) => void;
   resetQuotaDisabled: boolean;
+  hasPendingResetIntent?: boolean;
+  gatewayCooldown?: {
+    recoverAtMs?: number;
+  };
+  clearCooldown?: {
+    onClick: () => void;
+    loading: boolean;
+    disabled: boolean;
+    disabledReason?: string;
+  };
+  proxyCooldown?: {
+    recoverAtMs?: number;
+  };
+  clearProxyCooldown?: {
+    onClick: () => void;
+    loading: boolean;
+    disabled: boolean;
+  };
   claudeResetControl?: ReactNode;
   claudeResetStatus?: ClaudeResetStatus | null;
 }
@@ -124,22 +215,40 @@ export function AccountQuotaTab({
   onRefreshHistory,
   onResetQuota,
   resetQuotaDisabled,
+  hasPendingResetIntent,
+  gatewayCooldown,
+  clearCooldown,
+  proxyCooldown,
+  clearProxyCooldown,
   claudeResetControl,
   claudeResetStatus,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
   const allWindows = detailView.quota.windows;
-  const pluginSummaryItems = detailView.quota.pluginSummaryItems ?? [];
-  const standardWindows = allWindows.filter(
+  const activeWindows = allWindows.filter(
+    (window) => window.availability !== 'pending_absent' && window.availability !== 'inactive'
+  );
+  const unavailableWindows = allWindows.filter(
+    (window) => window.availability === 'pending_absent' || window.availability === 'inactive'
+  );
+  const standardWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'standard'
   );
-  const modelWindows = allWindows.filter(
+  const modelWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'model'
   );
-  const otherQuotaItems = allWindows.filter(
+  const otherQuotaItems = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'other'
   );
+  const rowScopeKey =
+    (detailView.identity as { rowKey?: string } | undefined)?.rowKey ??
+    detailView.selectionKey ??
+    '';
+  const [expandedUnavailableForRowKey, setExpandedUnavailableForRowKey] = useState<string | null>(
+    null
+  );
+  const unavailableExpanded = expandedUnavailableForRowKey === rowScopeKey;
 
   const formatNumber = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
   const formatTime = (value: number | null) =>
@@ -153,23 +262,24 @@ export function AccountQuotaTab({
         }).format(value)
       : '-';
 
+  const shouldShowCooldownSection = Boolean(
+    detailView.quota.cooldown || gatewayCooldown || clearCooldown
+  );
+  const shouldShowProxyCooldownSection = Boolean(proxyCooldown);
+  const isTruncatedResetCreditList =
+    detailView.quota.resetCreditsAvailableCount !== null &&
+    detailView.quota.resetCreditsAvailableCount > detailView.quota.resetCreditExpiries.length;
   const isClaude = detailView.identity.provider === 'claude';
   const [nowMs, setNowMs] = useState(() => Date.now());
   const resetCount = isClaude
     ? getClaudeResetsRemaining(claudeResetStatus, nowMs)
     : detailView.quota.resetCreditsAvailableCount;
-  const resetCreditExpiries: Array<{ id: string; expiresAtMs: number; label?: string }> = isClaude
-    ? (claudeResetStatus?.grants ?? [])
-        .filter((grant) => grant.resetsLeft > 0 && (!grant.startsAt || Date.parse(grant.startsAt) <= nowMs))
-        .map((grant) => ({ id: grant.id, label: grant.label || grant.id,
-          expiresAtMs: Date.parse(grant.endsAt ?? '') }))
-        .filter((grant) => Number.isFinite(grant.expiresAtMs) && grant.expiresAtMs > nowMs)
-        .sort((left, right) => left.expiresAtMs - right.expiresAtMs)
-    : detailView.quota.resetCreditExpiries;
-  const hasResetRecords = resetCount !== null || resetCreditExpiries.length > 0;
+  // Unknown Claude rights get no empty card; a stored recovery record still needs its action.
   const shouldShowResetRecords = isClaude
-    ? Boolean(claudeResetControl) || hasResetRecords
-    : detailView.identity.provider === 'codex' && hasResetRecords;
+    ? claudeResetStatus != null || Boolean(hasPendingResetIntent)
+    : resetCount !== null ||
+      detailView.quota.resetCreditExpiries.length > 0 ||
+      Boolean(hasPendingResetIntent);
   useInterval(() => setNowMs(Date.now()), shouldShowResetRecords ? 60_000 : null);
 
   return (
@@ -246,7 +356,7 @@ export function AccountQuotaTab({
         </DrawerNotice>
       ) : null}
 
-      {standardWindows.length > 0 || (allWindows.length === 0 && pluginSummaryItems.length === 0) ? (
+      {standardWindows.length > 0 || activeWindows.length === 0 ? (
         <DrawerSectionCard
           icon={<IconDatabaseZap size={15} />}
           title={t('accounts.detail_quota_standard_title', { defaultValue: '标准额度' })}
@@ -270,18 +380,6 @@ export function AccountQuotaTab({
           ) : (
             <DrawerEmptyBox>{t('accounts.detail_no_quota_windows')}</DrawerEmptyBox>
           )}
-        </DrawerSectionCard>
-      ) : null}
-
-      {pluginSummaryItems.length > 0 ? (
-        <DrawerSectionCard
-          icon={<IconChartLine size={15} />}
-          title={t('accounts.detail_plugin_quota_summary')}
-          headingLevel="h3"
-          hint={t('accounts.detail_plugin_quota_summary_desc')}
-          dataAttributes={{ 'data-quota-window-group': 'plugin-summary' }}
-        >
-          <PluginQuotaSummary items={pluginSummaryItems} variant="detail" locale={i18n.language} />
         </DrawerSectionCard>
       ) : null}
 
@@ -337,7 +435,9 @@ export function AccountQuotaTab({
           icon={<IconRefreshCw size={15} />}
           title={t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}
           headingLevel="h3"
-          hint={t(isClaude ? 'claude_reset.card_subtitle' : 'codex_quota.reset_credits_card_subtitle')}
+          hint={t(
+            isClaude ? 'claude_reset.card_subtitle' : 'codex_quota.reset_credits_card_subtitle'
+          )}
           metaActions={
             <div className={styles.quotaResetHeaderActions}>
               {resetCount !== null ? (
@@ -349,17 +449,21 @@ export function AccountQuotaTab({
                   </span>
                 </div>
               ) : null}
-              {isClaude ? claudeResetControl : <Button
-                variant="secondary"
-                size="xs"
-                className={styles.quotaResetAction}
-                data-quota-reset-action="true"
-                onClick={onResetQuota}
-                disabled={resetQuotaDisabled}
-              >
-                <IconRefreshCw size={13} />
-                {t('codex_quota.reset_action_button')}
-              </Button>}
+              {isClaude ? (
+                claudeResetControl
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className={styles.quotaResetAction}
+                  data-quota-reset-action="true"
+                  onClick={() => onResetQuota()}
+                  disabled={resetQuotaDisabled}
+                >
+                  <IconRefreshCw size={13} />
+                  {t('codex_quota.reset_action_button')}
+                </Button>
+              )}
             </div>
           }
           dataAttributes={{
@@ -370,44 +474,230 @@ export function AccountQuotaTab({
           }}
         >
           <div className={styles.quotaResetCard} data-quota-evidence-panel="reset">
-            {resetCount === 0 ? (
+            {isClaude && claudeResetStatus ? (
+              <ClaudeResetGrantRows
+                status={claudeResetStatus}
+                count={resetCount}
+                nowMs={nowMs}
+                locale={i18n.language}
+              />
+            ) : null}
+            {!isClaude && resetCount === 0 ? (
               <div className={styles.quotaResetAvailabilityNote} role="status">
-                {t(isClaude ? 'claude_reset.empty' : 'codex_quota.reset_credits_unavailable_label')}
+                {t('codex_quota.reset_credits_unavailable_label')}
               </div>
             ) : null}
-            {resetCreditExpiries.length > 0 ? (
+            {!isClaude && detailView.quota.resetCreditExpiries.length > 0 ? (
               <div className={styles.quotaResetExpirySection}>
                 <span className={styles.quotaResetExpiryLabel}>
                   {t('codex_quota.reset_credits_expected_expiry_label')}
                 </span>
                 <div className={styles.quotaResetExpiryList}>
-                  {resetCreditExpiries.map((item, index) => (
-                    <div
-                      key={`${item.id}:${item.expiresAtMs}`}
-                      className={styles.quotaResetExpiryItem}
-                    >
-                      <span>{item.label ?? t('codex_quota.reset_credit_expiry_item', { index: index + 1 })}</span>
-                      <strong data-quota-reset-credit-expiry={item.id}>
-                        {t('codex_quota.reset_credit_expiry_remaining_days', {
-                          days: getQuotaResetRemainingDays(item.expiresAtMs, nowMs) ?? 0,
-                        })}{' '}
-                        · {formatQuotaResetTimestamp(item.expiresAtMs, i18n.language)}
-                      </strong>
-                    </div>
-                  ))}
+                  {detailView.quota.resetCreditExpiries.map((item, index) => {
+                    const itemLabel =
+                      item.title?.trim() ||
+                      t('codex_quota.reset_credit_expiry_item', { index: index + 1 });
+                    const remainingText = t('codex_quota.reset_credit_expiry_remaining_days', {
+                      days: getQuotaResetRemainingDays(item.expiresAtMs, nowMs) ?? 0,
+                    });
+                    const formattedTimestamp = formatQuotaResetTimestamp(
+                      item.expiresAtMs,
+                      i18n.language
+                    );
+                    const expiryLabel = `${remainingText} · ${formattedTimestamp}`;
+                    const showFefoBadge =
+                      index === 0 &&
+                      (detailView.quota.resetCreditExpiries.length > 1 ||
+                        isTruncatedResetCreditList);
+
+                    const rowContent = (
+                      <>
+                        <span className={styles.quotaResetExpiryLabelGroup}>
+                          <span className={styles.quotaResetExpiryItemName}>{itemLabel}</span>
+                          {showFefoBadge ? (
+                            <span
+                              className={styles.quotaResetFefoTag}
+                              data-quota-reset-fefo-tag="true"
+                            >
+                              {isTruncatedResetCreditList
+                                ? t('codex_quota.reset_card_earliest_observed_badge')
+                                : t('codex_quota.reset_credit_fefo_soonest')}
+                            </span>
+                          ) : null}
+                        </span>
+                        <strong data-quota-reset-credit-expiry={item.id}>{expiryLabel}</strong>
+                      </>
+                    );
+
+                    return (
+                      <button
+                        key={`${item.id}:${item.expiresAtMs}`}
+                        type="button"
+                        disabled={resetQuotaDisabled}
+                        className={`${styles.quotaResetExpiryItem} ${styles.quotaResetExpiryItemInteractive}`}
+                        data-quota-reset-credit-id={item.id}
+                        aria-label={t('codex_quota.reset_credit_click_aria', {
+                          label: itemLabel,
+                          expiry: expiryLabel,
+                        })}
+                        onClick={() => {
+                          if (!resetQuotaDisabled) {
+                            onResetQuota(item.id);
+                          }
+                        }}
+                      >
+                        {rowContent}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ) : null}
+          </div>
+        </DrawerSectionCard>
+      ) : null}
+
+      {shouldShowCooldownSection ? (
+        <DrawerSectionCard
+          id="quota-cooldown"
+          icon={<IconRefreshCw size={15} />}
+          title={t('codex_quota.cooldown_title')}
+          headingLevel="h3"
+          hint={clearCooldown?.disabledReason || t('codex_quota.cooldown_description')}
+          metaActions={
+            clearCooldown ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                className={styles.quotaResetAction}
+                data-quota-clear-cooldown="true"
+                onClick={clearCooldown.onClick}
+                loading={clearCooldown.loading}
+                disabled={clearCooldown.disabled}
+                title={clearCooldown.disabledReason}
+              >
+                <IconRefreshCw size={13} />
+                {t('codex_quota.cooldown_clear_button')}
+              </Button>
+            ) : undefined
+          }
+          dataAttributes={{
+            'data-account-quota-cooldown': 'true',
+            'data-account-detail-anchor': 'cooldown',
+          }}
+        >
+          <div className={styles.quotaResetCard} data-quota-evidence-panel="cooldown">
             {detailView.quota.cooldown ? (
-              <div className={styles.quotaResetCooldown}>
-                <span>{t('accounts.detail_cooldown')}</span>
+              <div className={styles.quotaResetCooldown} data-quota-cooldown-source="manager">
+                <span>
+                  {t('codex_quota.cooldown_source_manager')} ·{' '}
+                  {detailView.quota.cooldown.owner === 'cpamp_usage_429'
+                    ? t('codex_quota.cooldown_reason_usage_429')
+                    : t('accounts.detail_cooldown')}
+                </span>
                 <strong data-quota-cooldown-recover-at="true">
                   {formatQuotaResetTimestamp(detailView.quota.cooldown.recoverAtMs, i18n.language)}
                 </strong>
               </div>
             ) : null}
+            {gatewayCooldown ? (
+              <div className={styles.quotaResetCooldown} data-quota-cooldown-source="gateway">
+                <span>
+                  {t('codex_quota.cooldown_source_gateway')} ·{' '}
+                  {t('codex_quota.cooldown_reason_gateway_retry')}
+                </span>
+                {gatewayCooldown.recoverAtMs ? (
+                  <strong>
+                    {formatQuotaResetTimestamp(gatewayCooldown.recoverAtMs, i18n.language)}
+                  </strong>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </DrawerSectionCard>
+      ) : null}
+
+      {shouldShowProxyCooldownSection ? (
+        <DrawerSectionCard
+          id="proxy-cooldown"
+          icon={<IconRefreshCw size={15} />}
+          title={t('accounts.proxy_cooldown_title')}
+          headingLevel="h3"
+          hint={t('accounts.proxy_cooldown_description')}
+          metaActions={
+            clearProxyCooldown ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                className={styles.quotaResetAction}
+                data-quota-clear-proxy-cooldown="true"
+                onClick={clearProxyCooldown.onClick}
+                loading={clearProxyCooldown.loading}
+                disabled={clearProxyCooldown.disabled}
+              >
+                <IconRefreshCw size={13} />
+                {t('accounts.proxy_cooldown_clear_button')}
+              </Button>
+            ) : undefined
+          }
+          dataAttributes={{
+            'data-account-proxy-cooldown': 'true',
+            'data-account-detail-anchor': 'proxy-cooldown',
+          }}
+        >
+          <div className={styles.quotaResetCard} data-quota-evidence-panel="proxy-cooldown">
+            <div className={styles.quotaResetCooldown} data-proxy-cooldown-source="gateway">
+              <span>{t('accounts.proxy_cooldown_reason_gateway_retry')}</span>
+              {proxyCooldown?.recoverAtMs ? (
+                <strong>
+                  {formatQuotaResetTimestamp(proxyCooldown.recoverAtMs, i18n.language)}
+                </strong>
+              ) : null}
+            </div>
+          </div>
+        </DrawerSectionCard>
+      ) : null}
+
+      {unavailableWindows.length > 0 ? (
+        <details
+          open={unavailableExpanded}
+          className={styles.configurationRawDataDetails}
+          data-quota-unavailable-disclosure="true"
+        >
+          <summary
+            onClick={(event) => {
+              event.preventDefault();
+              setExpandedUnavailableForRowKey((current) =>
+                current === rowScopeKey ? null : rowScopeKey
+              );
+            }}
+          >
+            <span className={styles.configurationRawDataSummaryLabel}>
+              <span>
+                {t('accounts.detail_quota_unavailable_windows', {
+                  defaultValue: 'Pending removal / inactive windows',
+                })}
+              </span>
+            </span>
+            <span className={styles.configurationRawDataBadge} data-quota-unavailable-count="true">
+              {unavailableWindows.length}
+            </span>
+          </summary>
+          {unavailableExpanded ? (
+            <div className={styles.configurationRawDataBody}>
+              <div className={styles.quotaCardList}>
+                {unavailableWindows.map((window) => (
+                  <QuotaWindowCard
+                    key={window.key}
+                    window={window}
+                    mode={getAccountQuotaSemanticGroup(window)}
+                    locale={i18n.language}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </details>
       ) : null}
     </div>
   );

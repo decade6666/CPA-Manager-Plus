@@ -130,6 +130,15 @@ channel rules enforced by `validate-release.mjs`:
 - **Chinese notes (`zh`)**: direct users to GitHub Issues
   (`https://github.com/cpamp-hq/cpamp/issues`), the Telegram group
   (`https://t.me/cpa_mp`), and the QQ group (`https://qm.qq.com/q/p75iBd47Xc`).
+- **Above-the-fold placement (enforced from `v2.0.0-beta.5` onward)**: Place the
+  required feedback links in a compact top header bar right beneath the
+  language-switch links (within the first 25 visible non-comment lines and
+  before any `<details>` or fenced code block) so GitHub Releases never hides
+  feedback links behind its length fold. Wrap lengthy multi-option deployment
+  command blocks and full asset-checksum tables in GitHub-native
+  `<details><summary>...</summary>...</details>` blocks to keep highlights,
+  upgrade summary, caveats, acknowledgements, and feedback links visible above
+  the fold.
 
 ### Writing Style (User-Facing, Plain-Language)
 
@@ -199,7 +208,7 @@ Minimal v2+ schema-2 template:
     "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
   },
   "compatibility": {
-    "minimum_cpa_version": "v8.0.55"
+    "minimum_cpa_version": "v8.1.29"
   }
 }
 -->
@@ -213,7 +222,7 @@ Field requirements:
 - `update.migration_required`: Must be an explicit boolean (`true` or `false`).
 - `update.minimum_direct_upgrade_version`: Valid SemVer tag string, or `null` if there is no lower bound for direct upgrades.
 - `update.upgrade_guide_url`: Valid HTTPS URL pointing to the upgrade guide within `https://github.com/seakee/CPA-Manager-Plus/` (1.x schema-1) or within `https://github.com/cpamp-hq/cpamp/` or `https://cpamp-docs.seakee.dev/` (v2 schema-2).
-- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement (v2 Beta requires `"v8.0.55"`).
+- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement (new v2 releases require `"v8.1.29"`; historical `v2.0.0-beta.3` through `v2.0.0-beta.7` releases recorded `"v8.1.12"`, and historical single-arch `v2.0.0-beta.1` and `v2.0.0-beta.2` releases recorded `"v8.0.55"`).
 
 For 1.x schema-1, `release-info.json` emits `content.summary.{zh,en}` and `content.notes.{zh,en}` under the retained `https://github.com/seakee/CPA-Manager-Plus/` prefix. For v2 schema-2, `release-info.json` emits `content.summary.{zh,en,ja}` and `content.notes.{zh,en,ja}` under `https://github.com/cpamp-hq/cpamp/`, and publishes distribution metadata only for `seakee/cpamp` and `ghcr.io/cpamp-hq/cpamp`.
 
@@ -401,13 +410,36 @@ with `update_dockerhub_overview` running as a non-blocking leaf job after
 `build_and_push_docker` so Docker Hub overview API permissions cannot strand a
 published release.
 
-`PACKAGE_MODE=v2` builds only `linux/amd64` with deterministic `BUILD_DATE`
+`PACKAGE_MODE=v2` builds both `linux/amd64` and `linux/arm64` (`V2_NATIVE_ARCHES="amd64 arm64"`) with deterministic `BUILD_DATE`
 bound to the commit timestamp and stages `share/cpamp/release/public-api-transport-contract.json`
 in the Native archive so `package-cpamp-slot.mjs` builds the signed control-plane
-slot directly from the extracted Native package. Live publication requires
-`CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback; dry-run rehearsal
-may generate an ephemeral key only when `--dry-run` is explicitly passed on the
-CLI (inherited `DRY_RUN=true` env alone never authorizes ephemeral keys).
+slot directly from the extracted Native package. A control-plane slot carries
+no CPA binary, so it does not require the CPA `cli-proxy-api` LICENSE; the
+production Native build already ships the CPAMP license and third-party notices.
+Compliance enforcement is intentionally layered:
+- **Producer (`package-cpamp-slot.mjs`) & Release Verifiers (`generate-release-info.mjs`, `verify-published-release.mjs`)**:
+  enforce exact byte equality of `share/licenses/cpamp/LICENSE` against the
+  checked-in repository `LICENSE`, and delegate full third-party compliance to
+  `bin/release/image-evidence.py` (exact checked source ledger
+  `bin/release/embedded-third-party-inventory.txt`, component schema/identity,
+  declared Go/Web/bundled-source coverage, non-empty notice contents, safe
+  relative paths, and `VERIFIED_LICENSE_COLLECTION` — rejecting
+  `UNPINNED_LOCAL_CPA` unless `--allow-unpinned-local-cpa` is explicitly passed
+  to `package-cpamp-slot.mjs`, or `--dry-run` is active in the release verifiers).
+- **Runtime Go Launcher (`cpamp-launcher` / `slot_verify.go`)**: verifies the
+  Ed25519 manifest signature, every archived file hash/mode (`0555`/`0444`), presence
+  of a non-empty `share/licenses/cpamp/LICENSE`, both release inventories, and
+  at least one non-empty third-party notice — without pinning future `LICENSE`
+  text or embedding the full repository dependency ledger at runtime.
+`package-cpamp-slot.mjs` signs with the explicit private key supplied by the
+caller (`--private-key` / env) and does not generate ephemeral keys; live
+publication requires `CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback,
+while the v2 release workflow generates an ephemeral `cpamp-dry-run-*` key only
+for dry-run rehearsal when that secret is unset. Downstream verifiers
+(`generate-release-info.mjs` and `verify-published-release.mjs`) accept a
+dry-run ephemeral slot key only when `--dry-run` and `--allow-ephemeral-slot-key`
+(plus `--slot-public-key`) are explicitly passed on the CLI; inherited
+`DRY_RUN=true` alone never authorizes ephemeral keys.
 
 `build-embedded-candidate.sh`, `render-embedded-compose.mjs`, and
 `verify-embedded-candidate.py` receive `--version "${VERSION_TAG}"` (for example
@@ -418,22 +450,24 @@ version. Live v2 Beta publication requires both GHCR and Docker Hub credentials:
 1. `build_and_push_docker` publishes only the six immutable exact-version tags
    (`ghcr.io/cpamp-hq/cpamp`, `docker.io/seakee/cpamp`, and transitional
    `docker.io/seakee/cpa-manager-plus` × `{VERSION_TAG, VERSION_TAG-full}`) via
-   `bin/release/publish-v2-oci-tags.sh` (`skopeo --override-os linux --override-arch amd64 copy --preserve-digests`),
+   `bin/release/publish-v2-oci-tags.sh` (`skopeo copy --all --preserve-digests`),
    after preflighting that no existing exact-version tag holds a conflicting
    digest and snapshotting `docker.io/seakee/cpa-manager-plus:latest` before and
    after writes. On a rerun where the GitHub Release is already published,
    `build_and_push_docker` skips rebuilding/pushing and reuses the verified
    published `embedded-release-pairing.json` and `docker-compose.v2-embedded.yml`.
 2. `package_release_assets` flattens the v2 bundle into `dist/release/` and
-   emits flat-basename `checksums.txt` for all seven published assets:
+   emits flat-basename `checksums.txt` for all nine published assets:
    - `cpamp-native-v2_<tag>_linux_amd64.tar.gz`;
+   - `cpamp-native-v2_<tag>_linux_arm64.tar.gz`;
    - `cpamp-slot_<tag>_linux_amd64.tar.gz`;
+   - `cpamp-slot_<tag>_linux_arm64.tar.gz`;
    - `management.html`;
    - `docker-compose.v2-embedded.yml`;
    - `embedded-release-pairing.json`;
    - schema-version-2 `release-info.json` (emitting `content.summary.{zh,en,ja}`
      and `content.notes.{zh,en,ja}`);
-   - `checksums.txt` (the other six assets by basename, no self-checksum).
+   - `checksums.txt` (the other eight assets by basename, no self-checksum).
 3. `publish_github_release` publishes the verified draft as a non-Latest
    GitHub Prerelease (`prerelease: true`, `make_latest: "false"`).
 4. `publish_update_index` calls `update-index-publish.yml` with
@@ -565,41 +599,48 @@ curated note body outside that directory.
 | ci       | CI          |
 | build    | Build       |
 
-## v2 image licenses and component provenance
+## v2 image, native, slot, and Web licenses and provenance
 
-All three v2 Dockerfiles require explicit `VERSION` and `SOURCE_COMMIT` build
-arguments. Every stage that performs network or build work — including the
-`cpa-v8-download` stage, the base-image stages and the
-evidence stages — validates both before its first `apk add`, `apt-get`,
-`wget`, `npm ci`/`npm run build`, or `go mod download`/`go build`:
-`VERSION` must be 1-128 characters starting alphanumeric and limited
-to `[A-Za-z0-9._+-]`, must not be `unknown` (case-insensitive), and
-`SOURCE_COMMIT` must be an exact lowercase 40-hex commit. Empty, `unknown`, and
-malformed values therefore stop the build in the earliest guard instead of at
-the evidence stage. For example, from a clean, reviewed source tree:
+The consolidated multi-target `Dockerfile` (`slim` and `full` targets) requires
+explicit `VERSION` and `SOURCE_COMMIT` build arguments. Every stage that
+performs network or build work — including `cpa-v8-download`, the base-image
+stages, and the evidence stages — validates both before its first `apk add`,
+`apt-get`, `wget`, `npm ci`/`npm run build`, or `go mod download`/`go build`:
+`VERSION` must be 1-128 characters starting alphanumeric and limited to
+`[A-Za-z0-9._+-]`, must not be `unknown` (case-insensitive), and `SOURCE_COMMIT`
+must be an exact lowercase 40-hex commit. Empty, `unknown`, and malformed values
+stop the build in the earliest guard instead of at the evidence stage. For
+example, from a clean, reviewed source tree:
 
 ```sh
 docker buildx build --platform linux/amd64 \
+  --target full \
   --build-arg VERSION=2.0.0-beta.1 \
   --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  -f Dockerfile.ingress .
+  -f Dockerfile .
 ```
 
-The same arguments are required for `Dockerfile.manager-server` and every final
-target of `Dockerfile.runtime`. The Compose profiles forward `VERSION` (default
-`dev`) and `SOURCE_COMMIT` (no default, so Compose builds fail closed); export
-`SOURCE_COMMIT="$(git rev-parse HEAD)"` before `docker compose build`,
-`docker compose -f docker-compose.manager.yml up --build`, or the
-`docker-compose.fresh-auth-proof.yml` proof profile. `build-embedded-candidate.sh`
-forwards both to every image, not just Manager.
+The same arguments are required for `--target slim`. The Compose profiles
+forward `VERSION` and `SOURCE_COMMIT`; export `SOURCE_COMMIT="$(git rev-parse HEAD)"`
+before running `docker compose build`.
 
-Each final image sets the OCI version, revision,
-and source labels and includes `/usr/local/share/cpamp/provenance.json` (schema
-version 1). That JSON identifies the image role, platform, product version,
-repository, source commit, and SHA256 of each packaged component: Manager and
-the Full Web file-set manifest; Ingress; or Supervisor and the independently
-versioned CPA executable/artifact. CPA provenance links its upstream release;
-it does not misattribute CPA to CPAMP's source commit.
+Each final image sets the OCI version, revision, and source labels and includes
+`/usr/local/share/cpamp/provenance.json` (schema version 1). That JSON
+identifies the image role, platform, product version, repository, source commit,
+and SHA256 of each packaged component (`cpamp`, Full Web file-set manifest,
+`cpamp-ingress`, `cpamp-runtime-supervisor`, `cpamp-launcher`, and for `full`
+images the independently versioned `cli-proxy-api` executable/artifact). CPA
+provenance links its upstream release; it does not misattribute CPA to CPAMP's
+source commit. Native 6-platform archives (`package-native.sh`) verify CPAMP's
+MIT `LICENSE` (`LICENSE` and `share/licenses/cpamp/LICENSE`) independently from
+CPA's pinned `LICENSE` (`share/licenses/cli-proxy-api/LICENSE`, LF on Linux/macOS
+and CRLF on Windows). Signed Linux slots (`package-cpamp-slot.mjs`) ship and
+verify CPAMP's MIT `LICENSE`, third-party notices, and inventory files without
+requiring a CPA binary or CPA `LICENSE`. Full Web and Panel Lite (`management.html`)
+embed CPAMP's MIT `LICENSE` and the collected Web production dependency notices
+offline at build time (`AppFooter` -> Licenses dialog) with no external network
+access (Panel Lite inlines the bundle into a single HTML file; Full Web
+lazy-loads its same-origin chunk on first open).
 
 `collect-third-party-licenses.py` performs deterministic, offline collection
 after the normal locked dependency installation. Original Go module licenses,
@@ -627,6 +668,26 @@ those packages (license-only commit `5923589`, upstream #251) in the upstream
 monorepo, recorded together with the release-era `packageSourceCommit`.
 Changing these package versions requires collecting and reviewing new originals,
 not copying a generic MIT template.
+
+The same `bin/release/third-party-license-sources/manifest.json` also records three
+pinned bundled static/upstream Web notices under `bundledSources`, collected into
+the Web component as `sourceKind: "bundled-source"` dependencies:
+`lucide-icons/lucide` at `e715245d` (`ISC AND MIT`), `lobehub/lobe-icons` at
+`c8ae5438` (`MIT`, with its verbatim upstream `LICENSE`), and
+`router-for-me/Cli-Proxy-API-Management-Center` at `3b886e47` (`MIT`). Each
+upstream license text is copied verbatim from the vendored original and
+hash-checked against the manifest at collection and validation time. The
+`lobehub/lobe-icons` `TRADEMARKS.txt` is a CPAMP-authored nominative-use
+trademark disclaimer (provider names and logos identify supported upstream
+providers and do not imply endorsement) that accompanies the verbatim
+`lobehub/lobe-icons` MIT `LICENSE`; it is explicitly marked
+`"origin": "repository-trademark-notice"` and `"source": "repository"` rather
+than attributed to a nonexistent upstream URL or commit. The manifest hash is
+recorded in the source dependency inventory
+(`inputs["bin/release/third-party-license-sources/manifest.json"]`)
+and its bundled source identities are listed in `webBundledSources`; the inventory
+verifier requires every pinned bundled source to appear in the Web component
+inventory, so dropping one fails closed.
 
 The base-image component records **every package installed in the final base**,
 before installing audit-only tools in a separate stage. Debian records preserve
@@ -685,10 +746,15 @@ entrypoints, verifies all inventoried notice hashes and declared module coverage
 compares the source ledger with the checked source, and checks provenance against
 labels, packaged binary/Web-manifest hashes and the pinned CPA artifact. Existing
 `go version -m` binary/module and Manager linker-stamp checks remain enforced.
-Unsigned component source claims do not replace protected-producer attestations,
-independent legal acceptance, or release/readiness authorization.
+`--verify-native-archive` applies the same source-ledger comparison to the Native
+archive's `share/cpamp/release/source-dependency-inventory.json`, rejecting a
+stale or stripped copy. Unsigned component source claims do not replace
+protected-producer attestations, independent legal acceptance, or
+release/readiness authorization.
 
-Focused offline tests (also wired into `npm run test:repo`):
+Focused offline tests (the two unittest modules are also exercised by
+`npm run test:repo` through their Vitest wrappers; the private-candidate audit
+runs in `.github/workflows/pr-check.yml`):
 
 ```sh
 python3 -m unittest discover -s tests -p image_evidence_test.py

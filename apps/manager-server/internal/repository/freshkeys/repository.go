@@ -5,7 +5,10 @@ package freshkeys
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"math"
 	"strings"
@@ -28,6 +31,7 @@ type Record struct {
 	Origin          string
 	LastRotatedAtMS int64
 	RevokedAtMS     int64
+	CustomSecret    bool
 }
 
 type RotationRecord struct {
@@ -38,6 +42,7 @@ type RotationRecord struct {
 	NewHash       string
 	NewPreview    string
 	CreatedAtMS   int64
+	CustomSecret  bool
 }
 
 type SecretHistoryRecord struct {
@@ -73,6 +78,28 @@ var ErrSourceOwned = errors.New("staged key source is bound to another identity"
 // ErrRetired means a staged key's secret digest already belongs to a canonical
 // identity whose lifecycle is no longer active.
 var ErrRetired = errors.New("staged key identity is retired")
+
+type wrappedSentinelError struct {
+	msg    string
+	parent error
+}
+
+func (e *wrappedSentinelError) Error() string { return e.msg }
+func (e *wrappedSentinelError) Unwrap() error { return e.parent }
+
+// ErrSameSecret means a staged rotation candidate's replacement secret digest
+// matches the target key's active secret digest.
+var ErrSameSecret error = &wrappedSentinelError{
+	msg:    "staged rotation secret matches current secret",
+	parent: ErrSourceOwned,
+}
+
+// ErrSecretRetired means the supplied secret digest belongs to a retired key,
+// secret history record, or retired source binding.
+var ErrSecretRetired error = &wrappedSentinelError{
+	msg:    "staged client secret digest is retired",
+	parent: ErrRetired,
+}
 
 // ErrJournalConflict means the one-shot initial key install journal is already
 // bound to a different installation run, generation, provider seed or key.
@@ -165,11 +192,14 @@ func (r *Repository) Create(ctx context.Context, v Record, runtimeIdentity strin
 		return false, err
 	}
 	defer tx.Rollback()
-	var exists int
-	if err = tx.QueryRowContext(ctx, "select count(*) from fresh_client_api_keys where request_id=?", v.RequestID).Scan(&exists); err != nil {
+	existingByReq, err := byRequestID(ctx, tx, v.RequestID)
+	if err != nil {
 		return false, err
 	}
-	if exists != 0 {
+	if existingByReq != nil {
+		if v.CustomSecret && existingByReq.Hash != v.Hash {
+			return false, ErrConflict
+		}
 		return false, nil
 	}
 	var rotReqExists int
@@ -190,7 +220,7 @@ func (r *Repository) Create(ctx context.Context, v Record, runtimeIdentity strin
 	}
 	if existingByHash != nil {
 		if existingByHash.Identity.Lifecycle == identity.LifecycleSuperseded {
-			return false, ErrRetired
+			return false, ErrSecretRetired
 		}
 		return false, ErrSourceOwned
 	}
@@ -199,7 +229,7 @@ func (r *Repository) Create(ctx context.Context, v Record, runtimeIdentity strin
 		return false, err
 	}
 	if histHashExists {
-		return false, ErrRetired
+		return false, ErrSecretRetired
 	}
 	var rotHashExists int
 	if err = tx.QueryRowContext(ctx, "select count(*) from fresh_client_api_key_rotations where new_secret_hash=?", v.Hash).Scan(&rotHashExists); err != nil {
@@ -213,12 +243,12 @@ func (r *Repository) Create(ctx context.Context, v Record, runtimeIdentity strin
 		return false, err
 	}
 	if len(activeRows) == 0 && len(retiredRows) > 0 {
-		return false, ErrRetired
+		return false, ErrSecretRetired
 	}
 	if len(activeRows) > 0 {
 		for _, row := range activeRows {
 			if row.hasIdentity && row.identity.Lifecycle == identity.LifecycleSuperseded {
-				return false, ErrRetired
+				return false, ErrSecretRetired
 			}
 		}
 		return false, ErrSourceOwned
@@ -334,25 +364,79 @@ func (r *Repository) StageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates 
 	if r == nil || tx == nil {
 		return nil, errors.New("invalid adopted client key transaction")
 	}
-	return stageAdoptedTx(ctx, tx, candidates, runtimeIdentity)
+	records, _, err := stageAdoptedTx(ctx, tx, candidates, runtimeIdentity)
+	return records, err
 }
 
-func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtimeIdentity string) ([]Record, error) {
+// StageAdoptedResult persists every Client Key of an adopted or upgraded
+// destination and reports how many records were newly inserted as opposed to
+// replayed by an idempotent retry.
+func (r *Repository) StageAdoptedResult(ctx context.Context, candidates []Record, runtimeIdentity string) ([]Record, int, error) {
+	return r.StageAdoptedWithCommitCheck(ctx, candidates, runtimeIdentity, nil)
+}
+
+// StageAdoptedWithCommitCheck persists adopted Client Keys and runs an optional
+// commit fence inside the same SQLite write transaction. After stageAdoptedTx
+// holds SQLite's write lock and before tx.Commit, the fence can refuse a target
+// or checkpoint change so the inserts roll back atomically. An unsettled latest
+// key operation journal also refuses the commit with ErrConflict.
+func (r *Repository) StageAdoptedWithCommitCheck(
+	ctx context.Context,
+	candidates []Record,
+	runtimeIdentity string,
+	beforeCommit func(ctx context.Context, tx *sql.Tx) error,
+) ([]Record, int, error) {
+	if r == nil || r.db == nil {
+		return nil, 0, errors.New("invalid adopted client key repository")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	records, inserted, err := stageAdoptedTx(ctx, tx, candidates, runtimeIdentity)
+	if err != nil {
+		return nil, 0, err
+	}
+	latest, err := latestOperationTx(ctx, tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if latest != nil && !latest.IsTerminal() {
+		return nil, 0, ErrConflict
+	}
+	if beforeCommit != nil {
+		if err = beforeCommit(ctx, tx); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return records, inserted, nil
+}
+
+func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtimeIdentity string) ([]Record, int, error) {
 	if len(candidates) == 0 {
-		return nil, errors.New("invalid adopted client key")
+		return nil, 0, errors.New("invalid adopted client key")
 	}
 	if runtimeIdentity != "" && strings.TrimSpace(runtimeIdentity) != runtimeIdentity {
-		return nil, errors.New("invalid adopted client key source")
+		return nil, 0, errors.New("invalid adopted client key source")
 	}
 	resolved := make([]Record, 0, len(candidates))
+	inserted := 0
 	for _, v := range candidates {
 		v.Origin = OriginAdopted
 		if v.Name == "" {
 			alias, aliasErr := lookupAdoptedAliasTx(ctx, tx, v.Hash)
 			if aliasErr != nil {
-				return nil, aliasErr
+				return nil, 0, aliasErr
 			}
-			if alias != "" {
+			// A legacy alias equal to the secret itself would publish the
+			// plaintext credential as the key's name. The record carries only the
+			// digest, so the alias is hashed and compared to v.Hash: an alias
+			// whose digest matches the key digest can only be that key's secret.
+			if alias != "" && !secretEquivalentAlias(alias, v.Hash) {
 				v.Name = alias
 				v.NameRevision = 2
 			} else {
@@ -367,48 +451,48 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 			}
 		}
 		if v.Identity.Validate() != nil || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !identity.IsValidSHA256Hex(v.Hash) || v.Preview == "" || v.Identity.CreatedAtMS <= 0 {
-			return nil, errors.New("invalid adopted client key")
+			return nil, 0, errors.New("invalid adopted client key")
 		}
 		handoffAtMS := max(v.Identity.UpdatedAtMS, v.Identity.CreatedAtMS)
 
 		existing, err := byHash(ctx, tx, v.Hash)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		activeRows, retiredRows, err := inspectSourceHashBindingsTx(ctx, tx, v.Hash)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
 		if existing != nil {
 			if existing.Identity.Lifecycle == identity.LifecycleSuperseded {
-				return nil, ErrRetired
+				return nil, 0, ErrRetired
 			}
 			if len(activeRows) == 0 && len(retiredRows) > 0 {
-				return nil, ErrRetired
+				return nil, 0, ErrRetired
 			}
 			for _, row := range activeRows {
 				if !row.hasIdentity || row.identity.Validate() != nil {
-					return nil, errors.New("invalid pre-existing client key identity")
+					return nil, 0, errors.New("invalid pre-existing client key identity")
 				}
 				if row.identity.Lifecycle == identity.LifecycleSuperseded {
-					return nil, ErrRetired
+					return nil, 0, ErrRetired
 				}
 				if row.apiKeyID != existing.Identity.ID {
-					return nil, ErrSourceOwned
+					return nil, 0, ErrSourceOwned
 				}
 			}
 			otherHashConflict, err := hasOtherActiveHashForIdentityTx(ctx, tx, existing.Identity.ID, existing.Hash)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if otherHashConflict {
-				return nil, ErrSourceOwned
+				return nil, 0, ErrSourceOwned
 			}
 			if existing.Identity.Lifecycle == identity.LifecycleMissing {
 				existing.Identity, err = recoverMissingIdentityTx(ctx, tx, existing.Identity, handoffAtMS)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			if runtimeIdentity != "" {
@@ -417,7 +501,7 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 					existing.Identity.CreatedAtMS, existing.Identity.UpdatedAtMS,
 					handoffAtMS, runtimeIdentity, activeRows,
 				); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			resolved = append(resolved, *existing)
@@ -426,67 +510,67 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 
 		var requestExists int
 		if err = tx.QueryRowContext(ctx, "select count(*) from fresh_client_api_keys where request_id=?", v.RequestID).Scan(&requestExists); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if requestExists != 0 {
-			return nil, errors.New("duplicate adopted client key request")
+			return nil, 0, errors.New("duplicate adopted client key request")
 		}
 
 		var histCandidateExists bool
 		if err = tx.QueryRowContext(ctx, "select exists(select 1 from fresh_client_api_key_secret_history where secret_hash = ?)", v.Hash).Scan(&histCandidateExists); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if histCandidateExists {
-			return nil, ErrRetired
+			return nil, 0, ErrRetired
 		}
 		var rotCandidateExists bool
 		if err = tx.QueryRowContext(ctx, "select exists(select 1 from fresh_client_api_key_rotations where new_secret_hash = ?)", v.Hash).Scan(&rotCandidateExists); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if rotCandidateExists {
-			return nil, ErrSourceOwned
+			return nil, 0, ErrSourceOwned
 		}
 		if len(activeRows) == 0 && len(retiredRows) > 0 {
-			return nil, ErrRetired
+			return nil, 0, ErrRetired
 		}
 		if len(activeRows) > 0 {
 			for _, row := range activeRows {
 				if !row.hasIdentity || row.identity.Validate() != nil {
-					return nil, errors.New("invalid pre-existing client key identity")
+					return nil, 0, errors.New("invalid pre-existing client key identity")
 				}
 				if row.identity.Lifecycle == identity.LifecycleSuperseded {
-					return nil, ErrRetired
+					return nil, 0, ErrRetired
 				}
 			}
 			boundIdentity := activeRows[0].identity
 			for _, row := range activeRows[1:] {
 				if row.apiKeyID != boundIdentity.ID {
-					return nil, ErrSourceOwned
+					return nil, 0, ErrSourceOwned
 				}
 			}
 			var keyIDAlreadyStaged bool
 			if err = tx.QueryRowContext(ctx, "select exists(select 1 from fresh_client_api_keys where api_key_id=?)", string(boundIdentity.ID)).Scan(&keyIDAlreadyStaged); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if keyIDAlreadyStaged {
-				return nil, ErrSourceOwned
+				return nil, 0, ErrSourceOwned
 			}
 			otherHashConflict, err := hasOtherActiveHashForIdentityTx(ctx, tx, boundIdentity.ID, v.Hash)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if otherHashConflict {
-				return nil, ErrSourceOwned
+				return nil, 0, ErrSourceOwned
 			}
 			if boundIdentity.Lifecycle == identity.LifecycleMissing {
 				boundIdentity, err = recoverMissingIdentityTx(ctx, tx, boundIdentity, handoffAtMS)
 				if err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			v.Identity = boundIdentity
 			if _, err = tx.ExecContext(ctx, "insert into fresh_client_api_keys(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin) values(?,?,?,?,?,?,?,?)", v.RequestID, v.Identity.ID, v.Ciphertext, v.Hash, v.Preview, v.Name, v.NameRevision, v.Origin); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if runtimeIdentity != "" {
 				if _, err = handoffOrBindSourceTx(
@@ -494,10 +578,11 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 					v.Identity.CreatedAtMS, v.Identity.UpdatedAtMS,
 					handoffAtMS, runtimeIdentity, activeRows,
 				); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			resolved = append(resolved, v)
+			inserted++
 			continue
 		}
 
@@ -505,28 +590,29 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 		idErr := tx.QueryRowContext(ctx, "select lifecycle from gateway_api_key_identities where id=?", string(v.Identity.ID)).Scan(&existingLifecycle)
 		if idErr == nil {
 			if identity.Lifecycle(existingLifecycle) == identity.LifecycleSuperseded {
-				return nil, ErrRetired
+				return nil, 0, ErrRetired
 			}
-			return nil, ErrSourceOwned
+			return nil, 0, ErrSourceOwned
 		}
 		if !errors.Is(idErr, sql.ErrNoRows) {
-			return nil, idErr
+			return nil, 0, idErr
 		}
 		i := v.Identity
 		if _, err = tx.ExecContext(ctx, "insert into gateway_api_key_identities(id,revision,lifecycle,created_at_ms,updated_at_ms) values(?,?,?,?,?)", i.ID, i.Revision, i.Lifecycle, i.CreatedAtMS, i.UpdatedAtMS); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if _, err = tx.ExecContext(ctx, "insert into fresh_client_api_keys(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin) values(?,?,?,?,?,?,?,?)", v.RequestID, i.ID, v.Ciphertext, v.Hash, v.Preview, v.Name, v.NameRevision, v.Origin); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if runtimeIdentity != "" {
 			if err = bindSource(ctx, tx, i.ID, runtimeIdentity, v.Hash, i.CreatedAtMS); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		resolved = append(resolved, v)
+		inserted++
 	}
-	return resolved, nil
+	return resolved, inserted, nil
 }
 
 // ByHash returns the canonical record of one secret digest, or nil while no
@@ -593,6 +679,37 @@ func byRetiredHistoryHash(ctx context.Context, q queryer, hash string) (*Record,
 	return &v, nil
 }
 
+// ByRequestID returns the canonical record for one RequestID, or nil when absent.
+func (r *Repository) ByRequestID(ctx context.Context, requestID string) (*Record, error) {
+	return byRequestID(ctx, r.db, requestID)
+}
+
+func byRequestID(ctx context.Context, q queryer, requestID string) (*Record, error) {
+	if _, err := identity.ParseAPIKeyID(requestID); err != nil {
+		return nil, errors.New("invalid staged client key request id")
+	}
+	var v Record
+	err := q.QueryRowContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
+		k.secret_ciphertext, k.secret_hash, k.masked_preview, k.name, k.name_revision, k.origin,
+		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0)
+		from fresh_client_api_keys k
+		join gateway_api_key_identities i on i.id=k.api_key_id where k.request_id=?`, requestID).
+		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 {
+		return nil, errors.New("invalid staged client key")
+	}
+	if v.Identity.Lifecycle == identity.LifecycleSuperseded {
+		v.RevokedAtMS = v.Identity.UpdatedAtMS
+	}
+	return &v, nil
+}
+
 // ByID returns the canonical record for one APIKeyID, or nil when absent.
 func (r *Repository) ByID(ctx context.Context, id identity.APIKeyID) (*Record, error) {
 	return byID(ctx, r.db, id)
@@ -630,6 +747,28 @@ func validOrigin(origin string) bool {
 
 func validRecordName(name string) bool {
 	return utf8.ValidString(name) && utf8.RuneCountInString(name) <= 120 && !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+// secretEquivalentAlias reports whether a legacy alias is the plaintext secret
+// itself (or its trimmed form). The repository holds only the key's SHA-256
+// digest, so the comparison hashes the alias and compares digests in constant
+// time: no plaintext ever enters Record or this layer. Such an alias would
+// publish the credential as the key's name and must not be inherited.
+func secretEquivalentAlias(alias, secretHash string) bool {
+	if alias == "" || !identity.IsValidSHA256Hex(secretHash) {
+		return false
+	}
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(digestHex(trimmed)), []byte(secretHash)) == 1 ||
+		subtle.ConstantTimeCompare([]byte(digestHex(alias)), []byte(secretHash)) == 1
+}
+
+func digestHex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }
 
 func sanitizeAdoptedAlias(raw string) string {
@@ -680,6 +819,8 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 		candidate.CreatedAtMS <= 0 {
 		return RotationRecord{}, Record{}, false, false, errors.New("invalid staged client key rotation")
 	}
+	explicitSecret := candidate.CustomSecret
+	candidate.CustomSecret = false
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return RotationRecord{}, Record{}, false, false, err
@@ -714,6 +855,22 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 			return RotationRecord{}, Record{}, false, false, ErrConflict
 		}
 		if opByReq.Outcome == OutcomeCommitted {
+			if explicitSecret {
+				var committedNewHash string
+				histErr := tx.QueryRowContext(ctx, `select next_secret_hash
+					from fresh_client_api_key_secret_history
+					where retired_by_request_id = ?
+					order by retired_at_ms desc, rowid desc limit 1`, candidate.RequestID).Scan(&committedNewHash)
+				if histErr != nil && !errors.Is(histErr, sql.ErrNoRows) {
+					return RotationRecord{}, Record{}, false, false, histErr
+				}
+				if errors.Is(histErr, sql.ErrNoRows) || committedNewHash == "" {
+					committedNewHash = targetPtr.Hash
+				}
+				if committedNewHash != candidate.NewHash {
+					return RotationRecord{}, Record{}, false, false, ErrConflict
+				}
+			}
 			return RotationRecord{}, *targetPtr, false, true, nil
 		}
 		if opByReq.Outcome == OutcomeAborted {
@@ -727,6 +884,9 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 	}
 	if rotByReq != nil {
 		if rotByReq.APIKeyID != candidate.APIKeyID || rotByReq.OldHash != targetPtr.Hash {
+			return RotationRecord{}, Record{}, false, false, ErrConflict
+		}
+		if explicitSecret && rotByReq.NewHash != candidate.NewHash {
 			return RotationRecord{}, Record{}, false, false, ErrConflict
 		}
 		return *rotByReq, *targetPtr, false, false, nil
@@ -754,7 +914,7 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 	}
 
 	if candidate.NewHash == targetPtr.Hash {
-		return RotationRecord{}, Record{}, false, false, ErrSourceOwned
+		return RotationRecord{}, Record{}, false, false, ErrSameSecret
 	}
 	existingByHash, err := byHash(ctx, tx, candidate.NewHash)
 	if err != nil {
@@ -762,7 +922,7 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 	}
 	if existingByHash != nil {
 		if existingByHash.Identity.Lifecycle == identity.LifecycleSuperseded {
-			return RotationRecord{}, Record{}, false, false, ErrRetired
+			return RotationRecord{}, Record{}, false, false, ErrSecretRetired
 		}
 		return RotationRecord{}, Record{}, false, false, ErrSourceOwned
 	}
@@ -771,16 +931,21 @@ func (r *Repository) StageRotation(ctx context.Context, candidate RotationRecord
 		return RotationRecord{}, Record{}, false, false, err
 	}
 	if histExists {
-		return RotationRecord{}, Record{}, false, false, ErrRetired
+		return RotationRecord{}, Record{}, false, false, ErrSecretRetired
 	}
 	activeRows, retiredRows, err := inspectSourceHashBindingsTx(ctx, tx, candidate.NewHash)
 	if err != nil {
 		return RotationRecord{}, Record{}, false, false, err
 	}
 	if len(activeRows) == 0 && len(retiredRows) > 0 {
-		return RotationRecord{}, Record{}, false, false, ErrRetired
+		return RotationRecord{}, Record{}, false, false, ErrSecretRetired
 	}
 	if len(activeRows) > 0 {
+		for _, row := range activeRows {
+			if row.hasIdentity && row.identity.Lifecycle == identity.LifecycleSuperseded {
+				return RotationRecord{}, Record{}, false, false, ErrSecretRetired
+			}
+		}
 		return RotationRecord{}, Record{}, false, false, ErrSourceOwned
 	}
 	var rotHashExists int
@@ -1011,6 +1176,20 @@ type hashBindingRow struct {
 	identity        identity.APIKeyIdentity
 }
 
+// validActiveSourceBindingRow is the single validity rule for an active source
+// binding row: a non-empty, untrimmed runtime identity and a non-inverted time
+// window. classifySecretHashTx and handoffOrBindSourceTx both call it so a
+// malformed row is refused consistently.
+func validActiveSourceBindingRow(row hashBindingRow) bool {
+	if row.runtimeIdentity == "" || strings.TrimSpace(row.runtimeIdentity) != row.runtimeIdentity {
+		return false
+	}
+	if row.firstSeenAtMS <= 0 || row.lastSeenAtMS < row.firstSeenAtMS {
+		return false
+	}
+	return true
+}
+
 func inspectSourceHashBindingsTx(ctx context.Context, tx *sql.Tx, hash string) ([]hashBindingRow, []hashBindingRow, error) {
 	rows, err := tx.QueryContext(ctx, `select b.binding_id, b.api_key_id, b.runtime_identity,
 		b.first_seen_at_ms, b.last_seen_at_ms, b.retired_at_ms,
@@ -1219,7 +1398,7 @@ func handoffOrBindSourceTx(
 		return true, nil
 	}
 	if len(activeRows) == 1 && activeRows[0].runtimeIdentity == runtimeIdentity {
-		if activeRows[0].firstSeenAtMS <= 0 || activeRows[0].lastSeenAtMS < activeRows[0].firstSeenAtMS {
+		if !validActiveSourceBindingRow(activeRows[0]) {
 			return false, errors.New("invalid client key source binding")
 		}
 		return false, nil
@@ -1228,8 +1407,7 @@ func handoffOrBindSourceTx(
 	effectiveHandoffMS := handoffAtMS
 	alreadyOnTarget := false
 	for _, row := range activeRows {
-		if row.runtimeIdentity == "" || strings.TrimSpace(row.runtimeIdentity) != row.runtimeIdentity ||
-			row.firstSeenAtMS <= 0 || row.lastSeenAtMS < row.firstSeenAtMS {
+		if !validActiveSourceBindingRow(row) {
 			return false, errors.New("invalid client key source binding")
 		}
 		if row.runtimeIdentity == runtimeIdentity {

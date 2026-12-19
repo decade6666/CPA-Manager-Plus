@@ -3,11 +3,15 @@ package fullweb
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 func TestNonRootPathnameStaticAPIAndFailureOwnership(t *testing.T) {
@@ -67,6 +71,9 @@ func TestNonRootPathnameStaticAPIAndFailureOwnership(t *testing.T) {
 			if item.mime == "text/html" {
 				if !strings.Contains(w.Body.String(), `src="/phase4-test/assets/index-AbCd1234.js"`) || !strings.Contains(w.Body.String(), `"verifiedEffectiveControlBasePath":"/phase4-test"`) {
 					t.Fatal(w.Body.String())
+				}
+				if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+					t.Fatalf("Referrer-Policy = %q, want same-origin", got)
 				}
 			}
 		})
@@ -134,5 +141,113 @@ func TestStablePrefixAcrossHTMLAssetsAndAPI(t *testing.T) {
 		if w.Code != item.status || w.Header().Get("Location") != "" {
 			t.Fatalf("stable prefix %s: %d %v", item.suffix, w.Code, w.Header())
 		}
+	}
+}
+
+func TestConsoleHTMLResponsesCarrySameOriginReferrerPolicy(t *testing.T) {
+	dist := fstest.MapFS{
+		"index.html": {Data: []byte(`<html><head></head><body><script>__CPAMP_ROUTING_CONTEXT__</script></body></html>`)},
+	}
+	h := Handler{
+		Snapshot: routing.RoutingSnapshot{State: routing.SnapshotVerifiedEffective, VerifiedEffectiveControlBasePath: "/console", Revision: 1},
+		Dist:     dist,
+		API:      http.NotFoundHandler(),
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/console/plugins", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rec.Code)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
+	}
+
+	initial := InitialHandler{Target: "/console", Dist: dist, API: http.NotFoundHandler()}
+	initReq := httptest.NewRequest(http.MethodGet, "/console", nil)
+	initReq.Header.Set("Accept", "text/html")
+	initRec := httptest.NewRecorder()
+	initial.ServeHTTP(initRec, initReq)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("InitialHandler status = %d, want 200", initRec.Code)
+	}
+	if got := initRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("InitialHandler Referrer-Policy = %q, want same-origin", got)
+	}
+}
+
+func TestConsoleHTMLAssetsAPIAndFailuresCarrySingleNoIndexRobotsTag(t *testing.T) {
+	want := []string{middleware.NoIndexRobotsTag}
+	snapshot := routing.RoutingSnapshot{
+		State:                            routing.SnapshotVerifiedEffective,
+		VerifiedEffectiveControlBasePath: "/console",
+		Revision:                         1,
+	}
+	apiPath, _ := snapshot.CanonicalPublicAPIPath("probe")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add(middleware.RobotsTagHeader, "index, follow")
+		w.Header().Add(middleware.RobotsTagHeader, middleware.NoIndexRobotsTag)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != apiPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dist := fstest.MapFS{
+		"index.html":               {Data: []byte(`<html><head></head><body><script>__CPAMP_ROUTING_CONTEXT__</script></body></html>`)},
+		"assets/index-AbCd1234.js": {Data: []byte(`console.log("ok")`)},
+	}
+	h := Handler{
+		Snapshot: snapshot,
+		Dist:     dist,
+		API:      httputil.NewSingleHostReverseProxy(upstreamURL),
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		accept string
+		status int
+	}{
+		{http.MethodGet, "/console", "text/html", http.StatusOK},
+		{http.MethodHead, "/console", "text/html", http.StatusOK},
+		{http.MethodGet, "/console/assets/index-AbCd1234.js", "*/*", http.StatusOK},
+		{http.MethodGet, apiPath, "application/json", http.StatusOK},
+		{http.MethodGet, "/console/api/v2/missing", "application/json", http.StatusNotFound},
+		{http.MethodGet, "/console/missing.js", "text/html", http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.accept != "" {
+			req.Header.Set("Accept", tc.accept)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, tc.status)
+		}
+		if got := rec.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s %s X-Robots-Tag = %v, want %v", tc.method, tc.path, got, want)
+		}
+	}
+
+	invalidInitial := InitialHandler{Target: "/invalid/nested", Dist: dist}
+	initRec := httptest.NewRecorder()
+	invalidInitial.ServeHTTP(initRec, httptest.NewRequest(http.MethodGet, "/invalid/nested", nil))
+	if initRec.Code != http.StatusNotFound {
+		t.Fatalf("invalid InitialHandler status = %d, want 404", initRec.Code)
+	}
+	if got := initRec.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("invalid InitialHandler X-Robots-Tag = %v, want %v", got, want)
 	}
 }

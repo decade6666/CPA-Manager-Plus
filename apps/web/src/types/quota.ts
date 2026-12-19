@@ -2,12 +2,6 @@
  * Quota management types.
  */
 
-import type {
-  PluginQuotaGroup,
-  PluginQuotaSubscription,
-  PluginQuotaSummaryItem,
-} from './plugin';
-
 // Theme types
 export type ThemeColors = { bg: string; text: string; border?: string };
 export type TypeColorSet = { light: ThemeColors; dark?: ThemeColors };
@@ -225,16 +219,115 @@ export interface CodexRateLimitResetCreditsInfo {
 
 export interface CodexRateLimitResetCredit {
   id: string;
+  resetType?: string;
   status: string;
   grantedAt: string;
   expiresAt: string;
+  redeemStartedAt?: string | null;
+  redeemedAt?: string | null;
+  title?: string | null;
+  description?: string | null;
+  accountId?: string | null;
+}
+
+export interface CodexRateLimitResetCreditObservation {
+  id: string | null;
+  resetType: string | null;
+  status: string | null;
+  grantedAt: string | null;
+  expiresAt: string | null;
+  redeemStartedAt: string | null;
+  redeemedAt: string | null;
+  title: string | null;
+  description: string | null;
+  accountId: string | null;
 }
 
 export interface CodexResetCreditsSummary {
   availableCount: number | null;
+  totalEarnedCount?: number | null;
   credits: CodexRateLimitResetCredit[];
+  rawCredits: CodexRateLimitResetCreditObservation[];
+  payloadAccountId: string | null;
   creditsObserved: boolean;
   invalidPayload: boolean;
+}
+
+export interface CodexConsumableResetCredit {
+  id: string;
+  resetType: 'codex_rate_limits';
+  status: 'available';
+  grantedAt: string | null;
+  grantedAtMs: number | null;
+  expiresAt: string;
+  expiresAtMs: number;
+  title: string | null;
+  description: string | null;
+  accountId: string | null;
+}
+
+export type CodexResetCreditSelectionMode = 'auto_fefo' | 'manual';
+
+export type CodexResetCreditSelectionBlockReason =
+  | 'not_realtime'
+  | 'invalid_payload'
+  | 'count_only_no_details'
+  | 'incomplete_credit_details'
+  | 'account_mismatch'
+  | 'no_valid_credits'
+  | 'all_credits_expired'
+  | 'invalid_credit_payload'
+  | 'selected_credit_unavailable';
+
+export interface CodexResetCreditSelectionResult {
+  ok: boolean;
+  reason?: CodexResetCreditSelectionBlockReason;
+  availableCount: number | null;
+  observedCount: number | null;
+  candidates: CodexConsumableResetCredit[];
+  selectedCredit: CodexConsumableResetCredit | null;
+  selectionMode: CodexResetCreditSelectionMode;
+  selectedWasEarliest: boolean;
+  requestedCreditFound: boolean;
+  isListTruncated: boolean;
+  expiredCount: number;
+  invalidCount: number;
+  mismatchedAccountCount: number;
+}
+
+export type CodexResetConsumeOutcome =
+  | 'reset'
+  | 'already_redeemed'
+  | 'nothing_to_reset'
+  | 'no_credit'
+  | 'unsupported_credit_id'
+  | 'rejected'
+  | 'outcome_unknown';
+
+export type CodexResetConsumeStatePhase =
+  | 'idle'
+  | 'verifying'
+  | 'confirming'
+  | 'revalidating'
+  | 'consuming'
+  | 'reconciling'
+  | 'outcome_unknown';
+
+export type CodexResetUnknownReconciliationStatus =
+  | 'still_available_unverified'
+  | 'target_redeeming'
+  | 'target_redeemed'
+  | 'target_expired'
+  | 'target_no_longer_available'
+  | 'unresolved_unknown';
+
+export interface CodexResetUnknownReconciliationResult {
+  status: CodexResetUnknownReconciliationStatus;
+  isTerminal: boolean;
+  availableCount: number | null;
+  candidates: CodexConsumableResetCredit[];
+  targetObservation: CodexRateLimitResetCreditObservation | null;
+  targetStillAvailable: boolean;
 }
 
 export interface CodexUsagePayload {
@@ -443,6 +536,7 @@ export interface CodexQuotaState extends CredentialScopedQuotaState {
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsBalance?: string | null;
+  creditsBalanceObservedAtMs?: number | null;
   creditsOverageLimitReached?: boolean | null;
   creditsApproxLocalMessages?: number | null;
   creditsApproxCloudMessages?: number | null;
@@ -689,27 +783,45 @@ export interface XaiQuotaState extends CredentialScopedQuotaState {
   errorStatus?: number;
 }
 
-// Plugin quota types — the generic quota shape served by CPA plugin quota
-// providers (POST /v0/management/plugins/{pluginId}/quota). The response is
-// normalized to the same subscription/groups/buckets contract used by the
-// built-in Antigravity provider.
-export interface PluginQuotaData {
-  groups: PluginQuotaGroup[];
-  summary: PluginQuotaSummaryItem[];
-  subscription: PluginQuotaSubscription | null;
-  serverTimeOffsetMs: number | null;
-  pluginId: string;
-  quotaProvider: string | null;
+// Generic plugin quota types (CPA v8 /plugins/:id/quota)
+export interface GenericQuotaMetric {
+  key: string;
+  label: string;
+  value: number;
+  unit?: string;
+  format?: 'number' | 'currency' | string;
+  currency?: string;
 }
 
-export interface PluginQuotaState extends CredentialScopedQuotaState {
+export interface GenericQuotaBucket {
+  id?: string;
+  window: string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface GenericQuotaGroup {
+  id?: string;
+  displayName: string;
+  buckets: GenericQuotaBucket[];
+}
+
+export interface GenericQuotaSubscription {
+  plan: string | null;
+  tierName: string | null;
+  tierId: string | null;
+}
+
+export interface GenericQuotaState extends CredentialScopedQuotaState {
   status: 'idle' | 'loading' | 'success' | 'error';
-  groups: PluginQuotaGroup[];
-  summary: PluginQuotaSummaryItem[];
-  subscription: PluginQuotaSubscription | null;
-  serverTimeOffsetMs: number | null;
-  pluginId: string | null;
-  quotaProvider: string | null;
+  pluginId?: string;
+  provider?: string;
+  subscription?: GenericQuotaSubscription | null;
+  summary: GenericQuotaMetric[];
+  groups: GenericQuotaGroup[];
+  serverTimeOffsetMs?: number | null;
+  quotaInventoryObserved?: boolean;
   error?: string;
   errorStatus?: number;
 }

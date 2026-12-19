@@ -22,9 +22,13 @@ import (
 )
 
 var ErrRequest = errors.New("invalid creation request")
+var ErrSecretInvalid = errors.New("invalid custom client key")
 var ErrNotFound = errors.New("creation result not found")
 var ErrConflict = repo.ErrConflict
 var ErrRetired = repo.ErrRetired
+var ErrDuplicate = repo.ErrSourceOwned
+var ErrSameSecret = repo.ErrSameSecret
+var ErrSecretRetired = repo.ErrSecretRetired
 
 // ErrAdoptedSecretRetired refuses to register a destination key whose secret is
 // already a superseded record here. The key operation journal committed that
@@ -202,19 +206,61 @@ func (s *Service) PrepareAdopted(secrets []string) ([]repo.Record, error) {
 }
 
 func (s *Service) RegisterAdopted(ctx context.Context, secrets []string) ([]Key, error) {
+	// Validate before touching s.runtimeIdentity so a nil receiver returns
+	// ErrRequest instead of panicking.
+	if s == nil || s.repo == nil {
+		return nil, ErrRequest
+	}
+	keys, _, err := s.registerAdoptedForRuntime(ctx, s.runtimeIdentity(ctx), secrets, nil)
+	return keys, err
+}
+
+// RegisterAdoptedForRuntime registers adopted Client Keys bound to an explicit,
+// verified runtime identity, failing closed when it is empty. It returns how
+// many records were newly inserted so a caller can distinguish newly adopted
+// keys from idempotent replays.
+func (s *Service) RegisterAdoptedForRuntime(ctx context.Context, runtimeIdentity string, secrets []string) ([]Key, int, error) {
+	return s.RegisterAdoptedForRuntimeWithCommitCheck(ctx, runtimeIdentity, secrets, nil)
+}
+
+// RegisterAdoptedForRuntimeWithCommitCheck is RegisterAdoptedForRuntime plus a
+// commit fence evaluated inside the registration transaction after the inserts
+// hold SQLite's write lock and before the commit.
+func (s *Service) RegisterAdoptedForRuntimeWithCommitCheck(
+	ctx context.Context,
+	runtimeIdentity string,
+	secrets []string,
+	beforeCommit func(ctx context.Context, tx *sql.Tx) error,
+) ([]Key, int, error) {
+	if s == nil || s.repo == nil || runtimeIdentity == "" || strings.TrimSpace(runtimeIdentity) != runtimeIdentity {
+		return nil, 0, ErrAdoptedRuntimeUnavailable
+	}
+	return s.registerAdoptedForRuntime(ctx, runtimeIdentity, secrets, beforeCommit)
+}
+
+func (s *Service) registerAdoptedForRuntime(
+	ctx context.Context,
+	runtimeIdentity string,
+	secrets []string,
+	beforeCommit func(ctx context.Context, tx *sql.Tx) error,
+) ([]Key, int, error) {
 	candidates, err := s.PrepareAdopted(secrets)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	records, err := s.repo.StageAdopted(ctx, candidates, s.runtimeIdentity(ctx))
+	records, inserted, err := s.repo.StageAdoptedWithCommitCheck(ctx, candidates, runtimeIdentity, beforeCommit)
 	if err != nil {
 		if errors.Is(err, repo.ErrRetired) {
-			return nil, ErrAdoptedSecretRetired
+			return nil, 0, ErrAdoptedSecretRetired
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	return publicKeys(records), nil
+	return publicKeys(records), inserted, nil
 }
+
+// ErrAdoptedRuntimeUnavailable refuses adopted registration when the runtime
+// identity could not be verified; an unbound record would be orphaned.
+var ErrAdoptedRuntimeUnavailable = errors.New("adopted client key runtime identity unavailable")
 
 // RegisterAdoptedWithJournal commits every adopted Client Key and claims the
 // one-shot initial install journal in one atomic SQLite transaction.
@@ -277,6 +323,9 @@ func stagedSecretMatches(record repo.Record, secret string) bool {
 	}
 	if model.ValidCanonicalClientKey(secret) && record.Preview == model.MaskedClientKey(secret) {
 		return true
+	}
+	if record.Origin == repo.OriginWorkspace {
+		return model.ValidCustomClientKey(secret) && record.Preview == model.MaskedAnyClientKey(secret)
 	}
 	if record.Origin == repo.OriginAdopted {
 		return record.Preview == model.MaskedImportedClientKey(secret)
@@ -503,16 +552,32 @@ func (s *Service) Lookup(ctx context.Context, requestID string) (Key, error) {
 	return Key{}, ErrNotFound
 }
 func (s *Service) Create(ctx context.Context, requestID string) (Result, bool, error) {
-	return s.CreateNamed(ctx, requestID, "")
+	return s.CreateWithSecret(ctx, requestID, "", "")
 }
 
 func (s *Service) CreateNamed(ctx context.Context, requestID, name string) (Result, bool, error) {
+	return s.CreateWithSecret(ctx, requestID, name, "")
+}
+
+func (s *Service) CreateWithSecret(ctx context.Context, requestID, name, customSecret string) (Result, bool, error) {
 	cleanedName, ok := ValidKeyName(name)
 	if !ok || !ValidRequestID(requestID) {
 		return Result{}, false, ErrRequest
 	}
+	if customSecret != "" && !model.ValidCustomClientKey(customSecret) {
+		return Result{}, false, ErrSecretInvalid
+	}
 	key, err := s.Lookup(ctx, requestID)
 	if err == nil {
+		if customSecret != "" {
+			existingRec, recErr := s.repo.ByRequestID(ctx, requestID)
+			if recErr != nil {
+				return Result{}, false, recErr
+			}
+			if existingRec == nil || existingRec.Hash != digest(customSecret) {
+				return Result{}, false, ErrConflict
+			}
+		}
 		return Result{Key: key}, false, nil
 	}
 	if !errors.Is(err, ErrNotFound) {
@@ -522,11 +587,14 @@ func (s *Service) CreateNamed(ctx context.Context, requestID, name string) (Resu
 	if err != nil {
 		return Result{}, false, err
 	}
-	raw := make([]byte, 32)
-	if _, err = rand.Read(raw); err != nil {
-		return Result{}, false, err
+	secret := customSecret
+	if secret == "" {
+		raw := make([]byte, 32)
+		if _, err = rand.Read(raw); err != nil {
+			return Result{}, false, err
+		}
+		secret = model.WorkspaceClientKeyPrefix + hex.EncodeToString(raw)
 	}
-	secret := model.WorkspaceClientKeyPrefix + hex.EncodeToString(raw)
 	ciphertext, err := s.protector.ProtectString(secret)
 	if err != nil {
 		return Result{}, false, err
@@ -543,10 +611,11 @@ func (s *Service) CreateNamed(ctx context.Context, requestID, name string) (Resu
 		},
 		Ciphertext:   ciphertext,
 		Hash:         digest(secret),
-		Preview:      model.MaskedClientKey(secret),
+		Preview:      model.MaskedAnyClientKey(secret),
 		Name:         cleanedName,
 		NameRevision: 1,
 		Origin:       repo.OriginWorkspace,
+		CustomSecret: customSecret != "",
 	}
 	created, err := s.repo.Create(ctx, v, s.runtimeIdentity(ctx))
 	if err != nil {
@@ -562,6 +631,13 @@ func (s *Service) CreateNamed(ctx context.Context, requestID, name string) (Resu
 // StageRotate stages or replays an Option B in-place secret rotation candidate
 // for targetID without modifying the active key until SaveOperation commits.
 func (s *Service) StageRotate(ctx context.Context, requestID, rawTargetID string) (StagedRotation, bool, error) {
+	return s.StageRotateWithSecret(ctx, requestID, rawTargetID, "")
+}
+
+// StageRotateWithSecret stages or replays an Option B in-place secret rotation
+// candidate for targetID using customSecret when non-empty or a newly generated
+// workspace secret otherwise.
+func (s *Service) StageRotateWithSecret(ctx context.Context, requestID, rawTargetID, customSecret string) (StagedRotation, bool, error) {
 	if !ValidRequestID(requestID) {
 		return StagedRotation{}, false, ErrRequest
 	}
@@ -569,15 +645,21 @@ func (s *Service) StageRotate(ctx context.Context, requestID, rawTargetID string
 	if err != nil {
 		return StagedRotation{}, false, ErrRequest
 	}
+	if customSecret != "" && !model.ValidCustomClientKey(customSecret) {
+		return StagedRotation{}, false, ErrSecretInvalid
+	}
 	if s == nil || s.repo == nil || s.protector == nil {
 		return StagedRotation{}, false, errors.New("secret protection unavailable")
 	}
-	raw := make([]byte, 32)
-	if _, err = rand.Read(raw); err != nil {
-		return StagedRotation{}, false, err
+	nextSecret := customSecret
+	if nextSecret == "" {
+		raw := make([]byte, 32)
+		if _, err = rand.Read(raw); err != nil {
+			return StagedRotation{}, false, err
+		}
+		nextSecret = model.WorkspaceClientKeyPrefix + hex.EncodeToString(raw)
 	}
-	generatedSecret := model.WorkspaceClientKeyPrefix + hex.EncodeToString(raw)
-	generatedCiphertext, err := s.protector.ProtectString(generatedSecret)
+	nextCiphertext, err := s.protector.ProtectString(nextSecret)
 	if err != nil {
 		return StagedRotation{}, false, err
 	}
@@ -585,10 +667,11 @@ func (s *Service) StageRotate(ctx context.Context, requestID, rawTargetID string
 	candidate := repo.RotationRecord{
 		RequestID:     requestID,
 		APIKeyID:      targetID,
-		NewCiphertext: generatedCiphertext,
-		NewHash:       digest(generatedSecret),
-		NewPreview:    model.MaskedClientKey(generatedSecret),
+		NewCiphertext: nextCiphertext,
+		NewHash:       digest(nextSecret),
+		NewPreview:    model.MaskedAnyClientKey(nextSecret),
 		CreatedAtMS:   now,
+		CustomSecret:  customSecret != "",
 	}
 	storedRot, targetRec, created, committed, err := s.repo.StageRotation(ctx, candidate)
 	if err != nil {
@@ -611,10 +694,10 @@ func (s *Service) StageRotate(ctx context.Context, requestID, rawTargetID string
 			Committed: true,
 		}, false, nil
 	}
-	newSecret := generatedSecret
+	newSecret := nextSecret
 	if !created {
 		newSecret, err = s.protector.UnprotectString(storedRot.NewCiphertext)
-		if err != nil || !model.ValidCanonicalClientKey(newSecret) || digest(newSecret) != storedRot.NewHash || storedRot.NewPreview != model.MaskedClientKey(newSecret) {
+		if err != nil || !model.ValidManagedClientKey(newSecret) || digest(newSecret) != storedRot.NewHash || storedRot.NewPreview != model.MaskedAnyClientKey(newSecret) {
 			return StagedRotation{}, false, errors.New("staged rotation secret unavailable")
 		}
 	}
@@ -704,7 +787,7 @@ func (s *Service) WithRotationSecrets(ctx context.Context, opID, rawTargetID str
 			return errors.New("staged rotation secret unavailable")
 		}
 		nextSecret, decErr := s.protector.UnprotectString(rot.NewCiphertext)
-		if decErr != nil || !model.ValidCanonicalClientKey(nextSecret) || digest(nextSecret) != rot.NewHash || rot.NewPreview != model.MaskedClientKey(nextSecret) || activeSecret == nextSecret {
+		if decErr != nil || !model.ValidManagedClientKey(nextSecret) || digest(nextSecret) != rot.NewHash || rot.NewPreview != model.MaskedAnyClientKey(nextSecret) || activeSecret == nextSecret {
 			return errors.New("staged rotation secret unavailable")
 		}
 		return consume(activeSecret, nextSecret)
@@ -923,7 +1006,7 @@ func (s *Service) MatchStagedSecret(ctx context.Context, candidate string) (bool
 	}
 	// The candidate shape matches secrets minted by Create. No caller input
 	// is interpolated into SQL or emitted in a response/log.
-	shape := model.ValidWorkspaceClientKey(candidate)
+	shape := model.ValidManagedClientKey(candidate)
 	sum := sha256.Sum256([]byte(candidate))
 	matched := 0
 	for _, record := range records {

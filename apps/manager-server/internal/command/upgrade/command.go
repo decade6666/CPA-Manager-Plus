@@ -173,6 +173,10 @@ var refusalCodes = []upgradeservice.UpgradeErrorCode{
 	upgradeservice.UpgradeErrorCPAConnectionConflict,
 	upgradeservice.UpgradeErrorCPAImportTargetForeign,
 	upgradeservice.UpgradeErrorCPAImportUnproven,
+	upgradeservice.UpgradeErrorCPAImportCredentialConflict,
+	upgradeservice.UpgradeErrorCPAImportVerifyFailed,
+	upgradeservice.UpgradeErrorStorePermissionDenied,
+	upgradeservice.UpgradeErrorStoreLockInvalid,
 	// A decision about the recorded operation the completion gate proves: a
 	// position it may not run from, a held fence, a source that is not mounted or
 	// not the volume the copy-in read, a reconciliation it cannot accept, a
@@ -241,13 +245,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: cpamp upgrade <subcommand>")
-	_, _ = fmt.Fprintln(w, "  worker [--check | --restart-parent]    serve the authenticated Linux Docker upgrade Unix socket")
-	_, _ = fmt.Fprintln(w, "  preflight --legacy <dir> [--source-version <vX.Y.Z>] [--target-dir DIR] [--scratch-dir DIR] [--json]")
+	_, _ = fmt.Fprintln(w, "  worker [--check | --restart-parent]    serve the authenticated Linux upgrade Unix socket")
+	_, _ = fmt.Fprintln(w, "  preflight --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target-dir DIR] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      inspect a stopped 1.x source; writes nothing")
 	_, _ = fmt.Fprintln(w, "                                      --target-dir is required when the Manager database path cannot be derived")
-	_, _ = fmt.Fprintln(w, "  run --legacy <dir> [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
+	_, _ = fmt.Fprintln(w, "  run --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      back up and copy a stopped 1.x source into the v2 data root")
-	_, _ = fmt.Fprintln(w, "  reconcile --legacy <dir> [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
+	_, _ = fmt.Fprintln(w, "  reconcile --legacy <dir> [--cpa-dir <dir>] [--source-version <vX.Y.Z>] [--target <dir>] [--bundle <dir>] [--scratch-dir DIR] [--json]")
 	_, _ = fmt.Fprintln(w, "            [--acknowledge <YYYY-MM-DD>]... [--acknowledge-parity-gaps]")
 	_, _ = fmt.Fprintln(w, "                                      compare the copied store with the 1.x source and mark")
 	_, _ = fmt.Fprintln(w, "                                      the days that can never be completed again")
@@ -279,6 +283,7 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags := flag.NewFlagSet("upgrade preflight", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory (usage.sqlite, data.key, usage-archives/)")
+	cpaDir := flags.String("cpa-dir", "", "optional stopped 1.x managed CPA directory containing config.yaml")
 	sourceVersion := flags.String("source-version", "", "optional observed 1.x release; the source schema remains the qualification authority")
 	targetDir := flags.String("target-dir", "", "directory on the volume that will receive the upgrade copy; defaults to the Manager data directory")
 	bundle := flags.String("bundle", "", "backup destination when placed outside <target-dir>/upgrade-backup")
@@ -308,6 +313,7 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:      *legacy,
+		CPADir:          strings.TrimSpace(*cpaDir),
 		DeclaredVersion: strings.TrimSpace(*sourceVersion),
 		TargetDir:       *targetDir,
 		BundleDir:       bundleDir,
@@ -347,6 +353,10 @@ func writePreflightSummary(w io.Writer, report upgradeservice.Report) {
 	}
 	if len(report.MissingTables) != 0 {
 		_, _ = fmt.Fprintf(w, "missing tables: %s\n", strings.Join(report.MissingTables, ","))
+	}
+	if len(report.UnexpectedTables) != 0 {
+		_, _ = fmt.Fprintf(w, "unexpected tables: %s (only verified CPAMP v1.14.x tables are admitted; verify the source database was not modified by external tools, forks, or v2)\n",
+			strings.Join(report.UnexpectedTables, ", "))
 	}
 	if !report.ParityGaps.Applicable && report.ParityGaps.Reason != "" {
 		_, _ = fmt.Fprintf(w, "parity: not applicable (%s)\n", report.ParityGaps.Reason)
@@ -422,30 +432,37 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := upgradeservice.ValidateScratchRoots(*scratchDir, statusRoots...); err != nil {
 		return codedFailure(upgradeservice.CodeSnapshotFailed, err)
 	}
-	// fails on a read-only volume. The row is read from a private copy instead.
-	snapshot, err := openStatusSnapshot(ctx, path, *scratchDir)
+	// A read-only reader cannot migrate or repair the row, so the two shapes it
+	// cannot read are reported through the shared store-schema mapping rather
+	// than as raw SQL or a malformed row. Retry covers open -> read -> close so
+	// an immutable direct-open change detected on Close is retried cleanly.
+	var (
+		operation model.UpgradeOperation
+		found     bool
+		readErr   error
+	)
+	err = withStatusSnapshot(ctx, path, *scratchDir, func(snapshot *upgradeservice.Snapshot) error {
+		operation = model.UpgradeOperation{}
+		found = false
+		readErr = nil
+		operation, found, readErr = upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, upgradeservice.ErrSourceChanged):
-			// The copy kept losing the race with a live Manager writer. That is
+			// The snapshot kept losing the race with a live Manager writer. That is
 			// a retryable condition, not a usage error: nothing the operator
 			// typed was wrong.
 			return fmt.Errorf("%w: %s: the Manager database changed during each of %d snapshot attempts; retry when the writer is quieter: %v",
 				ErrRetryable, upgradeservice.CodeSourceChanged, statusSnapshotAttempts, err)
 		case errors.Is(err, upgradeservice.ErrSnapshotFailed):
 			return codedFailure(upgradeservice.CodeSnapshotFailed, err)
+		case readErr != nil && err == readErr:
+			return refuseTyped(stderr, readErr)
 		default:
 			return err
 		}
-	}
-	defer func() { _ = snapshot.Close() }()
-	db := snapshot.DB()
-	// A read-only reader cannot migrate or repair the row, so the two shapes it
-	// cannot read are reported through the shared store-schema mapping rather
-	// than as raw SQL or a malformed row.
-	operation, found, err := upgradeservice.ReadRecordFrom(ctx, db)
-	if err != nil {
-		return refuseTyped(stderr, err)
 	}
 	output := statusOutput{}
 	if found {
@@ -465,7 +482,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 // runMigrate is the one command that adds the upgrade columns an older store
 // lacks. The read-only commands name it because neither a read-only open nor
 // the Upgrade-only admission can migrate the store.
-func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade migrate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	dbPath := flags.String("db-path", "", "Manager SQLite path; defaults to the Manager configuration")
@@ -480,6 +497,11 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	guard, err := ownershipGuardAcquired(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	if err := upgradeservice.MigrateOperationStore(ctx, path); err != nil {
 		return refuseTyped(stderr, err)
 	}
@@ -517,10 +539,11 @@ func writeStatusSummary(w io.Writer, output statusOutput) {
 // The preflight gate runs first: a blocked source writes nothing at all, and the
 // preflight itself reads a private snapshot of the source instead of opening it
 // in place.
-func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade run", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory (usage.sqlite, data.key, usage-archives/)")
+	cpaDir := flags.String("cpa-dir", "", "optional stopped 1.x managed CPA directory containing config.yaml")
 	sourceVersion := flags.String("source-version", "", "optional observed 1.x release; the source schema remains the qualification authority")
 	target := flags.String("target", "", "v2 data directory; defaults to the Manager data directory when every target member lands there")
 	bundle := flags.String("bundle", "", "backup destination; defaults to <target>/upgrade-backup")
@@ -574,6 +597,7 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	declaredVersion := strings.TrimSpace(*sourceVersion)
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
+		CPADir:          strings.TrimSpace(*cpaDir),
 		DeclaredVersion: declaredVersion,
 		TargetDir:       targetRoot,
 		BundleDir:       bundleDir,
@@ -593,13 +617,34 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	// exclusion of cooperating writers, but the source volume is never opened
 	// for writing and a stopped source preserved on a read-only mount still
 	// proves exclusivity.
-	lock, err := processlock.AcquireExistingReadOnly(upgradeservice.SourceDatabasePath(legacyRoot))
+	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
+	lock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
 	if err != nil {
-		return fmt.Errorf("take the 1.x ownership lock: %w", err)
+		// Only a held marker means the 1.x Manager is still running. A permission,
+		// invalid, read-only or unsupported-filesystem failure is classified so the
+		// operator reads the real condition instead of "stop the server".
+		return upgradeservice.ClassifySourceLockError(err, upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy), upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "copy_in",
+			Action:    "run",
+			LockOp:    "acquire_source_ro",
+			LockPath:  upgradeservice.LockFilePath(sourceDBPath),
+			Target:    "source",
+		})
 	}
 	defer func() { _ = lock.Close() }()
+	// The copy-in is this step's first write to the target, so the ownership
+	// guard arms here — after the flags parsed, after the preflight refused a
+	// blocked source, and after the source fence proved the source stopped — and
+	// only for a target that already belongs to a non-root Manager.
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		return err
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	result, err := upgradeservice.CopyIn(ctx, upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
+		CPADir:          strings.TrimSpace(*cpaDir),
 		DeclaredVersion: declaredVersion,
 		TargetRoot:      targetRoot,
 		BundleDir:       bundleDir,
@@ -613,7 +658,7 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	// The run stops at the copy-in by contract: reconciliation is a separate,
 	// authorized step, so the exact command to continue is printed rather than
 	// executed.
-	output.Next = nextReconcileCommand(legacyRoot, targetRoot, bundleDir, strings.TrimSpace(*sourceVersion), bundleOverride != "")
+	output.Next = nextReconcileCommand(legacyRoot, targetRoot, bundleDir, strings.TrimSpace(*sourceVersion), bundleOverride != "", strings.TrimSpace(*cpaDir))
 	writeRunOutput(stdout, *asJSON, output)
 	return nil
 }
@@ -665,10 +710,11 @@ func canonicalBundleFlagPath(raw string) (string, error) {
 // preflight gate runs first, so a blocked source is never compared. A
 // disagreement writes the report and exits 1: nothing was marked, and the
 // report names every day that needs an explicit acknowledgement.
-func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade reconcile", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory (usage.sqlite, data.key, usage-archives/)")
+	cpaDir := flags.String("cpa-dir", "", "optional stopped 1.x managed CPA directory containing config.yaml")
 	sourceVersion := flags.String("source-version", "", "optional observed 1.x release; the source schema remains the qualification authority")
 	target := flags.String("target", "", "v2 data directory; defaults to the Manager data directory")
 	bundle := flags.String("bundle", "", "backup destination of the recorded copy-in; defaults to <target>/upgrade-backup")
@@ -739,6 +785,7 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	report, err := upgradeservice.Preflight(ctx, upgradeservice.Options{
 		LegacyRoot:           legacyRoot,
+		CPADir:               strings.TrimSpace(*cpaDir),
 		DeclaredVersion:      strings.TrimSpace(*sourceVersion),
 		TargetDir:            targetRoot,
 		BundleDir:            bundleDir,
@@ -762,20 +809,42 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// same exclusive marker and the same excluded writers, but the source is
 	// never opened for writing and a stopped source preserved on a read-only
 	// mount still proves exclusivity.
-	sourceLock, err := processlock.AcquireExistingReadOnly(upgradeservice.SourceDatabasePath(legacyRoot))
+	sourceDBPath := upgradeservice.SourceDatabasePath(legacyRoot)
+	sourceLock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
 	if err != nil {
-		return fail(upgradeservice.CodedError(upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy),
-			"the 1.x source is held by another process; stop Manager Server and retry", err))
+		return fail(upgradeservice.ClassifySourceLockError(err, upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy), upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "reconcile",
+			Action:    "reconcile",
+			LockOp:    "acquire_source_ro",
+			LockPath:  upgradeservice.LockFilePath(sourceDBPath),
+			Target:    "source",
+		}))
 	}
 	defer func() { _ = sourceLock.Close() }()
-	targetLock, err := processlock.Acquire(upgradeservice.TargetDatabasePath(targetRoot))
+	targetDBPath := upgradeservice.TargetDatabasePath(targetRoot)
+	targetLock, err := processlock.Acquire(targetDBPath)
 	if err != nil {
-		return fail(upgradeservice.CodedError(upgradeservice.UpgradeErrorTargetLocked,
-			"the v2 data root is held by another process; stop Manager Server and retry", err))
+		return fail(upgradeservice.ClassifyTargetLockError(err, upgradeservice.UpgradeErrorTargetLocked, upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "reconcile",
+			Action:    "reconcile",
+			LockOp:    "acquire_target",
+			LockPath:  upgradeservice.LockFilePath(targetDBPath),
+			Target:    "target",
+		}))
 	}
 	defer func() { _ = targetLock.Close() }()
+	// Reconcile marks the store this target holds, so the same guard the copy-in
+	// arms applies once the target fence is in hand.
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		return fail(err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	reconcileReport, err := upgradeservice.Reconcile(ctx, upgradeservice.Options{
 		LegacyRoot:            legacyRoot,
+		CPADir:                strings.TrimSpace(*cpaDir),
 		DeclaredVersion:       strings.TrimSpace(*sourceVersion),
 		TargetRoot:            targetRoot,
 		BundleDir:             bundleDir,
@@ -833,9 +902,14 @@ func stagePastCopyIn(stage model.UpgradeStage) bool {
 // copy-in. It is printed, never executed: reconciliation is its own step. Every
 // argument is quoted for the shell, not for Go: the operator pastes this line,
 // so a path containing `$` or backticks must reach the command unchanged.
-func nextReconcileCommand(legacyRoot, targetRoot, bundleDir string, declaredVersion string, explicitBundle bool) string {
+func nextReconcileCommand(legacyRoot, targetRoot, bundleDir string, declaredVersion string, explicitBundle bool, cpaDirs ...string) string {
 	command := fmt.Sprintf("cpamp upgrade reconcile --legacy %s --target %s",
 		upgradeservice.ShellQuote(legacyRoot), upgradeservice.ShellQuote(targetRoot))
+	if len(cpaDirs) > 0 {
+		if trimmedCPA := strings.TrimSpace(cpaDirs[0]); trimmedCPA != "" {
+			command += fmt.Sprintf(" --cpa-dir %s", upgradeservice.ShellQuote(trimmedCPA))
+		}
+	}
 	if trimmed := strings.TrimSpace(declaredVersion); trimmed != "" {
 		command += fmt.Sprintf(" --source-version %s", upgradeservice.ShellQuote(trimmed))
 	}
@@ -1009,17 +1083,16 @@ func layoutMismatch(detail string) error {
 		ErrUsage, upgradeservice.CodeTargetLayoutMismatch, detail)
 }
 
-// openStatusSnapshot copies the Manager database, retrying a bounded number of
-// times when the copy raced a live writer. Every other failure is returned at
-// once: a missing database or an unusable scratch directory does not get better
-// by waiting.
+// withStatusSnapshot reads the Manager database through a snapshot, retrying a
+// bounded number of times across open -> fn -> close when the read raced a live
+// writer. Every other failure is returned at once: a missing database or an
+// unusable scratch directory does not get better by waiting.
 //
 // This is the one place retries are allowed. Preflight stays fail-closed — a
 // legacy source that is still being written must be stopped, never polled.
-func openStatusSnapshot(ctx context.Context, path string, scratchDir string) (*upgradeservice.Snapshot, error) {
-	return upgradeservice.OpenSnapshotWithRetry(ctx, openSnapshot, path, scratchDir)
+func withStatusSnapshot(ctx context.Context, path string, scratchDir string, fn func(*upgradeservice.Snapshot) error) error {
+	return upgradeservice.WithSnapshotRetry(ctx, openSnapshot, path, scratchDir, fn)
 }
-
 // codedFailure prefixes a failure with the shared upgrade code vocabulary so the
 // operator sees upgrade_snapshot_failed instead of a bare exit code.
 func codedFailure(code string, cause error) error {
@@ -1038,4 +1111,33 @@ func resolveManagerDatabasePath(override string) (string, error) {
 		return "", fmt.Errorf("%w: Manager database path is empty; pass --db-path", ErrUsage)
 	}
 	return cfg.DBPath, nil
+}
+
+// targetRootFromFlagArgs extracts the --target flag (or default Manager target
+// root) so root CLI ownership hygiene applies to subcommands routed through Run
+// without changing their flag parsing or error paths.
+func targetRootFromFlagArgs(args []string) string {
+	var override string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--target" || arg == "-target":
+			if i+1 < len(args) {
+				override = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(arg, "--target="):
+			override = strings.TrimPrefix(arg, "--target=")
+		case strings.HasPrefix(arg, "-target="):
+			override = strings.TrimPrefix(arg, "-target=")
+		}
+	}
+	root, err := resolveTargetRoot(override)
+	if err != nil {
+		return ""
+	}
+	return root
 }

@@ -442,7 +442,7 @@ describe('upgrade authentication lifecycle', () => {
         if (url.endsWith('/installation/upgrade/runtime/artifact')) {
           return Response.json({
             schemaVersion: 1,
-            pinned: { version: '8.0.55', artifactId: digest },
+            pinned: { version: '8.1.29', artifactId: digest },
             active: null,
             required: true,
             operation: null,
@@ -521,7 +521,7 @@ describe('upgrade authentication lifecycle', () => {
       };
       const artifact = {
         schemaVersion: 1,
-        pinned: { version: '8.0.55', artifactId: digest },
+        pinned: { version: '8.1.29', artifactId: digest },
         active: null,
         required: true,
         operation: null,
@@ -4013,5 +4013,22 @@ describe('upgrade authentication lifecycle', () => {
     expect(renderer.root.findByProps({ 'data-testid': 'upgrade-boot-failed' })).toBeTruthy();
     expect(entryParagraphs()).toContain(upgradeEntryText('observationUnavailableHelp', 'en'));
     expect(entryParagraphs()).not.toContain(upgradeEntryText('recordedObservationHelp', 'en'));
+  });
+
+  it('surfaces localized proxy_redirect diagnostic when verifyUpgradeCredential hits an upstream reverse-proxy redirect', async () => {
+    mocks.verify.mockRejectedValueOnce(new UpgradeAuthenticationError('network', undefined, true));
+    await act(async () => {
+      renderer = create(<UpgradeAuthenticationEntry />);
+    });
+    await act(async () => {
+      await adapter().authenticate('old-key', false);
+    });
+    expect(adapter().error).toBe(upgradeEntryText('proxy_redirect', 'en'));
+    expect(adapter().error).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+
+    await act(async () => {
+      await loginI18n.changeLanguage('zh-CN');
+    });
+    expect(adapter().error).toBe(upgradeEntryText('proxy_redirect', 'zh-CN'));
   });
 });

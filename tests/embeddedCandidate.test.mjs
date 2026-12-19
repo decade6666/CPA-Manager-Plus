@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,11 +11,14 @@ import * as productionRendererModule from '../bin/release/render-embedded-compos
 import {
   assertCanonicalCpaArtifact,
   COMPOSE_FILENAME,
+  EXPECTED_CPA_ARM64_ARTIFACT_ID,
+  EXPECTED_CPA_ARM64_SHA256,
   EXPECTED_CPA_ARTIFACT_ID,
   composeYamlToRuntime12ConfigJson,
   EXPECTED_CPA_SHA256,
   PACKAGED_PATHS,
   PAIRING_FILENAME,
+  PLATFORMS,
   renderEmbeddedReleaseArtifacts as publicRender,
   verifyEmbeddedReleaseArtifacts as publicVerify,
   resolveFullWebAndApiMetadata,
@@ -91,22 +94,19 @@ describe('R1-1 candidate local load contracts', () => {
     'utf8'
   );
 
-  it('names every role and exports the engine-loadable transport in the same build invocation', () => {
+  it('names every role and builds multi-arch OCI archives without the docker exporter', () => {
+    expect(builder).toContain('--platform linux/amd64,linux/arm64');
     expect(builder).toContain(
       '--output "type=oci,name=cpamp-r1-$role:candidate,dest=$output/$role.oci.tar"'
     );
-    expect(builder).toContain('--output "type=docker,dest=$output/$role.docker.tar"');
     expect(builder).toContain('--tag "cpamp-r1-$role:candidate"');
-    // One role block holds both outputs, so the transport cannot be a rebuild.
     const argsBlock = builder.slice(
       builder.indexOf('  args=('),
       builder.indexOf('  if [[ -n "$target" ]]')
     );
+    expect(argsBlock).toContain('--platform linux/amd64,linux/arm64');
     expect(argsBlock).toContain('type=oci,name=cpamp-r1-$role:candidate');
-    expect(argsBlock).toContain('type=docker,dest=$output/$role.docker.tar');
-    expect(builder.indexOf('type=docker,dest')).toBeLessThan(
-      builder.indexOf('docker buildx build ${builder_args[@]+')
-    );
+    expect(argsBlock).not.toContain('type=docker');
   });
 
   it('refuses the docker driver and forwards the explicitly selected container builder', () => {
@@ -121,7 +121,7 @@ describe('R1-1 candidate local load contracts', () => {
     );
   });
 
-  it('keeps the load opt-in and verifies the loaded id against the verified evidence', () => {
+  it('keeps the load opt-in, synthesizes host-arch docker tar from verified OCI blobs, and verifies loaded id', () => {
     expect(builder).toContain('if [[ "${CPAMP_CANDIDATE_LOAD:-0}" == "1" ]]; then');
     expect(builder).toContain('docker load --input "$output/$role.docker.tar"');
     // The OCI archive is evidence only: the engine never loads it directly.
@@ -131,7 +131,7 @@ describe('R1-1 candidate local load contracts', () => {
     );
     expect(builder).toContain('the build transport did not carry the reference');
     expect(builder).toContain('"$actual_id" != "$expected_id"');
-    expect(builder).toContain('"images"][sys.argv[2]]["imageConfigDigest"]');
+    expect(builder).toContain('"images"][sys.argv[2]]["platforms"][sys.argv[3]]["imageConfigDigest"]');
     expect(builder).toContain('load-evidence.json');
   });
 
@@ -276,7 +276,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     const canonical = {
       schemaVersion: 1,
       engine: 'cpa',
-      version: '8.0.55',
+      version: '8.1.29',
       artifactId: EXPECTED_CPA_ARTIFACT_ID,
     };
     expect(() =>
@@ -284,8 +284,8 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     ).not.toThrow();
     for (const artifact of [
       { ...canonical, note: 'extra' },
-      { schemaVersion: 1, engine: 'cpa', version: '8.0.55' },
-      { ...canonical, version: '8.0.54' },
+      { schemaVersion: 1, engine: 'cpa', version: '8.1.29' },
+      { ...canonical, version: '8.0.55' },
     ]) {
       expect(() =>
         assertCanonicalCpaArtifact(artifact, EXPECTED_CPA_ARTIFACT_ID, EXPECTED_CPA_ARTIFACT_ID)
@@ -294,9 +294,9 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
   });
 
   it.each([
-    ['v2.0.0-beta.1', '2.0.0-beta.1'],
+    ['v2.0.0-beta.3', '2.0.0-beta.3'],
     ['2.0.0-r1candidate', '2.0.0-r1candidate'],
-  ])('renders digest-pinned single-image compose and pairing for %s', (version, baseTag) => {
+  ])('renders multi-arch digest-pinned compose and Schema v2 pairing for %s', (version, baseTag) => {
     const evidence = makeCandidateEvidence();
     const { composeYaml, composeJson, pairing } = renderEmbeddedReleaseArtifacts(evidence, {
       version,
@@ -306,17 +306,31 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     expect(composeYaml).not.toMatch(/^\s*build\s*:/m);
     expect(composeYaml).not.toContain('CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK');
     expect(composeJson.services['cpamp'].image).toBe(
-      `seakee/cpamp:${baseTag}-full@${evidence.images.full.platformManifestDigest}`
+      `seakee/cpamp:${baseTag}-full@${evidence.images.full.manifestDigest}`
     );
+    expect(evidence.images.slim.archiveSize).toBe(
+      readFileSync(join(fixtureDir, 'slim.oci.tar')).byteLength
+    );
+    expect(evidence.images.full.archiveSize).toBe(
+      readFileSync(join(fixtureDir, 'full.oci.tar')).byteLength
+    );
+    const wrongSizeEvidence = structuredClone(evidence);
+    wrongSizeEvidence.images.full.archiveSize += 1;
+    expect(() =>
+      renderEmbeddedReleaseArtifacts(wrongSizeEvidence, { version })
+    ).toThrow(/OCI archive size mismatch for full/);
 
     expect(pairing).toMatchObject({
-      schema_version: 1,
+      schema_version: 2,
       version,
       source_commit: sourceCommit,
-      platform: 'linux/amd64',
+      platforms: ['linux/amd64', 'linux/arm64'],
       cpa: {
-        version: '8.0.55',
-        artifact_id: `sha256:${fixture.sha}`,
+        version: '8.1.29',
+        artifacts: {
+          'linux/amd64': { artifact_id: `sha256:${fixture.sha}` },
+          'linux/arm64': { artifact_id: `sha256:${fixture.arm64Sha}` },
+        },
       },
       fullweb: {
         manifest_sha256: evidence.images.full.fullWebSummary.manifestSHA256,
@@ -336,20 +350,32 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       images: {
         slim: {
           tag: baseTag,
-          image_ref: `seakee/cpamp:${baseTag}@${evidence.images.slim.platformManifestDigest}`,
+          manifest_digest: evidence.images.slim.manifestDigest,
+          image_ref: `seakee/cpamp:${baseTag}@${evidence.images.slim.manifestDigest}`,
         },
         full: {
           tag: `${baseTag}-full`,
+          manifest_digest: evidence.images.full.manifestDigest,
           image_ref: composeJson.services['cpamp'].image,
         },
       },
     });
-    expect(pairing.images.slim.image_config_digest).toBe(
-      evidence.images.slim.imageConfigDigest
-    );
-    expect(pairing.images.full.image_config_digest).toBe(
-      evidence.images.full.imageConfigDigest
-    );
+    expect(pairing.platform).toBeUndefined();
+    for (const role of ['slim', 'full']) {
+      expect(pairing.images[role].image_config_digest).toBeUndefined();
+      expect(pairing.images[role].binary_sha256).toBeUndefined();
+      expect(pairing.images[role].release_provenance_sha256).toBeUndefined();
+      for (const plat of PLATFORMS) {
+        expect(pairing.images[role].platforms[plat]).toEqual({
+          manifest_digest: evidence.images[role].platforms[plat].manifestDigest,
+          image_config_digest: evidence.images[role].platforms[plat].imageConfigDigest,
+          binary_sha256:
+            evidence.images[role].platforms[plat].packagedFiles[PACKAGED_PATHS.binaries.manager],
+          release_provenance_sha256:
+            evidence.images[role].platforms[plat].packagedFiles[PACKAGED_PATHS.provenance],
+        });
+      }
+    }
   });
 
   it('fails closed on :latest, tag-only references, digest mismatches, source commit drift, and tampered Web/API or compose invariants', () => {
@@ -404,13 +430,15 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       })
     ).toThrow(/manifest digest mismatch for full/);
 
-    // 4. Mismatched source_commit across variants / Manager binary
-    const driftedSourceEvidence = structuredClone(evidence);
-    driftedSourceEvidence.images.full.goBinaryIdentity.managerCompiledSourceClaim =
-      '0'.repeat(40);
-    expect(() => renderEmbeddedReleaseArtifacts(driftedSourceEvidence)).toThrow(
-      /Manager compiled source commit/
-    );
+    // 4. Mismatched source_commit across variants / Manager binary (both amd64 and arm64)
+    for (const plat of PLATFORMS) {
+      const driftedSourceEvidence = structuredClone(evidence);
+      driftedSourceEvidence.images.full.platforms[plat].goBinaryIdentity.managerCompiledSourceClaim =
+        '0'.repeat(40);
+      expect(() => renderEmbeddedReleaseArtifacts(driftedSourceEvidence)).toThrow(
+        /Manager compiled source commit/
+      );
+    }
 
     for (const role of ['slim', 'full']) {
       const driftedRoleEvidence = structuredClone(evidence);
@@ -419,6 +447,33 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
         new RegExp(`${role} sourceCommitClaim differs`)
       );
     }
+
+    // 4b. Multi-arch Schema v2 pairing tamper checks (missing arm64, swapped CPA pins, top-level single-arch keys)
+    const missingArm64Pairing = structuredClone(pairing);
+    delete missingArm64Pairing.images.full.platforms['linux/arm64'];
+    expect(() =>
+      verifyEmbeddedReleaseArtifacts({ evidence, composeText: composeYaml, pairing: missingArm64Pairing })
+    ).toThrow(/pairing images\.full\.platforms must contain exact linux\/amd64, linux\/arm64/);
+
+    const swappedCpaPairing = structuredClone(pairing);
+    swappedCpaPairing.cpa.artifacts['linux/amd64'].artifact_id = `sha256:${fixture.arm64Sha}`;
+    swappedCpaPairing.cpa.artifacts['linux/arm64'].artifact_id = `sha256:${fixture.sha}`;
+    expect(() =>
+      verifyEmbeddedReleaseArtifacts({ evidence, composeText: composeYaml, pairing: swappedCpaPairing })
+    ).toThrow(/pairing CPA pin mismatch for linux\/amd64/);
+
+    const topLevelConfigPairing = structuredClone(pairing);
+    topLevelConfigPairing.images.full.image_config_digest =
+      pairing.images.full.platforms['linux/amd64'].image_config_digest;
+    expect(() =>
+      verifyEmbeddedReleaseArtifacts({ evidence, composeText: composeYaml, pairing: topLevelConfigPairing })
+    ).toThrow(/must not contain top-level image_config_digest/);
+
+    const singularPlatformPairing = structuredClone(pairing);
+    singularPlatformPairing.platform = 'linux/amd64';
+    expect(() =>
+      verifyEmbeddedReleaseArtifacts({ evidence, composeText: composeYaml, pairing: singularPlatformPairing })
+    ).toThrow(/must not contain singular platform field/);
     // 5. Tampered Full Web manifest or API contract digest in pairing
     const badWebPairing = structuredClone(pairing);
     badWebPairing.fullweb.manifest_sha256 = 'sha256:' + '0'.repeat(64);
@@ -682,19 +737,26 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
         pairing: missingImageRefPairing,
       })
     ).toThrow(/image_ref missing or mismatched for full/);
-  });
+  }, 30_000);
 
   function officialEvidence() {
     const evidence = makeCandidateEvidence();
-    evidence.officialCPA.verifiedFinalImageExecutableSHA256 = EXPECTED_CPA_SHA256;
-    evidence.images.full.packagedFiles[PACKAGED_PATHS.cpaBinary] = EXPECTED_CPA_ARTIFACT_ID;
+    evidence.officialCPA.platforms['linux/amd64'].verifiedFinalImageExecutableSHA256 =
+      EXPECTED_CPA_SHA256;
+    evidence.officialCPA.platforms['linux/arm64'].verifiedFinalImageExecutableSHA256 =
+      EXPECTED_CPA_ARM64_SHA256;
+    evidence.images.full.platforms['linux/amd64'].packagedFiles[PACKAGED_PATHS.cpaBinary] =
+      EXPECTED_CPA_ARTIFACT_ID;
+    evidence.images.full.platforms['linux/arm64'].packagedFiles[PACKAGED_PATHS.cpaBinary] =
+      EXPECTED_CPA_ARM64_ARTIFACT_ID;
     return evidence;
   }
 
   it('requires both variant archives on every public release API regardless of caller options', () => {
     const evidence = officialEvidence();
     const { composeYaml, pairing } = renderEmbeddedReleaseArtifacts(makeCandidateEvidence());
-    pairing.cpa.artifact_id = EXPECTED_CPA_ARTIFACT_ID;
+    pairing.cpa.artifacts['linux/amd64'].artifact_id = EXPECTED_CPA_ARTIFACT_ID;
+    pairing.cpa.artifacts['linux/arm64'].artifact_id = EXPECTED_CPA_ARM64_ARTIFACT_ID;
     for (const options of [{}, { requireOciArchives: false }]) {
       expect(() => publicRender(evidence, options)).toThrow(/missing required OCI archive for slim/);
       expect(() => resolveFullWebAndApiMetadata(evidence, options)).toThrow(/missing required OCI archive for slim/);
@@ -726,11 +788,17 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       'EXPECTED_API_CONTRACT_QUALIFICATION',
       'EXPECTED_API_PATH',
       'EXPECTED_API_SUFFIX',
+      'EXPECTED_CPA_ARM64_ARTIFACT_ID',
+      'EXPECTED_CPA_ARM64_SHA256',
       'EXPECTED_CPA_ARTIFACT_ID',
+      'EXPECTED_CPA_ARTIFACT_IDS',
       'EXPECTED_CPA_SHA256',
+      'EXPECTED_CPA_SHA256S',
       'EXPECTED_CPA_VERSION',
       'PACKAGED_PATHS',
       'PAIRING_FILENAME',
+      'PLATFORMS',
+      'PLATFORM_ARCH',
       'ROLES',
       'assertCanonicalCpaArtifact',
       'composeYamlToRuntime12ConfigJson',
@@ -756,17 +824,26 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       )
     ).toEqual([]);
     expect(EXPECTED_CPA_SHA256).toBe(
-      'e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7'
+      '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c'
     );
     expect(EXPECTED_CPA_ARTIFACT_ID).toBe(
-      'sha256:e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7'
+      'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c'
+    );
+    expect(EXPECTED_CPA_ARM64_SHA256).toBe(
+      '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f'
+    );
+    expect(EXPECTED_CPA_ARM64_ARTIFACT_ID).toBe(
+      'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f'
     );
 
     // (b) After synthetic fixture rendering, every public production check still uses the constant official pin
     const syntheticEvidence = makeCandidateEvidence();
     const { composeYaml, pairing } = renderEmbeddedReleaseArtifacts(syntheticEvidence);
     const syntheticPairing = structuredClone(pairing);
-    expect(syntheticPairing.cpa.artifact_id).toBe(`sha256:${fixture.sha}`);
+    expect(syntheticPairing.cpa.artifacts['linux/amd64'].artifact_id).toBe(`sha256:${fixture.sha}`);
+    expect(syntheticPairing.cpa.artifacts['linux/arm64'].artifact_id).toBe(
+      `sha256:${fixture.arm64Sha}`
+    );
     const fullTar = join(fixtureDir, 'full.oci.tar');
     const syntheticEvidencePath = join(fixtureDir, 'candidate-evidence.json');
     const syntheticPairingPath = join(fixtureDir, 'synthetic-pairing.json');
@@ -776,11 +853,11 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     writeFileSync(syntheticPairingPath, JSON.stringify(syntheticPairing));
 
     const evidence = officialEvidence();
-    pairing.cpa.artifact_id = EXPECTED_CPA_ARTIFACT_ID;
+    pairing.cpa.artifacts['linux/amd64'].artifact_id = EXPECTED_CPA_ARTIFACT_ID;
+    pairing.cpa.artifacts['linux/arm64'].artifact_id = EXPECTED_CPA_ARM64_ARTIFACT_ID;
     writeFileSync(evidencePath, JSON.stringify(evidence));
     writeFileSync(composePath, composeYaml);
     writeFileSync(pairingPath, JSON.stringify(pairing));
-
     const assertPublicEntriesRejectNonOfficialCpa = (mod) => {
       expect(() => mod.validateCandidateEvidence(syntheticEvidence)).toThrow(
         /officialCPA pin mismatch/
@@ -823,13 +900,13 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
 
       expect(() =>
         mod.verifyOciArchiveAgainstRoleEvidence(fullTar, 'full', evidence)
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/official CPA v8\.1\.29 executable hash mismatch/);
       expect(() =>
         mod.resolveFullWebAndApiMetadata(evidence, { evidenceDir: fixtureDir })
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/OCI archive CPA artifact manifest mismatch/);
       expect(() =>
         mod.renderEmbeddedReleaseArtifacts(evidence, { evidenceDir: fixtureDir })
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/OCI archive CPA artifact manifest mismatch/);
       expect(() =>
         mod.verifyEmbeddedReleaseArtifacts({
           evidence,
@@ -837,7 +914,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
           pairing,
           evidenceDir: fixtureDir,
         })
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/OCI archive CPA artifact manifest mismatch/);
       expect(() =>
         mod.runCli([
           '--evidence',
@@ -847,7 +924,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
           '--pairing-out',
           pairingPath,
         ])
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/OCI archive CPA artifact manifest mismatch/);
       expect(() =>
         mod.runCli([
           '--verify',
@@ -858,9 +935,8 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
           '--pairing',
           pairingPath,
         ])
-      ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+      ).toThrow(/OCI archive CPA artifact manifest mismatch/);
     };
-
     assertPublicEntriesRejectNonOfficialCpa({
       validateCandidateEvidence: publicValidateCandidateEvidence,
       resolveFullWebAndApiMetadata,
@@ -943,7 +1019,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
         '--pairing-out',
         pairingPath,
       ])
-    ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+    ).toThrow(/OCI archive CPA artifact manifest mismatch/);
     expect(() =>
       run(process.execPath, [
         entry,
@@ -955,7 +1031,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
         '--pairing',
         pairingPath,
       ])
-    ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+    ).toThrow(/OCI archive CPA artifact manifest mismatch/);
     expect(() =>
       run('python3', [
         'bin/release/verify-embedded-candidate.py',
@@ -966,7 +1042,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
         '--verify-pairing',
         pairingPath,
       ])
-    ).toThrow(/official CPA v8\.0\.55 executable hash mismatch/);
+    ).toThrow(/OCI archive CPA artifact manifest mismatch/);
   });
 
   it('rejects missing archives and malformed receipts in the isolated fixture', () => {
@@ -986,7 +1062,8 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       bad.images.full.archive = archive;
       expect(() => renderEmbeddedReleaseArtifacts(bad)).toThrow(/invalid or missing archive filename for full/);
     }
-    evidence.images.full.packagedFiles[PACKAGED_PATHS.cpaArtifact] = 'sha256:' + '7'.repeat(64);
+    evidence.images.full.platforms['linux/arm64'].packagedFiles[PACKAGED_PATHS.cpaArtifact] =
+      'sha256:' + '7'.repeat(64);
     expect(() => renderEmbeddedReleaseArtifacts(evidence)).toThrow(/CPA artifact manifest digest mismatch/);
     expect(() => verifyEmbeddedReleaseArtifacts({ evidence, composeText: composeYaml, pairing })).toThrow(/CPA artifact manifest digest mismatch/);
   });
@@ -1003,7 +1080,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
 
   it('keeps template verification independent of deployment host binding', () => {
     const refs = Object.fromEntries(['slim', 'full'].map(role => [role,
-      `seakee/cpamp:2.0.0-beta.1${role === 'full' ? '-full' : ''}@${makeCandidateEvidence().images[role].platformManifestDigest}`]));
+      `seakee/cpamp:2.0.0-beta.1${role === 'full' ? '-full' : ''}@${makeCandidateEvidence().images[role].manifestDigest}`]));
     const compose = renderEmbeddedComposeYaml(refs);
     const path = join(fixtureDir, 'port-template.yml');
     writeFileSync(path, compose);
@@ -1046,4 +1123,624 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       })
     ).toThrow(/pairing version \(2\.0\.0-beta\.1\) differs from expected version \(2\.0\.0-beta\.2\)/);
   });
+
+  it('publishes multi-arch OCI indices via skopeo copy --all and rejects non-v2 or single-arch pairings', () => {
+    const evidence = makeCandidateEvidence();
+    const { pairing } = renderEmbeddedReleaseArtifacts(evidence, { version: '2.0.0-beta.3' });
+    const workDir = mkdtempSync(join(tmpdir(), 'cpamp-oci-publish-test-'));
+    try {
+      const candDir = join(workDir, 'v2-embedded-candidate');
+      const fakeBin = join(workDir, 'fakebin');
+      const logFile = join(workDir, 'skopeo.log');
+      const stateDir = join(workDir, 'state');
+      mkdirSync(candDir, { recursive: true });
+      mkdirSync(fakeBin, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(candDir, 'slim.oci.tar'), 'slim-archive');
+      writeFileSync(join(candDir, 'full.oci.tar'), 'full-archive');
+
+      const slimIndexBytes = JSON.stringify({ role: 'slim', multiarch: true });
+      const fullIndexBytes = JSON.stringify({ role: 'full', multiarch: true });
+      const slimDigest = 'sha256:' + createHash('sha256').update(slimIndexBytes).digest('hex');
+      const fullDigest = 'sha256:' + createHash('sha256').update(fullIndexBytes).digest('hex');
+      const testPairing = structuredClone(pairing);
+      testPairing.images.slim.manifest_digest = slimDigest;
+      testPairing.images.slim.image_ref = `seakee/cpamp:2.0.0-beta.3@${slimDigest}`;
+      testPairing.images.full.manifest_digest = fullDigest;
+      testPairing.images.full.image_ref = `seakee/cpamp:2.0.0-beta.3-full@${fullDigest}`;
+      const pairingRaw = JSON.stringify(testPairing);
+      const pairingDigest = 'sha256:' + createHash('sha256').update(pairingRaw).digest('hex');
+      writeFileSync(join(candDir, 'embedded-release-pairing.json'), pairingRaw);
+      writeFileSync(join(workDir, 'published-pairing.json'), pairingRaw);
+
+      const skopeoScript = `#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("skopeo version 1.15.0")
+    sys.exit(0)
+assert "--override-os" not in args and "--override-arch" not in args, f"unexpected arch override: {args}"
+with open(os.environ["FAKE_SKOPEO_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\\n")
+state = pathlib.Path(os.environ["FAKE_SKOPEO_STATE"])
+if args[0] == "inspect":
+    ref = args[-1]
+    if ref == "docker://docker.io/seakee/cpa-manager-plus:latest":
+        sys.stdout.write('{"legacy":"latest"}')
+        sys.exit(0)
+    key = hashlib.sha256(ref.encode()).hexdigest()
+    path = state / key
+    if not path.exists():
+        sys.stderr.write("manifest unknown\\n")
+        sys.exit(1)
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[0] == "copy":
+    assert "--all" in args, f"skopeo copy must pass --all: {args}"
+    assert "--preserve-digests" in args, f"skopeo copy must pass --preserve-digests: {args}"
+    src, dst = args[-2], args[-1]
+    if src.endswith("slim.oci.tar"):
+        payload = os.environ["FAKE_SLIM_INDEX"]
+    elif src.endswith("full.oci.tar"):
+        payload = os.environ["FAKE_FULL_INDEX"]
+    else:
+        payload = os.environ["FAKE_SLIM_INDEX"] if os.environ["FAKE_SLIM_DIGEST"] in src else os.environ["FAKE_FULL_INDEX"]
+    (state / hashlib.sha256(dst.encode()).hexdigest()).write_text(payload, encoding="utf-8")
+    sys.exit(0)
+sys.exit(2)
+`;
+      const curlScript = `#!/usr/bin/env python3
+import json, os, pathlib, sys
+url = sys.argv[-1]
+if "update-index-v2.json" in url:
+    sys.stdout.write(json.dumps({"channels": {"beta": {"version": "v2.0.0-beta.3"}}}))
+elif "releases/tags/v2.0.0-beta.3" in url:
+    sys.stdout.write(json.dumps({
+        "tag_name": "v2.0.0-beta.3",
+        "draft": False,
+        "prerelease": True,
+        "published_at": "2026-12-03T00:00:00Z",
+        "assets": [{
+            "name": "embedded-release-pairing.json",
+            "state": "uploaded",
+            "id": 101,
+            "digest": os.environ["FAKE_PAIRING_DIGEST"],
+        }],
+    }))
+elif "releases/assets/101" in url:
+    sys.stdout.write(pathlib.Path(os.environ["FAKE_PAIRING_PATH"]).read_text(encoding="utf-8"))
+else:
+    sys.exit(1)
+`;
+      writeFileSync(join(fakeBin, 'skopeo'), skopeoScript);
+      chmodSync(join(fakeBin, 'skopeo'), 0o755);
+      writeFileSync(join(fakeBin, 'curl'), curlScript);
+      chmodSync(join(fakeBin, 'curl'), 0o755);
+
+      const baseEnv = {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+        RUNNER_TEMP: workDir,
+        RELEASE_TAG: 'v2.0.0-beta.3',
+        VERSION_TAG: '2.0.0-beta.3',
+        GITHUB_SHA: sourceCommit,
+        GITHUB_API_URL: 'https://api.github.invalid',
+        GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
+        DOCKERHUB_USERNAME: 'seakee',
+        DOCKERHUB_TOKEN: 'dh-token',
+        GHCR_USERNAME: 'cpamp-hq',
+        GHCR_TOKEN: 'gh-token',
+        FAKE_SKOPEO_LOG: logFile,
+        FAKE_SKOPEO_STATE: stateDir,
+        FAKE_SLIM_INDEX: slimIndexBytes,
+        FAKE_FULL_INDEX: fullIndexBytes,
+        FAKE_SLIM_DIGEST: slimDigest,
+        FAKE_FULL_DIGEST: fullDigest,
+        FAKE_PAIRING_DIGEST: pairingDigest,
+        FAKE_PAIRING_PATH: join(workDir, 'published-pairing.json'),
+      };
+
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'publish' },
+        stdio: 'pipe',
+      });
+      // Idempotent zero-write rerun must also succeed under Bash 3.2 (empty writes array)
+      execFileSync('/bin/bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'publish' },
+        stdio: 'pipe',
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'aliases' },
+        stdio: 'pipe',
+      });
+      const calls = readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      const copyCalls = calls.filter((c) => c[0] === 'copy');
+      expect(copyCalls).toHaveLength(12); // 6 immutable tags + 6 beta aliases
+      for (const call of copyCalls) {
+        expect(call).toContain('--all');
+        expect(call).toContain('--preserve-digests');
+      }
+
+      // Reject missing arm64 platform, Schema v1 pairing, or missing per-platform arm64 digest
+      for (const mutate of [
+        (p) => { p.platforms = ['linux/amd64']; },
+        (p) => { p.schema_version = 1; },
+        (p) => { delete p.images.full.platforms['linux/arm64']; },
+      ]) {
+        const badPairing = structuredClone(testPairing);
+        mutate(badPairing);
+        writeFileSync(join(candDir, 'embedded-release-pairing.json'), JSON.stringify(badPairing));
+        expect(() =>
+          execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+            cwd: new URL('..', import.meta.url),
+            env: { ...baseEnv, REGISTRY_OPERATION: 'publish' },
+            stdio: 'pipe',
+          })
+        ).toThrow();
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('recovers immutable v2 Beta OCI tags without rebuilding over published tags and verifies exact tags before reconciling aliases', () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'cpamp-oci-recover-'));
+    const fakeBin = join(workDir, 'bin');
+    const runnerTemp = join(workDir, 'tmp');
+    const candDir = join(runnerTemp, 'v2-embedded-candidate');
+    const stateFile = join(workDir, 'registry.json');
+    const logFile = join(workDir, 'skopeo.log');
+    const curlLogFile = join(workDir, 'curl.log');
+    const statusFile = join(workDir, 'oci-status.txt');
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(candDir, { recursive: true });
+    writeFileSync(curlLogFile, '');
+    const slimIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"slim","v":"2.0.0-beta.5"}';
+    const fullIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"full","v":"2.0.0-beta.5"}';
+    const slimDigest = 'sha256:' + createHash('sha256').update(slimIndex).digest('hex');
+    const fullDigest = 'sha256:' + createHash('sha256').update(fullIndex).digest('hex');
+    const releaseSha = 'e'.repeat(40);
+    const testPairing = {
+      schema_version: 2,
+      version: '2.0.0-beta.5',
+      source_commit: releaseSha,
+      platforms: ['linux/amd64', 'linux/arm64'],
+      images: {
+        slim: {
+          manifest_digest: slimDigest,
+          platforms: {
+            'linux/amd64': { manifest_digest: 'sha256:' + '5'.repeat(64) },
+            'linux/arm64': { manifest_digest: 'sha256:' + '6'.repeat(64) },
+          },
+        },
+        full: {
+          manifest_digest: fullDigest,
+          platforms: {
+            'linux/amd64': { manifest_digest: 'sha256:' + '7'.repeat(64) },
+            'linux/arm64': { manifest_digest: 'sha256:' + '8'.repeat(64) },
+          },
+        },
+      },
+    };
+    const pairingPath = join(candDir, 'embedded-release-pairing.json');
+    const publishedPairingPath = join(workDir, 'published-pairing.json');
+    const pairingJson = JSON.stringify(testPairing);
+    const pairingSha = 'sha256:' + createHash('sha256').update(pairingJson).digest('hex');
+    writeFileSync(pairingPath, pairingJson);
+    writeFileSync(publishedPairingPath, pairingJson);
+
+    writeFileSync(
+      join(fakeBin, 'skopeo'),
+      `#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("skopeo version 1.15.0")
+    sys.exit(0)
+state_path = os.environ["FAKE_SKOPEO_STATE"]
+log_path = os.environ["FAKE_SKOPEO_LOG"]
+state = json.loads(open(state_path, encoding="utf-8").read())
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+def read_local_manifest(ref):
+    if ref.startswith("oci:"):
+        layout_dir = pathlib.Path(ref[len("oci:"):])
+        return (layout_dir / "manifest.json").read_text(encoding="utf-8")
+    if ref.startswith("oci-archive:"):
+        return pathlib.Path(ref[len("oci-archive:"):]).read_text(encoding="utf-8")
+    return None
+if args[0] == "inspect":
+    raw_ref = args[-1]
+    local_payload = read_local_manifest(raw_ref)
+    if local_payload is not None:
+        sys.stdout.write(local_payload)
+        sys.exit(0)
+    ref = raw_ref.replace("docker://", "")
+    if ref == "docker.io/seakee/cpa-manager-plus:latest":
+        sys.stdout.write('{"legacy":"latest"}')
+        sys.exit(0)
+    if ref not in state:
+        sys.stderr.write("manifest unknown\\n")
+        sys.exit(1)
+    sys.stdout.write(state[ref])
+    sys.exit(0)
+elif args[0] == "copy":
+    assert "--all" in args and "--preserve-digests" in args
+    src, dst = args[-2], args[-1].replace("docker://", "")
+    local_payload = read_local_manifest(src)
+    if local_payload is not None:
+        payload = local_payload
+    elif src.startswith("docker://") and "@" in src:
+        digest = src.split("@", 1)[1]
+        payload = os.environ["FAKE_SLIM_INDEX"] if digest == os.environ["FAKE_SLIM_DIGEST"] else os.environ["FAKE_FULL_INDEX"]
+    else:
+        sys.stderr.write(f"unexpected non-digest recovery copy source: {src}\\n")
+        sys.exit(1)
+    state[dst] = payload
+    open(state_path, "w", encoding="utf-8").write(json.dumps(state))
+    sys.exit(0)
+sys.exit(1)
+`,
+      { mode: 0o755 }
+    );
+    writeFileSync(
+      join(fakeBin, 'curl'),
+      `#!/usr/bin/env python3
+import json, os, pathlib, sys
+url = sys.argv[-1]
+with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as f:
+    f.write(url + "\\n")
+if "update-index-v2.json" in url:
+    active = os.environ.get("FAKE_ACTIVE_BETA", "v2.0.0-beta.5")
+    sys.stdout.write(json.dumps({"channels": {"beta": {"version": active}}}))
+elif "releases/tags/v2.0.0-beta.5" in url:
+    sys.stdout.write(json.dumps({
+        "tag_name": "v2.0.0-beta.5",
+        "draft": False,
+        "prerelease": True,
+        "published_at": "2026-12-03T00:00:00Z",
+        "assets": [{
+            "name": "embedded-release-pairing.json",
+            "state": "uploaded",
+            "id": 201,
+            "digest": os.environ["FAKE_PAIRING_DIGEST"],
+        }],
+    }))
+elif "releases/assets/201" in url:
+    sys.stdout.write(pathlib.Path(os.environ["FAKE_PAIRING_PATH"]).read_text(encoding="utf-8"))
+else:
+    sys.exit(1)
+`,
+      { mode: 0o755 }
+    );
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      FAKE_SKOPEO_STATE: stateFile,
+      FAKE_SKOPEO_LOG: logFile,
+      FAKE_SLIM_INDEX: slimIndex,
+      FAKE_FULL_INDEX: fullIndex,
+      FAKE_SLIM_DIGEST: slimDigest,
+      FAKE_FULL_DIGEST: fullDigest,
+      FAKE_PAIRING_PATH: publishedPairingPath,
+      FAKE_PAIRING_DIGEST: pairingSha,
+      FAKE_CURL_LOG: curlLogFile,
+      RELEASE_TAG: 'v2.0.0-beta.5',
+      VERSION_TAG: '2.0.0-beta.5',
+      GITHUB_SHA: releaseSha,
+      GITHUB_API_URL: 'https://api.test',
+      GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
+      RUNNER_TEMP: runnerTemp,
+      GHCR_USERNAME: 'actor',
+      GHCR_TOKEN: 'token',
+      DOCKERHUB_USERNAME: 'user',
+      DOCKERHUB_TOKEN: 'pass',
+      OCI_RECOVERY_STATUS_FILE: statusFile,
+    };
+
+    const resetState = (entries) => {
+      writeFileSync(stateFile, JSON.stringify(entries));
+      writeFileSync(logFile, '');
+    };
+    const readCopyCalls = () =>
+      readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((call) => call[0] === 'copy');
+    const readApiCalls = () =>
+      readFileSync(curlLogFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+
+    try {
+      // 1) Partial publish (GHCR has slim + full, DockerHub missing) recovers ONLY missing 4 tags by digest, zero .oci.tar needed!
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_by_digest');
+      expect(readCopyCalls()).toHaveLength(4);
+
+      // 2) All 6 exact tags already published -> recover reuses with zero writes!
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('reused');
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 3) --reconcile-beta-aliases verifies all 6 exact tags before moving floating aliases.
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: '' },
+        stdio: 'pipe',
+      });
+      expect(readCopyCalls()).toHaveLength(6);
+
+      // 4) --reconcile-beta-aliases fails closed BEFORE writing any alias when an exact target tag is missing.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: '' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5) T02 / F05 / T07: Single-role partial publish (slim exists, full missing everywhere) WITHOUT verified local OCI layout fails closed citing minimum recovery contract and issues zero copies.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      let missingFullErr = '';
+      try {
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover', ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true' },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        missingFullErr = String(err.stderr ?? err.message);
+      }
+      expect(missingFullErr).toContain('embedded-oci-full-v2.0.0-beta.5');
+      expect(missingFullErr).toContain('minimum v2 Beta recovery contract');
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5b) T02 / F02: Single-role partial publish recovers missing full role from verified local OCI layout directory (oci:<dir>) WITHOUT rebuilding or touching already-published GHCR slim!
+      const fullOciDir = join(workDir, 'oci-layout-full');
+      mkdirSync(fullOciDir, { recursive: true });
+      writeFileSync(join(fullOciDir, 'oci-layout'), '{"imageLayoutVersion":"1.0.0"}');
+      writeFileSync(join(fullOciDir, 'index.json'), '{"schemaVersion":2}');
+      writeFileSync(join(fullOciDir, 'manifest.json'), fullIndex);
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', FULL_OCI_LAYOUT: fullOciDir },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      const singleRoleCopies = readCopyCalls();
+      expect(singleRoleCopies).toHaveLength(5);
+      expect(singleRoleCopies.some((c) => c.at(-1) === 'docker://ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5')).toBe(false);
+      expect(
+        singleRoleCopies.filter((c) => c.at(-2) === `oci:${fullOciDir}`)
+      ).toHaveLength(3);
+      expect(
+        singleRoleCopies.filter((c) => c.at(-2) === `docker://ghcr.io/cpamp-hq/cpamp@${slimDigest}`)
+      ).toHaveLength(2);
+
+      // 5c) T02 / F02: Symmetric single-role recovery (full on GHCR, slim absent everywhere) recovers slim from verified local OCI archive tarball (oci-archive:<file>)!
+      const slimOciTar = join(workDir, 'slim.oci.tar');
+      const fullOciTar = join(workDir, 'full.oci.tar');
+      writeFileSync(slimOciTar, slimIndex);
+      writeFileSync(fullOciTar, fullIndex);
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', SLIM_OCI_LAYOUT: slimOciTar },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      const symmetricCopies = readCopyCalls();
+      expect(symmetricCopies).toHaveLength(5);
+      expect(symmetricCopies.some((c) => c.at(-1) === 'docker://ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full')).toBe(false);
+      expect(
+        symmetricCopies.filter((c) => c.at(-2) === `oci-archive:${slimOciTar}`)
+      ).toHaveLength(3);
+
+      // 5d) T02 / F02: Mismatched local OCI layout digest fails closed BEFORE any remote copy!
+      const badFullTar = join(workDir, 'bad-full.oci.tar');
+      writeFileSync(badFullTar, '{"mismatched":true}');
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover', FULL_OCI_LAYOUT: badFullTar },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5e) T01 / F01: Checkpoint resume when all 6 tags are absent (recovery failed right after checkpoint upload before pushing any tag) publishes all 6 exact tags from verified checkpoint archives with ALLOW_REBUILD_WHEN_ALL_ABSENT=false!
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: {
+          ...baseEnv,
+          REGISTRY_OPERATION: 'recover',
+          ALLOW_REBUILD_WHEN_ALL_ABSENT: 'false',
+          SLIM_OCI_LAYOUT: slimOciTar,
+          FULL_OCI_LAYOUT: fullOciTar,
+        },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      expect(readCopyCalls()).toHaveLength(6);
+
+      // 5f) T08 / F04 & T10: --reconcile-beta-aliases refuses non-Beta (RC/Stable) channels.beta targets with clear error, and leaves aliases unchanged when a different Beta tag is active.
+      for (const nonBeta of ['v2.0.0-rc.1', 'v2.0.0']) {
+        writeFileSync(logFile, '');
+        let nonBetaErr = '';
+        try {
+          execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+            cwd: new URL('..', import.meta.url),
+            env: { ...baseEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: nonBeta },
+            stdio: 'pipe',
+          });
+        } catch (err) {
+          nonBetaErr = String(err.stderr ?? err.message);
+        }
+        expect(nonBetaErr).toContain('refuses non-Beta (RC/Stable) stage targets');
+        expect(readCopyCalls()).toHaveLength(0);
+      }
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: 'v2.0.0-beta.6' },
+        stdio: 'pipe',
+      });
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5g) GA-02 no floating RC alias: RC exact tags work for probe-absent/recover,
+      //     while --reconcile-beta-aliases still refuses a live v2 RC release.
+      const rcPairing = structuredClone(testPairing);
+      rcPairing.version = '2.0.0-rc.1';
+      writeFileSync(pairingPath, JSON.stringify(rcPairing));
+      const rcEnv = {
+        ...baseEnv,
+        RELEASE_TAG: 'v2.0.0-rc.1',
+        VERSION_TAG: '2.0.0-rc.1',
+      };
+      // probe-absent accepts canonical RC exact tags and confirms all six are absent.
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...rcEnv, REGISTRY_OPERATION: 'probe-absent' },
+        stdio: 'pipe',
+      });
+      // recover with all six RC tags absent respects the explicit all_absent permission.
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: {
+          ...rcEnv,
+          REGISTRY_OPERATION: 'recover',
+          ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true',
+        },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('all_absent');
+      // recover resolves exact RC tags by digest and writes only exact RC destinations.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-rc.1': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-rc.1-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...rcEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_by_digest');
+      expect(readCopyCalls()).toHaveLength(4);
+      expect(readCopyCalls().every((call) => !call.at(-1).includes(':beta'))).toBe(true);
+      // --reconcile-beta-aliases STILL refuses to move beta/beta-full aliases to an RC.
+      // GA-02 (Medium #1): the refusal is now an upfront fail-closed check on
+      // VERSION_TAG that runs BEFORE api_get, so it refuses even when the live
+      // active Beta channel still points at a different Beta tag.
+      writeFileSync(logFile, '');
+      const apiCallsBefore = readApiCalls().length;
+      let rcAliasErr = '';
+      try {
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...rcEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: 'v2.0.0-beta.7' },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        rcAliasErr = String(err.stderr ?? err.message);
+      }
+      expect(rcAliasErr).toContain(
+        'STOP: Beta-only OCI alias reconciliation refuses non-Beta version: 2.0.0-rc.1'
+      );
+      expect(readApiCalls().length).toBe(apiCallsBefore);
+      expect(readCopyCalls()).toHaveLength(0);
+      // Non-canonical RC tag is still rejected.
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: {
+            ...baseEnv,
+            REGISTRY_OPERATION: 'probe-absent',
+            RELEASE_TAG: 'v2.0.0-rc.01',
+            VERSION_TAG: '2.0.0-rc.01',
+          },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      // Restore the Beta pairing for any later checks in this test.
+      writeFileSync(pairingPath, pairingJson);
+
+      // 6) T03: probe-absent rejects when ANY exact tag exists, and succeeds only when all 6 are absent.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'probe-absent' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'probe-absent' },
+        stdio: 'pipe',
+      });
+
+      // 7) T03: recover with all 6 absent fails closed by default, and reports all_absent only with explicit opt-in.
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('all_absent');
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

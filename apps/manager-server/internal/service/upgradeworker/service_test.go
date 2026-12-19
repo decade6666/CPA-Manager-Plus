@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
@@ -220,7 +221,7 @@ func startExternalV8Server(t *testing.T, blockProbe <-chan struct{}, probeEntere
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if blockProbe != nil && r.URL.Path == "/v0/management/config" {
+		if blockProbe != nil && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") {
 			if probeEntered != nil {
 				notifyOnce.Do(func() { close(probeEntered) })
 			}
@@ -236,6 +237,7 @@ func startExternalV8Server(t *testing.T, blockProbe <-chan struct{}, probeEntere
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -951,6 +953,7 @@ func TestWorkerExternalConnectIdempotencySealedBindingFallbackAndLegacyCollector
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -2046,6 +2049,7 @@ func TestWorkerExternalConnectRefusesStaleSettingsWriteAfterConcurrentReproveOrS
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -3374,6 +3378,7 @@ func startLocalhostExternalV8Server(t *testing.T, activeKey *atomic.Value) (*htt
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -4146,6 +4151,7 @@ func TestWorkerExternalConnectCanonicalizesLegacy1xStoredURLs(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{}`))
 			case "/v8/management/config":
+				w.Header().Set("X-CPA-Version", "v8.0.55")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(v8ConfigJSON))
 			case "/v8/management/config/access/api-keys":
@@ -4675,5 +4681,355 @@ func TestWorkerExternalConnectStrictV2ExplicitURLsAndKeyRotationOnV0Management(t
 	if setupErr != nil || !setupOK || savedSetup.CPAUpstreamURL != wantV0MgmtCanonical || savedSetup.ManagementKey != rotatedKey {
 		t.Fatalf("LoadSetup after /v0/management sync = (%+v, %v, %v), want CPAUpstreamURL=%q key=%q",
 			savedSetup, setupOK, setupErr, wantV0MgmtCanonical, rotatedKey)
+	}
+}
+
+func TestWorkerNewClassifiesNonContentionTargetLockErrors(t *testing.T) {
+	ctx := context.Background()
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+
+	t.Run("symlinked_target_lock_reports_store_lock_invalid", func(t *testing.T) {
+		_ = os.Remove(lockPath)
+		decoy := filepath.Join(t.TempDir(), "decoy.lock")
+		if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+			t.Fatalf("write decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, lockPath); err != nil {
+			t.Fatalf("symlink lock: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+		_, err := upgradeworker.New(ctx, upgradeworker.Options{
+			Config:          cfg,
+			TargetRoot:      targetRoot,
+			SourceRoot:      sourceRoot,
+			BundleDir:       bundleDir,
+			PublicOrigin:    testPublicOrigin,
+			RepairOwnership: func(string) error { return nil },
+		})
+		if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStoreLockInvalid {
+			t.Fatalf("upgradeworker.New(symlinked lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStoreLockInvalid)
+		}
+		if errors.Is(err, upgradeservice.ErrStoreLocked) {
+			t.Fatalf("symlinked lock was misclassified as ErrStoreLocked: %v", err)
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unreadable_target_lock_reports_store_permission_denied", func(t *testing.T) {
+			_ = os.Remove(lockPath)
+			if err := os.WriteFile(lockPath, nil, 0o000); err != nil {
+				t.Fatalf("write 0000 lock: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(lockPath, 0o600)
+				_ = os.Remove(lockPath)
+			})
+
+			_, err := upgradeworker.New(ctx, upgradeworker.Options{
+				Config:          cfg,
+				TargetRoot:      targetRoot,
+				SourceRoot:      sourceRoot,
+				BundleDir:       bundleDir,
+				PublicOrigin:    testPublicOrigin,
+				RepairOwnership: func(string) error { return nil },
+			})
+			if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStorePermissionDenied {
+				t.Fatalf("upgradeworker.New(0000 lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStorePermissionDenied)
+			}
+			if errors.Is(err, upgradeservice.ErrStoreLocked) {
+				t.Fatalf("permission denied was misclassified as ErrStoreLocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkerExecutePreservesClassifiedLockCodeAndDetailEvenWhenRepairFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+
+	var failRepair atomic.Bool
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:       cfg,
+		TargetRoot:   targetRoot,
+		SourceRoot:   sourceRoot,
+		BundleDir:    bundleDir,
+		PublicOrigin: testPublicOrigin,
+		RepairOwnership: func(string) error {
+			if failRepair.Load() {
+				return errors.New("simulated repair error on symlinked lock")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+	svc.SetHandler(&upgradewizard.Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PublicOrigin:         testPublicOrigin,
+		Authenticate:         svc.Authenticate,
+		Execution:            svc.Execution,
+		ExecutionDetail:      svc.ExecutionDetail,
+		ReconciliationState:  svc.ReconciliationState,
+		PreserveManagerStore: true,
+	})
+
+	// Replace target lock with a symlink after startup and simulate repairTarget
+	// also failing on that symlink: worker must preserve upgrade_store_lock_invalid
+	// and non-secret ExecutionDetail instead of overwriting with upgrade_target_ownership_failed.
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+	_ = os.Remove(lockPath)
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+	failRepair.Store(true)
+
+	socketPath := newShortSocketPath(t)
+	serveWorkerOverUnixSocket(t, ctx, socketPath, svc)
+	client := upgradeworker.NewClient(socketPath, testPublicOrigin)
+	publicWizard := &upgradewizard.Handler{
+		Worker:               client,
+		PublicOrigin:         testPublicOrigin,
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PreserveManagerStore: true,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/bootstrap/installation/upgrade/execute", strings.NewReader(`{"action":"reconcile"}`))
+	req.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	req.Header.Set("Origin", testPublicOrigin)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("execute reconcile status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+
+	state := waitUntilIdle(t, svc)
+	if state.Code != string(upgradeservice.UpgradeErrorStoreLockInvalid) {
+		t.Fatalf("execution.Code = %q, want %q", state.Code, upgradeservice.UpgradeErrorStoreLockInvalid)
+	}
+	detail := svc.ExecutionDetail()
+	if detail == "" || !strings.Contains(detail, "file-identity validation") {
+		t.Fatalf("ExecutionDetail() = %q, want safe lock invalid guidance", detail)
+	}
+	if strings.Contains(detail, targetRoot) {
+		t.Fatalf("ExecutionDetail() leaked host path %q: %q", targetRoot, detail)
+	}
+}
+
+func TestWorkerSyncExternalConnectionClassifiesInvalidTargetLock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:          cfg,
+		TargetRoot:      targetRoot,
+		SourceRoot:      sourceRoot,
+		BundleDir:       bundleDir,
+		PublicOrigin:    testPublicOrigin,
+		RepairOwnership: func(string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+	_ = os.Remove(lockPath)
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	err = svc.SyncExternalManagerConnectionForTest(ctx, "http://127.0.0.1:8317", testExternalMgmtKey)
+	if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStoreLockInvalid {
+		t.Fatalf("SyncExternalManagerConnectionForTest(symlinked lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStoreLockInvalid)
+	}
+}
+
+func TestWorkerExecutePreflightBlockedPreservesCodeAndUnexpectedTables(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	db, err := sql.Open("sqlite", upgradeservice.SourceDatabasePath(sourceRoot))
+	if err != nil {
+		t.Fatalf("open legacy source db: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE unexpected_fork_metadata (id INTEGER PRIMARY KEY)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create unexpected table: %v", err)
+	}
+	_ = db.Close()
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:          cfg,
+		TargetRoot:      targetRoot,
+		SourceRoot:      sourceRoot,
+		BundleDir:       bundleDir,
+		PublicOrigin:    testPublicOrigin,
+		RepairOwnership: func(string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+	svc.SetHandler(&upgradewizard.Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PublicOrigin:         testPublicOrigin,
+		Authenticate:         svc.Authenticate,
+		Execution:            svc.Execution,
+		ExecutionDetail:      svc.ExecutionDetail,
+		ReconciliationState:  svc.ReconciliationState,
+		PreserveManagerStore: true,
+	})
+
+	socketPath := newShortSocketPath(t)
+	serveWorkerOverUnixSocket(t, ctx, socketPath, svc)
+	client := upgradeworker.NewClient(socketPath, testPublicOrigin)
+	publicWizard := &upgradewizard.Handler{
+		Worker:               client,
+		PublicOrigin:         testPublicOrigin,
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PreserveManagerStore: true,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, testPublicOrigin+"/.well-known/cpamp-bootstrap/api/v1/installation/upgrade/execute", strings.NewReader(`{"action":"reconcile"}`))
+	req.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	req.Header.Set("Origin", testPublicOrigin)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("execute reconcile status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		exec := svc.Execution()
+		if !exec.Running && exec.Code != "" {
+			if exec.Code != upgradeservice.CodeSourceVersionUnsupported {
+				t.Fatalf("Execution().Code = %q, want %q", exec.Code, upgradeservice.CodeSourceVersionUnsupported)
+			}
+			detail := svc.ExecutionDetail()
+			if !strings.Contains(detail, "unexpected_fork_metadata") {
+				t.Fatalf("ExecutionDetail() = %q, want unexpected_fork_metadata surfaced", detail)
+			}
+			if strings.Contains(detail, sourceRoot) || strings.Contains(detail, targetRoot) {
+				t.Fatalf("ExecutionDetail() leaked host paths: %q", detail)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("worker did not finish blocked preflight in time: exec=%+v detail=%q", svc.Execution(), svc.ExecutionDetail())
+}
+
+func TestPreflightBlockedErrorRuneSafeTruncationAndCompleteRootScrubbing(t *testing.T) {
+	realRoot := t.TempDir()
+	bundleReal := filepath.Join(realRoot, "secret-bundle-dir")
+	authReal := filepath.Join(realRoot, "secret-cpa-auth")
+	if err := os.MkdirAll(bundleReal, 0o700); err != nil {
+		t.Fatalf("mkdir bundleReal: %v", err)
+	}
+	if err := os.MkdirAll(authReal, 0o700); err != nil {
+		t.Fatalf("mkdir authReal: %v", err)
+	}
+	bundleAlias := filepath.Join(realRoot, "bundle-link")
+	if err := os.Symlink(bundleReal, bundleAlias); err != nil {
+		t.Fatalf("symlink bundleAlias: %v", err)
+	}
+	resolvedBundle, err := filepath.EvalSymlinks(bundleAlias)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// 1. Multi-byte UTF-8 detail > 512 bytes must truncate on a valid rune boundary.
+	// 511 ASCII bytes + 3-byte CJK runes so byte 512 falls inside a multi-byte rune.
+	utf8Detail := strings.Repeat("a", 510) + "中文测试数据"
+	err1 := upgradeworker.PreflightBlockedErrorForTest(upgradeservice.Report{
+		Ready:   false,
+		Blocked: []string{upgradeservice.CodeDiskInsufficient},
+		Checks: []upgradeservice.Check{
+			{
+				Name:   upgradeservice.CheckDisk,
+				Status: upgradeservice.StatusBlocked,
+				Code:   upgradeservice.CodeDiskInsufficient,
+				Detail: utf8Detail,
+			},
+		},
+	})
+	var ue1 *upgradeservice.UpgradeError
+	if !errors.As(err1, &ue1) {
+		t.Fatalf("expected *UpgradeError, got %T (%v)", err1, err1)
+	}
+	detail1 := ue1.Message
+	if len(detail1) > 512 {
+		t.Fatalf("truncated detail len = %d, want <= 512", len(detail1))
+	}
+	if !utf8.ValidString(detail1) {
+		t.Fatalf("truncated detail is not valid UTF-8: %q", detail1)
+	}
+
+	// 2. Canonical symlink targets, bundleDir, CPAAuthRoot, and unexpectedTables carrying
+	// sensitive roots must all be scrubbed.
+	err2 := upgradeworker.PreflightBlockedErrorForTest(upgradeservice.Report{
+		Ready:            false,
+		Blocked:          []string{upgradeservice.CodeSourceVersionUnsupported},
+		UnexpectedTables: []string{"tbl_" + resolvedBundle, "tbl_" + authReal},
+		Checks: []upgradeservice.Check{
+			{
+				Name:   upgradeservice.CheckSourceVersion,
+				Status: upgradeservice.StatusBlocked,
+				Code:   upgradeservice.CodeSourceVersionUnsupported,
+				Detail: "blocked at " + resolvedBundle + " and " + authReal,
+			},
+		},
+	}, bundleAlias, authReal)
+	var ue2 *upgradeservice.UpgradeError
+	if !errors.As(err2, &ue2) {
+		t.Fatalf("expected *UpgradeError, got %T (%v)", err2, err2)
+	}
+	detail2 := ue2.Message
+	for _, secret := range []string{resolvedBundle, bundleReal, bundleAlias, authReal} {
+		if strings.Contains(detail2, secret) {
+			t.Fatalf("detail2 leaked sensitive root %q: %q", secret, detail2)
+		}
+	}
+	if !strings.Contains(detail2, "<path>") {
+		t.Fatalf("expected scrubbed <path> placeholder in detail2: %q", detail2)
 	}
 }

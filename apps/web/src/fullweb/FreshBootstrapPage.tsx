@@ -24,6 +24,13 @@ import {
   FreshOperation,
   Handoff,
 } from './bootstrapTransport';
+import {
+  isEdgeAuthSameOriginCookiesEnabled,
+  isNavigatorOffline,
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 
 import { FreshSetupWizard } from './FreshSetupWizard';
 const UpgradeAuthenticationEntry = lazy(() => import('./UpgradeAuthenticationEntry').then(
@@ -193,6 +200,13 @@ function describeBootstrapError(
 ): ActionFeedback {
   if (err instanceof BootstrapTransportError) {
     if (err.kind === 'transport') {
+      if (err.proxyRedirect) {
+        return {
+          tone: 'warn',
+          title: 'errorProxyRedirectTitle',
+          detail: 'errorProxyRedirectDetail',
+        };
+      }
       return {
         tone: 'warn',
         title: 'errorTransportTitle',
@@ -246,6 +260,55 @@ function describeBootstrapError(
   };
 }
 
+type DiscoveryFailure =
+  | { kind: 'http_status'; status: number }
+  | { kind: 'invalid_json'; status: number; contentType?: string }
+  | { kind: 'contract_mismatch'; status: number }
+  | { kind: 'network'; offline: boolean }
+  | { kind: 'proxy_redirect' };
+
+const MIME_TYPE_TOKEN_RE = /^[a-z0-9][a-z0-9.+-]{0,31}\/[a-z0-9][a-z0-9.+-]{0,63}$/;
+
+function sanitizeMimeTypeToken(raw: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const firstSegment = raw.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return MIME_TYPE_TOKEN_RE.test(firstSegment) ? firstSegment : undefined;
+}
+
+function formatDiscoveryFailure(failure: DiscoveryFailure, language: Language): string {
+  switch (failure.kind) {
+    case 'http_status':
+      if (failure.status === 401 || failure.status === 403) {
+        return bootstrapText('diagHttpAuth', { status: failure.status }, language);
+      }
+      if (failure.status === 404) {
+        return bootstrapText('diagHttpNotFound', undefined, language);
+      }
+      if (failure.status === 502 || failure.status === 504) {
+        return bootstrapText('diagHttpGateway', { status: failure.status }, language);
+      }
+      return bootstrapText('diagHttpStatus', { status: failure.status }, language);
+    case 'invalid_json':
+      return failure.contentType
+        ? bootstrapText(
+            'diagInvalidJsonType',
+            { status: failure.status, contentType: failure.contentType },
+            language
+          )
+        : bootstrapText('diagInvalidJson', { status: failure.status }, language);
+    case 'contract_mismatch':
+      return bootstrapText('diagContractMismatch', { status: failure.status }, language);
+    case 'network':
+      return bootstrapText(
+        failure.offline ? 'diagNetworkOffline' : 'diagNetworkError',
+        undefined,
+        language
+      );
+    case 'proxy_redirect':
+      return bootstrapText('proxyRedirectDesc', undefined, language);
+  }
+}
+
 export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPageProps) {
   const [lightTheme, setLightTheme] = useState(
     () =>
@@ -260,6 +323,8 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   const [initErrorKind, setInitErrorKind] = useState<string | null>(null);
   const [discoveryNote, setDiscoveryNote] = useState<DiscoveryGuidance | null>(null);
   const [discoveryChecked, setDiscoveryChecked] = useState(false);
+  const [discoveryProxyRedirect, setDiscoveryProxyRedirect] = useState(false);
+  const [discoveryFailure, setDiscoveryFailure] = useState<DiscoveryFailure | null>(null);
   const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
   // Full Web starts on the Console's saved language (see fullweb/freshLanguage),
   // so this is the same choice the Console header menu shows. Selecting here
@@ -305,28 +370,77 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
     void fetch('/.well-known/cpamp-bootstrap', {
       method: 'GET',
       mode: 'same-origin',
-      credentials: 'omit',
+      credentials: resolveSameOriginEdgeAuthCredentials('/.well-known/cpamp-bootstrap'),
       redirect: 'error',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     })
       .then(async (response) => {
-        if (response.status !== 200 && response.status !== 503) return null;
-        const payload: unknown = await response.json();
-        if (!payload || typeof payload !== 'object') return null;
-        // Public discovery uses 200 for classified sources and 503 only for
-        // unavailable. A mismatched HTTP status must never suggest Fresh setup.
-        const unavailable = (payload as Record<string, unknown>).status === 'unavailable';
-        return unavailable === (response.status === 503) ? payload : null;
-      })
-      .then((payload: unknown) => {
+        if (isRedirectResponse(response)) {
+          if (active) {
+            setDiscoveryProxyRedirect(true);
+            setDiscoveryFailure({ kind: 'proxy_redirect' });
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        if (response.status !== 200 && response.status !== 503) {
+          if (active) {
+            setDiscoveryProxyRedirect(false);
+            setDiscoveryFailure({ kind: 'http_status', status: response.status });
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = await response.json();
+        } catch {
+          if (active) {
+            const contentType = sanitizeMimeTypeToken(
+              response.headers?.get?.('content-type') ?? null
+            );
+            setDiscoveryProxyRedirect(false);
+            setDiscoveryFailure({
+              kind: 'invalid_json',
+              status: response.status,
+              ...(contentType ? { contentType } : {}),
+            });
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        let payload: unknown = null;
+        if (parsed && typeof parsed === 'object') {
+          // Public discovery uses 200 for classified sources and 503 only for
+          // unavailable. A mismatched HTTP status must never suggest Fresh setup.
+          const unavailable = (parsed as Record<string, unknown>).status === 'unavailable';
+          payload = unavailable === (response.status === 503) ? parsed : null;
+        }
+        const guidance = publicDiscoveryGuidance(payload);
         if (!active) return;
-        setDiscoveryNote(publicDiscoveryGuidance(payload));
+        setDiscoveryProxyRedirect(false);
+        setDiscoveryNote(guidance);
+        setDiscoveryFailure(
+          guidance ? null : { kind: 'contract_mismatch', status: response.status }
+        );
         setDiscoveryChecked(true);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         // An unverified source must not receive Fresh setup guidance.
-        if (active) setDiscoveryChecked(true);
+        if (!active) return;
+        const proxyRedirect = isProxyRedirectFailure(err);
+        setDiscoveryProxyRedirect(proxyRedirect);
+        setDiscoveryNote(null);
+        setDiscoveryFailure(
+          proxyRedirect
+            ? { kind: 'proxy_redirect' }
+            : { kind: 'network', offline: isNavigatorOffline() }
+        );
+        setDiscoveryChecked(true);
       });
     return () => {
       active = false;
@@ -470,6 +584,12 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
                         <div className="code-block" data-testid="legacy-upgrade-preflight-command">
                           {`docker run --rm --entrypoint cpamp -v <1x_volume>:/legacy:ro -v <v2_volume>:/data seakee/cpamp:${__APP_VERSION__} upgrade preflight --legacy /legacy --source-version v1.14.10 --target-dir /data --json`}
                         </div>
+                        <div className="form-hint" data-testid="legacy-native-migrate-note">
+                          {discoveryText('ownershipNativeNote')}
+                        </div>
+                        <div className="code-block" data-testid="legacy-native-migrate-command">
+                          {'sudo /opt/cpamp/cpampctl migrate-from-v1 --confirm'}
+                        </div>
                       </div>
                     </div>
                     <div className="alert alert-warn">
@@ -492,6 +612,14 @@ docker start <v2_container>`}
                       <div className="code-block" data-testid="host-preflight-command">
                         cpamp legacy-preflight --db /path/to/usage.sqlite --summary
                       </div>
+                      <div className="form-hint" data-testid="host-native-preflight-note">
+                        {bootstrapText('preflightNativeNote')}
+                      </div>
+                      <div className="code-block" data-testid="host-native-preflight-command">
+                        {
+                          'sudo /opt/cpamp/cpampctl migrate-from-v1\nsudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp legacy-preflight --db /opt/cpa-manager-plus/data/usage.sqlite --summary'
+                        }
+                      </div>
                     </div>
                   </div>
                 ) : discoveryNote?.flow === 'fresh_resume' ? (
@@ -510,6 +638,14 @@ docker start <v2_container>`}
                     <div className="code-block" data-testid="cli-handoff-command">
                       cpamp initialize
                     </div>
+                    <div className="form-hint" data-testid="cli-handoff-native-note">
+                      {discoveryText('resumeNativeNote')}
+                    </div>
+                    <div className="code-block" data-testid="cli-handoff-native-command">
+                      {
+                        'sudo systemctl stop cpamp.service\nsudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize\nsudo systemctl start cpamp.service'
+                      }
+                    </div>
                   </>
                 ) : discoveryNote?.flow === 'fresh' ? (
                   <>
@@ -527,6 +663,12 @@ docker start <v2_container>`}
                     <div className="code-block" data-testid="cli-handoff-command">
                       cpamp initialize
                     </div>
+                    <div className="form-hint" data-testid="cli-handoff-native-note">
+                      {bootstrapText('handoffNativeNote')}
+                    </div>
+                    <div className="code-block" data-testid="cli-handoff-native-command">
+                      {'sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize'}
+                    </div>
                   </>
                 ) : (
                   <div
@@ -535,10 +677,39 @@ docker start <v2_container>`}
                     role="status"
                   >
                     <div className="alert-content">
-                      <div className="alert-title">
-                        {bootstrapText(discoveryChecked ? 'unconfirmedTitle' : 'checkingTitle')}
-                      </div>
-                      <div className="alert-desc">{bootstrapText('unconfirmedDesc')}</div>
+                      {discoveryChecked && discoveryProxyRedirect ? (
+                        <div data-testid="bootstrap-discovery-proxy-redirect">
+                          <div className="alert-title">{bootstrapText('proxyRedirectTitle')}</div>
+                          <div className="alert-desc">{bootstrapText('proxyRedirectDesc')}</div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="alert-title">
+                            {bootstrapText(discoveryChecked ? 'unconfirmedTitle' : 'checkingTitle')}
+                          </div>
+                          <div className="alert-desc">{bootstrapText('unconfirmedDesc')}</div>
+                          {discoveryChecked &&
+                            discoveryFailure &&
+                            discoveryFailure.kind !== 'proxy_redirect' && (
+                              <div
+                                className="alert-desc"
+                                data-testid="bootstrap-discovery-diagnostic"
+                              >
+                                {formatDiscoveryFailure(discoveryFailure, language)}
+                              </div>
+                            )}
+                          {discoveryChecked &&
+                            !isEdgeAuthSameOriginCookiesEnabled() &&
+                            !isNavigatorOffline() && (
+                              <div
+                                className="alert-desc"
+                                data-testid="bootstrap-discovery-proxy-hint"
+                              >
+                                {bootstrapText('unconfirmedProxyHint')}
+                              </div>
+                            )}
+                        </>
+                      )}
                     </div>
                   </div>
                 )}
@@ -551,6 +722,8 @@ docker start <v2_container>`}
                       // Reissue only the public read-only discovery GET.
                       // An unverified result never grants a claim or write authority.
                       setDiscoveryChecked(false);
+                      setDiscoveryProxyRedirect(false);
+                      setDiscoveryFailure(null);
                       setDiscoveryNote(null);
                       setDiscoveryAttempt((attempt) => attempt + 1);
                     }}
@@ -652,6 +825,12 @@ docker start <v2_container>`}
                 )}
 
                 <div className="code-block">cpamp initialize</div>
+                <div className="form-hint" data-testid="init-error-native-note">
+                  {bootstrapText('handoffNativeNote')}
+                </div>
+                <div className="code-block" data-testid="init-error-native-command">
+                  {'sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize'}
+                </div>
               </div>
               {handoff && (initErrorKind === 'transport' || initErrorKind === 'unavailable') && (
                 <div className="wizard-card-footer">

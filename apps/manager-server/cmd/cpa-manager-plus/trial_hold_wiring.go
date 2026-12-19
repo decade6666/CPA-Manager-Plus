@@ -14,6 +14,9 @@ type trialHoldServerHandler struct {
 
 func newTrialHoldServerHandler(startup *startupHTTPHandler) (*trialHoldServerHandler, func()) {
 	gate := middleware.NewTrialHoldGateFromEnv()
+	if startup != nil {
+		gate.SetTrialReadinessFunc(startup.TrialReadiness)
+	}
 	middleware.SetProcessTrialHoldGate(gate)
 	cleanup := func() {
 		middleware.SetProcessTrialHoldGate(nil)
@@ -21,12 +24,13 @@ func newTrialHoldServerHandler(startup *startupHTTPHandler) (*trialHoldServerHan
 	return &trialHoldServerHandler{
 		startup: startup,
 		gate:    gate,
-		wrapped: gate.Wrap(startup),
+		wrapped: middleware.NoIndex(gate.Wrap(startup)),
 	}, cleanup
 }
 
 func (h *trialHoldServerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h == nil || h.wrapped == nil {
+		middleware.SetNoIndexHeader(w)
 		http.NotFound(w, r)
 		return
 	}

@@ -136,6 +136,433 @@ func TestDecodeModelsDevCatalogSelectsCanonicalOfficialPrice(t *testing.T) {
 	}
 }
 
+func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *testing.T) {
+	fetched, skipped, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/gemini-4-neon": {"name":"Gemini 4 Neon"},
+			"google/gemini-4-neon-high": {"name":"Gemini 4 Neon High Exact"},
+			"anthropic/claude-opus-5-5": {"name":"Claude Opus 5.5"}
+		},
+		"providers": {
+			"google": {"models": {
+				"gemini-4-neon": {
+					"cost":{"input":1,"output":2},
+					"reasoning_options":[
+						{"type":"toggle"},
+						{"type":"effort","values":["low","medium","high","xhigh"]}
+					]
+				},
+				"gemini-4-neon-high": {"cost":{"input":9,"output":18}},
+				"gemini-4-neon-medium": {"cost":{"input":8,"output":16}}
+			}},
+			"anthropic": {"models": {
+				"claude-opus-5-5": {
+					"cost":{"input":5,"output":25},
+					"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]
+				}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("decode models.dev catalog: %v", err)
+	}
+	if skipped != 0 {
+		t.Fatalf("skipped = %d", skipped)
+	}
+
+	collection := collectionFromFetchedSource(fetched)
+	selection := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-xhigh",
+		"google/gemini-4-neon-low",
+		"claude-opus-5-5-high",
+	})
+	for modelID, sourceModelID := range map[string]string{
+		"gemini-4-neon-xhigh":      "google/gemini-4-neon",
+		"google/gemini-4-neon-low": "google/gemini-4-neon",
+		"claude-opus-5-5-high":     "anthropic/claude-opus-5-5",
+	} {
+		price, ok := selection.Prices[modelID]
+		if !ok || price.SourceModelID != sourceModelID {
+			t.Fatalf("%s selection = %#v", modelID, selection)
+		}
+	}
+	if len(selection.Candidates) != 0 || len(selection.Unmatched) != 0 {
+		t.Fatalf("declared effort variants required confirmation: %#v", selection)
+	}
+
+	exact := selectModelPriceCollection(collection, []string{"gemini-4-neon-high"})
+	if price := exact.Prices["gemini-4-neon-high"]; price.SourceModelID != "google/gemini-4-neon-high" || price.Prompt != 9 {
+		t.Fatalf("exact variant did not win over effort fallback: %#v", exact)
+	}
+
+	unscopedExactProviderVariant := selectModelPriceCollection(collection, []string{"gemini-4-neon-medium"})
+	if _, ok := unscopedExactProviderVariant.Prices["gemini-4-neon-medium"]; ok {
+		t.Fatalf("effort fallback bypassed existing exact provider variant: %#v", unscopedExactProviderVariant)
+	}
+	if len(unscopedExactProviderVariant.Candidates) == 0 {
+		t.Fatalf("existing exact provider variant was not retained for confirmation: %#v", unscopedExactProviderVariant)
+	}
+
+	qualifiedExactProviderVariant := selectModelPriceCollection(collection, []string{"google/gemini-4-neon-medium"})
+	if price := qualifiedExactProviderVariant.Prices["google/gemini-4-neon-medium"]; price.SourceModelID != "google/gemini-4-neon-medium" || price.Prompt != 8 {
+		t.Fatalf("qualified exact provider variant did not win over effort fallback: %#v", qualifiedExactProviderVariant)
+	}
+
+	unsafe := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-max",
+		"gemini-4-neon-tiered-high",
+		"gemini-4-neon-sonar",
+	})
+	for _, modelID := range []string{"gemini-4-neon-max", "gemini-4-neon-tiered-high", "gemini-4-neon-sonar"} {
+		if _, ok := unsafe.Prices[modelID]; ok {
+			t.Fatalf("undeclared variant %q was auto-priced: %#v", modelID, unsafe)
+		}
+	}
+}
+
+func TestModelsDevEffortFallbackPreservesUnpricedExactIdentitiesAndExistingSourceMatches(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/model": {},
+			"google/model-high": {},
+			"other/model-high": {},
+			"google/shared": {},
+			"other/shared": {}
+		},
+		"providers": {
+			"google": {"models": {
+				"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]},
+				"model-high": {"reasoning_options":[{"type":"effort","values":["high"]}]},
+				"shared": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}},
+			"other": {"models": {
+				"shared": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := collectionFromFetchedSource(fetched)
+	if modelPriceCollectionCoversRequested(collection, []string{"model-low"}) {
+		t.Fatal("inferred effort price must not stop fetching remaining sources")
+	}
+	if !modelPriceCollectionCoversRequested(collection, []string{"google/model"}) {
+		t.Fatal("official exact price should still allow early completion")
+	}
+	collection.Entries = append(collection.Entries, modelPriceSourceEntry{
+		Key: "model-medium",
+		Price: store.ModelPrice{
+			Source: SyncSourceLiteLLM, SourceModelID: "model-medium", Prompt: 9,
+		},
+	})
+	selection := selectModelPriceCollection(collection, []string{
+		"model-high", "google/model-high", "shared-high", "model-medium", "model-low",
+	})
+	for _, modelID := range []string{"model-high", "google/model-high", "shared-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("unsafe effort fallback for %q: %#v", modelID, selection)
+		}
+	}
+	if price := selection.Prices["model-medium"]; price.Source != SyncSourceLiteLLM || price.Prompt != 9 {
+		t.Fatalf("existing exact source price lost: %#v", selection)
+	}
+	if price := selection.Prices["model-low"]; price.SourceModelID != "google/model" {
+		t.Fatalf("unambiguous declared effort lost: %#v", selection)
+	}
+}
+
+func TestModelsDevEffortFallbackRejectsCollidingCanonicalBases(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {"model": {}, "vendor/model": {}, "vendor/Case": {}, "vendor/case": {}, "vendor/unique": {}},
+		"providers": {"vendor": {"models": {
+			"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"Case": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"case": {"cost":{"input":5,"output":6},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"unique": {"cost":{"input":7,"output":8},"reasoning_options":[{"type":"effort","values":["high"]}]}
+		}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := selectModelPriceCollection(collectionFromFetchedSource(fetched), []string{
+		"model-high", "case-high", "vendor/case-high", "vendor/model-high", "unique-high", "vendor/unique",
+	})
+	for _, modelID := range []string{"model-high", "case-high", "vendor/case-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("ambiguous effort base %q was priced: %#v", modelID, selection)
+		}
+	}
+	for modelID, want := range map[string]string{
+		"vendor/model-high": "vendor/model", "unique-high": "vendor/unique", "vendor/unique": "vendor/unique",
+	} {
+		if price := selection.Prices[modelID]; price.SourceModelID != want {
+			t.Fatalf("qualified or unambiguous price %q = %#v, want %q", modelID, price, want)
+		}
+	}
+}
+
+func TestModelsDevEffortBaseAmbiguitySurvivesMetadataMerge(t *testing.T) {
+	first := newModelsDevMatchMetadata(map[string]json.RawMessage{"a/model": nil})
+	second := newModelsDevMatchMetadata(map[string]json.RawMessage{"b/model": nil})
+	first.merge(second)
+	first.merge(second)
+	if got, ok := first.modelsDevEffortBaseByIdentity["model"]; !ok || got != "" {
+		t.Fatalf("ambiguous base resurrected: %q, %v", got, ok)
+	}
+	if got := first.modelsDevEffortBaseByIdentity["a/model"]; got != "a/model" {
+		t.Fatalf("qualified base lost: %q", got)
+	}
+}
+
+func TestDecodeModelsDevCatalogClearsStaleEffortsOnCollidingProviderKey(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"vendor/model": {},
+			"vendor/other": {}
+		},
+		"providers": {
+			"vendor": {"models": {
+				"model": {
+					"cost":{"input":1,"output":2},
+					"reasoning_options":[{"type":"effort","values":["high"]}]
+				},
+				"model ": {
+					"cost":{"input":5,"output":6}
+				},
+				"other": {
+					"cost":{"input":2,"output":4},
+					"reasoning_options":[{"type":"effort","values":["high"]}]
+				}
+			}},
+			"vendor ": {"models": {
+				"other": {
+					"cost":{"input":7,"output":8},
+					"reasoning_options":[{"type":"effort","values":["thinking"]}]
+				}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("decode models.dev catalog: %v", err)
+	}
+	selection := selectModelPriceCollection(collectionFromFetchedSource(fetched), []string{
+		"model-high",
+		"vendor/model",
+		"other-high",
+		"other-thinking",
+		"vendor/other",
+	})
+	for _, stale := range []string{"model-high", "other-high", "other-thinking"} {
+		if _, ok := selection.Prices[stale]; ok {
+			t.Fatalf("stale effort declaration %q survived colliding key overwrite: %#v", stale, selection)
+		}
+	}
+	if got := selection.Prices["vendor/model"]; got.Prompt != 5 || got.Completion != 6 {
+		t.Fatalf("expected surviving model entry price 5/6, got %#v", got)
+	}
+	if got := selection.Prices["vendor/other"]; got.Prompt != 7 || got.Completion != 8 {
+		t.Fatalf("expected surviving provider entry price 7/8, got %#v", got)
+	}
+}
+
+func TestSyncDeclaredReasoningEffortPreservesFailedExactSourcePriceAndRecovers(t *testing.T) {
+	cases := []struct {
+		name           string
+		expectedSource string
+		setupService   func(t *testing.T, st *store.Store, modelsDevURL string, sourceState *atomic.Int32) *Service
+	}{
+		{
+			name:           "litellm",
+			expectedSource: SyncSourceLiteLLM,
+			setupService: func(t *testing.T, st *store.Store, modelsDevURL string, sourceState *atomic.Int32) *Service {
+				t.Helper()
+				liteLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch sourceState.Load() {
+					case 1:
+						http.Error(w, "litellm transient outage", http.StatusInternalServerError)
+					case 2:
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{
+							"gemini-4-neon-medium": {"input_cost_per_token": 0.000008, "output_cost_per_token": 0.000016}
+						}`))
+					default:
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{
+							"gemini-4-neon-medium": {"input_cost_per_token": 0.000007, "output_cost_per_token": 0.000014}
+						}`))
+					}
+				}))
+				t.Cleanup(liteLLM.Close)
+				liteLLMURL := liteLLM.URL
+				return NewMultiSourceWithModelsDev(st, &modelsDevURL, &liteLLMURL, nil)
+			},
+		},
+		{
+			name:           "openrouter",
+			expectedSource: SyncSourceOpenRouter,
+			setupService: func(t *testing.T, st *store.Store, modelsDevURL string, sourceState *atomic.Int32) *Service {
+				t.Helper()
+				liteLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{
+						"unrelated-model": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+					}`))
+				}))
+				t.Cleanup(liteLLM.Close)
+				openRouter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch sourceState.Load() {
+					case 1:
+						http.Error(w, "openrouter transient outage", http.StatusInternalServerError)
+					case 2:
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{
+							"data": [
+								{
+									"id": "google/gemini-4-neon-medium",
+									"pricing": {"prompt": "0.000008", "completion": "0.000016"}
+								}
+							]
+						}`))
+					default:
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{
+							"data": [
+								{
+									"id": "google/gemini-4-neon-medium",
+									"pricing": {"prompt": "0.000007", "completion": "0.000014"}
+								}
+							]
+						}`))
+					}
+				}))
+				t.Cleanup(openRouter.Close)
+				liteLLMURL := liteLLM.URL
+				openRouterURL := openRouter.URL
+				return NewMultiSourceWithModelsDev(st, &modelsDevURL, &liteLLMURL, &openRouterURL)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := testutil.NewStore(t, testutil.NewConfig(t))
+
+			var modelsDevOfficialExact atomic.Bool
+			modelsDev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if modelsDevOfficialExact.Load() {
+					_, _ = w.Write([]byte(`{
+						"models": {
+							"google/gemini-4-neon": {"name":"Gemini 4 Neon"},
+							"google/gemini-4-neon-medium": {"name":"Gemini 4 Neon Medium Exact"}
+						},
+						"providers": {
+							"google": {"models": {
+								"gemini-4-neon": {
+									"cost":{"input":1,"output":2},
+									"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]
+								},
+								"gemini-4-neon-medium": {
+									"cost":{"input":3,"output":6}
+								}
+							}}
+						}
+					}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"models": {
+						"google/gemini-4-neon": {"name":"Gemini 4 Neon"}
+					},
+					"providers": {
+						"google": {"models": {
+							"gemini-4-neon": {
+								"cost":{"input":1,"output":2},
+								"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]
+							}
+						}}
+					}
+				}`))
+			}))
+			t.Cleanup(modelsDev.Close)
+
+			var sourceState atomic.Int32 // 0=v1(7/14), 1=fail(500), 2=v2(8/16)
+			svc := tc.setupService(t, st, modelsDev.URL, &sourceState)
+
+			// Sync 1: healthy — exact source wins for -medium, models.dev declared effort syncs -low.
+			first, err := svc.Sync(ctx, SyncRequest{Models: []string{"gemini-4-neon-medium", "gemini-4-neon-low"}})
+			if err != nil {
+				t.Fatalf("first sync: %v", err)
+			}
+			if got := first.Prices["gemini-4-neon-medium"]; got.Source != tc.expectedSource || !closePrice(got.Prompt, 7) || !closePrice(got.Completion, 14) {
+				t.Fatalf("first sync exact %s price = %#v", tc.expectedSource, got)
+			}
+			if got := first.Prices["gemini-4-neon-low"]; got.Source != SyncSourceModelsDev || got.SourceModelID != "google/gemini-4-neon" || got.Prompt != 1 {
+				t.Fatalf("first sync effort price = %#v", got)
+			}
+
+			// Sync 2: transient outage — inferred models.dev effort must NOT overwrite stored exact price.
+			sourceState.Store(1)
+			duringOutage, err := svc.Sync(ctx, SyncRequest{Models: []string{"gemini-4-neon-medium", "gemini-4-neon-low"}})
+			if err != nil {
+				t.Fatalf("outage sync: %v", err)
+			}
+			if len(duringOutage.Preserved) != 1 || duringOutage.Preserved[0] != "gemini-4-neon-medium" {
+				t.Fatalf("outage preserved = %#v, want [gemini-4-neon-medium]", duringOutage.Preserved)
+			}
+			if _, matched := duringOutage.Matched["gemini-4-neon-medium"]; matched {
+				t.Fatalf("preserved model should not appear in matched: %#v", duringOutage.Matched)
+			}
+			if got := duringOutage.Prices["gemini-4-neon-medium"]; got.Source != tc.expectedSource || !closePrice(got.Prompt, 7) || !closePrice(got.Completion, 14) {
+				t.Fatalf("stored exact %s price downgraded during outage: %#v", tc.expectedSource, got)
+			}
+			if got := duringOutage.Prices["gemini-4-neon-low"]; got.Source != SyncSourceModelsDev || got.Prompt != 1 {
+				t.Fatalf("declared effort price lost during %s outage: %#v", tc.expectedSource, got)
+			}
+
+			// Sync 3: source recovers — updated exact price applies cleanly.
+			sourceState.Store(2)
+			recovered, err := svc.Sync(ctx, SyncRequest{Models: []string{"gemini-4-neon-medium"}})
+			if err != nil {
+				t.Fatalf("recovery sync: %v", err)
+			}
+			if len(recovered.Preserved) != 0 {
+				t.Fatalf("recovery preserved = %#v, want empty", recovered.Preserved)
+			}
+			if got := recovered.Prices["gemini-4-neon-medium"]; got.Source != tc.expectedSource || !closePrice(got.Prompt, 8) || !closePrice(got.Completion, 16) {
+				t.Fatalf("recovered exact %s price = %#v", tc.expectedSource, got)
+			}
+
+			// Sync 4: source fails again, but models.dev now publishes an official EXACT variant — higher-priority exact wins.
+			// Include gemini-4-neon-low (inferred effort) so discovery still contacts the failing source and enters preserveFailedSourcePrices.
+			sourceState.Store(1)
+			modelsDevOfficialExact.Store(true)
+			upgraded, err := svc.Sync(ctx, SyncRequest{Models: []string{"gemini-4-neon-medium", "gemini-4-neon-low"}})
+			if err != nil {
+				t.Fatalf("official exact upgrade sync: %v", err)
+			}
+			observedTargetFailure := false
+			for _, sr := range upgraded.SourceResults {
+				if sr.Source == tc.expectedSource && sr.Error != "" {
+					observedTargetFailure = true
+					break
+				}
+			}
+			if !observedTargetFailure {
+				t.Fatalf("expected observed %s failure in sourceResults, got %#v", tc.expectedSource, upgraded.SourceResults)
+			}
+			if len(upgraded.Preserved) != 0 {
+				t.Fatalf("official exact upgrade unexpectedly preserved = %#v", upgraded.Preserved)
+			}
+			if got := upgraded.Prices["gemini-4-neon-medium"]; got.Source != SyncSourceModelsDev || got.SourceModelID != "google/gemini-4-neon-medium" || got.Prompt != 3 || got.Completion != 6 {
+				t.Fatalf("official exact models.dev price did not upgrade during %s outage: %#v", tc.expectedSource, got)
+			}
+		})
+	}
+}
+
 func TestDecodeModelsDevContextTiersPreservesConfiguredZerosAndIgnoresUnsafeRules(t *testing.T) {
 	prices, skipped, err := decodeModelsDevModelPrices(strings.NewReader(`{
 		"provider-a":{"models":{
@@ -2144,5 +2571,52 @@ func TestDiscoverRuntimeModelsUsesExternalGateResolvedBaseURL(t *testing.T) {
 	}
 	if status.Count != 2 || status.UnpricedCount != 2 || status.Models[0] != "ext-model-a" || status.Models[1] != "ext-model-b" {
 		t.Fatalf("unexpected status = %+v", status)
+	}
+}
+
+func TestSyncUsesNestedV8RequestsProxyURLWithoutTouchingV0(t *testing.T) {
+	var proxiedHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"openai":{"models":{"gpt-test":{"cost":{"input":3,"output":6}}}}}`))
+	}))
+	defer proxy.Close()
+
+	var v0Hits atomic.Int32
+	cpaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v0/management/") {
+			v0Hits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/v8/management/config" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "v8.1.29")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"config-version":8,"requests":{"proxy-url":%q}}`, proxy.URL)
+	}))
+	defer cpaServer.Close()
+
+	st := testutil.NewStore(t, testutil.NewConfig(t))
+	modelsDevURL := "http://models.example.invalid/api.json"
+	disabledURL := ""
+	svc := NewMultiSourceWithModelsDev(st, &modelsDevURL, &disabledURL, &disabledURL, staticSetupResolver{
+		setup: store.Setup{
+			CPAUpstreamURL: cpaServer.URL,
+			ManagementKey:  "management-key",
+		},
+	})
+	res, err := svc.Sync(context.Background(), SyncRequest{Models: []string{"gpt-test"}})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if !res.ProxyUsed || proxiedHits.Load() != 1 {
+		t.Fatalf("res.ProxyUsed = %v, proxiedHits = %d, want true and 1", res.ProxyUsed, proxiedHits.Load())
+	}
+	if v0Hits.Load() != 0 {
+		t.Fatalf("v0Hits = %d, want 0", v0Hits.Load())
 	}
 }

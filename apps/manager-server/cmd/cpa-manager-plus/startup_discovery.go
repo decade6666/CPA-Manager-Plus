@@ -20,8 +20,10 @@ import (
 	routingdomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradeauth"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
@@ -62,6 +64,7 @@ type startupHTTPHandler struct {
 	lifecycle               atomic.Value // routingdomain.DiscoveryLifecycle
 	ready                   atomic.Bool
 	fresh                   atomic.Pointer[startupHandlerTarget]
+	trialReadiness          atomic.Pointer[middleware.TrialReadinessFunc]
 }
 
 type startupHandlerTarget struct {
@@ -234,7 +237,7 @@ func (h *startupHTTPHandler) enableReadOnlyDiscovery(paths sqliterepo.Inspection
 		// scales with the store size. Bound it by the same capped credential
 		// budget VerifyAdmin uses instead of the 2s base, or a large store would
 		// be probed as "indeterminate" forever.
-		preloadCtx, cancelPreload := context.WithTimeout(context.Background(), upgradeservice.CredentialVerifyMaxBudget)
+		preloadCtx, cancelPreload := context.WithTimeout(context.Background(), workerUpgradeProbeBudget)
 		probeOutcome := probeWorkerUpgradeStore(preloadCtx, paths.Database, verifier, admitted)
 		cancelPreload()
 		if probeOutcome == workerUpgradeStateNotUpgrade {
@@ -384,7 +387,7 @@ func (g *workerLazyAdmission) resolve(ctx context.Context) workerUpgradeAdmissio
 	if cur := workerUpgradeAdmissionState(g.state.Load()); cur != workerUpgradeStateIndeterminate {
 		return cur
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, upgradeservice.CredentialVerifyMaxBudget)
+	probeCtx, cancel := context.WithTimeout(ctx, workerUpgradeProbeBudget)
 	next := probeWorkerUpgradeStore(probeCtx, g.databasePath, g.verifier, nil)
 	cancel()
 	if next != workerUpgradeStateIndeterminate {
@@ -393,7 +396,10 @@ func (g *workerLazyAdmission) resolve(ctx context.Context) workerUpgradeAdmissio
 	return next
 }
 
-var workerProbeOpenSnapshot = upgradeservice.OpenSnapshot
+var (
+	workerProbeOpenSnapshot  = upgradeservice.OpenSnapshot
+	workerUpgradeProbeBudget = upgradeservice.CredentialVerifyMaxBudget
+)
 
 func probeWorkerUpgradeStore(
 	ctx context.Context,
@@ -452,22 +458,28 @@ func probeWorkerUpgradeStore(
 		return workerUpgradeStateNotUpgrade
 	}
 
-	snapshot, snapErr := upgradeservice.OpenSnapshotWithRetry(ctx, workerProbeOpenSnapshot, cleaned, "")
+	var (
+		op    model.UpgradeOperation
+		found bool
+	)
+	snapErr := upgradeservice.WithSnapshotRetry(ctx, workerProbeOpenSnapshot, cleaned, "", func(snapshot *upgradeservice.Snapshot) error {
+		op = model.UpgradeOperation{}
+		found = false
+		var readErr error
+		op, found, readErr = upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	})
 	if snapErr == nil {
-		op, found, readErr := upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
-		_ = snapshot.Close()
-		if readErr == nil {
-			if found && upgradeworker.ValidPreparedOperation(op) {
-				return workerUpgradeStateAdmitted
-			}
-			return workerUpgradeStateNotUpgrade
+		if found && upgradeworker.ValidPreparedOperation(op) {
+			return workerUpgradeStateAdmitted
 		}
+		return workerUpgradeStateNotUpgrade
 	}
 	if verifier != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return workerUpgradeStateIndeterminate
 		}
-		baseCtx, baseCancel := context.WithTimeout(context.WithoutCancel(ctx), upgradeservice.CredentialVerifyMaxBudget)
+		baseCtx, baseCancel := context.WithTimeout(context.WithoutCancel(ctx), workerUpgradeProbeBudget)
 		defer baseCancel()
 		if verifier.HasPreparedIdentity(baseCtx) {
 			return workerUpgradeStateAdmitted
@@ -850,6 +862,31 @@ func (h *startupHTTPHandler) SetReady(next http.Handler) {
 	h.ready.Store(true)
 }
 
+func (h *startupHTTPHandler) SetTrialReadiness(fn middleware.TrialReadinessFunc) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		h.trialReadiness.Store(nil)
+		return
+	}
+	h.trialReadiness.Store(&fn)
+}
+
+func (h *startupHTTPHandler) TrialReadiness(ctx context.Context) (middleware.TrialReadinessStatus, bool) {
+	if h == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	if !h.ready.Load() && h.fresh.Load() == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	fnPtr := h.trialReadiness.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	return (*fnPtr)(ctx)
+}
+
 func (h *startupHTTPHandler) SetCompleted() {
 	h.lifecycle.Store(routingdomain.DiscoveryCompleted)
 }
@@ -876,6 +913,10 @@ func (h *startupHTTPHandler) requestContext(parent context.Context) (context.Con
 }
 
 func (h *startupHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.NoIndex(http.HandlerFunc(h.serveHTTP)).ServeHTTP(w, r)
+}
+
+func (h *startupHTTPHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if target := h.fresh.Load(); target != nil {
 		target.handler.ServeHTTP(w, r)
 		return
@@ -1008,6 +1049,7 @@ func isDecodedLegacyEntryAlias(r *http.Request) bool {
 }
 
 func redirectToBootstrapUI(w http.ResponseWriter, r *http.Request) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

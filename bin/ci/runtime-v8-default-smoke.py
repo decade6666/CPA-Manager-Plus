@@ -13,9 +13,10 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+VERSION = "8.1.29"
 PINS = {
-    "amd64": "e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7",
-    "arm64": "4a5b43cc3700d36c72b7c1953e9b11eca0888c13b789ea2f99471117504a7d5d",
+    "amd64": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
+    "arm64": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
 }
 PROBE = r"""
 import json,sys,urllib.request,urllib.error
@@ -150,12 +151,12 @@ def main():
                 break
             time.sleep(0.25)
         initial = wait_state("offline")
-        assert initial["activeGatewayArtifact"]["version"] == "8.0.55"
+        assert initial["activeGatewayArtifact"]["version"] == VERSION
         assert initial["activeGatewayArtifact"]["artifactId"] == "sha256:"+pin
         assert http("http://127.0.0.1:9081/v1/runtime/status", local=True)["code"] == 401
         manifest = json.loads(dc("exec", "-T", "cpamp", "cat",
                                  "/usr/local/share/cpamp/runtime/cpa-artifact.json").stdout)
-        assert manifest == {"schemaVersion": 1, "engine": "cpa", "version": "8.0.55", "artifactId": "sha256:"+pin}
+        assert manifest == {"schemaVersion": 1, "engine": "cpa", "version": VERSION, "artifactId": "sha256:"+pin}
         runtime_root = dc("exec", "-T", "cpamp", "sh", "-ec",
                           "if [ -f /data/runtime/gateway/config.yaml ]; then printf /data/runtime; else printf /runtime; fi").stdout.strip()
         hashes = dc("exec", "-T", "cpamp", "sha256sum", "/usr/local/bin/cli-proxy-api",

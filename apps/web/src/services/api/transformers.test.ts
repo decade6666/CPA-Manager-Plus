@@ -451,3 +451,146 @@ describe('CPA v8 provider group normalization and alias fields', () => {
     expect(normalizedClaude[0].v8Source?.etag).toBe('"claude-weak-etag-2"');
   });
 });
+
+describe('normalizeConfigResponse OAuth excluded models', () => {
+  it.each([{}, { 'oauth-excluded-models': null }])(
+    'leaves missing or null config fields unset: %j',
+    (raw) => {
+      expect(normalizeConfigResponse(raw).oauthExcludedModels).toBeUndefined();
+    }
+  );
+
+  it.each([
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+  ])('leaves invalid non-object top-level config wrappers unset: %j', (raw) => {
+    expect(normalizeConfigResponse(raw).oauthExcludedModels).toBeUndefined();
+  });
+
+  it.each([
+    { 'oauth-excluded-models': null },
+    { items: null },
+    { 'oauth-excluded-models': null, items: { codex: ['model-a'] } },
+    { items: null, codex: ['model-a'] },
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+    { items: [] },
+    { 'oauth-excluded-models': [], items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 'bad', items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 123, items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { items: [], codex: ['model-a'] },
+  ])('does not interpret an empty wrapper as a provider: %j', (payload) => {
+    const config = normalizeConfigResponse({ 'oauth-excluded-models': payload });
+
+    expect(config.oauthExcludedModels).toBeUndefined();
+  });
+
+  it.each([{}, { 'oauth-excluded-models': {} }, { items: {} }])(
+    'preserves empty maps: %j',
+    (payload) => {
+      expect(
+        normalizeConfigResponse({ 'oauth-excluded-models': payload }).oauthExcludedModels
+      ).toEqual({});
+    }
+  );
+
+  it.each([
+    { codex: ['model-a'] },
+    { 'oauth-excluded-models': { codex: ['model-a'] } },
+    { items: { codex: ['model-a'] } },
+    { 'oauth-excluded-models': { codex: ['model-a'] }, items: { codex: ['model-b'] } },
+  ])('preserves supported maps and wrapper precedence: %j', (payload) => {
+    expect(
+      normalizeConfigResponse({ 'oauth-excluded-models': payload }).oauthExcludedModels
+    ).toEqual({ codex: ['model-a'] });
+  });
+});
+
+describe('normalizeConfigResponse CPA v8 nested layout', () => {
+  it('normalizes CPA v8 nested observability, requests, routing, access, oauth, and api-keys groups', () => {
+    const normalized = normalizeConfigResponse({
+      observability: {
+        logs: {
+          debug: true,
+          'request-log': true,
+          'logging-to-file': true,
+          'logs-max-total-size-mb': 512,
+          'error-logs-max-files': 25,
+        },
+        usage: {
+          'usage-statistics-enabled': true,
+          'redis-usage-queue-retention-seconds': 3600,
+        },
+        pprof: {
+          enable: true,
+          addr: '127.0.0.1:6060',
+        },
+      },
+      requests: {
+        'proxy-url': 'socks5h://127.0.0.1:1080',
+      },
+      routing: {
+        strategy: 'fill-first',
+        'force-model-prefix': true,
+        retry: {
+          'request-retry': 4,
+        },
+        cooldown: {
+          'disable-cooling': true,
+        },
+      },
+      access: {
+        'api-keys': ['client-v8-key-1', 'client-v8-key-2'],
+      },
+      oauth: {
+        providers: {
+          aistudio: { 'ws-auth': true },
+          antigravity: { 'antigravity-credits': true },
+        },
+        'excluded-models': {
+          codex: ['gpt-4'],
+        },
+      },
+      plugins: {
+        enabled: true,
+      },
+      'api-keys': {
+        claude: [
+          {
+            name: 'Claude Group',
+            keys: [{ 'api-key': 'sk-ant-v8', auth_index: 'idx-claude-1' }],
+          },
+        ],
+      },
+    });
+
+    expect(normalized).toMatchObject({
+      debug: true,
+      requestLog: true,
+      loggingToFile: true,
+      logsMaxTotalSizeMb: 512,
+      errorLogsMaxFiles: 25,
+      usageStatisticsEnabled: true,
+      redisUsageQueueRetentionSeconds: 3600,
+      pprofEnable: true,
+      pprofAddr: '127.0.0.1:6060',
+      proxyUrl: 'socks5h://127.0.0.1:1080',
+      routingStrategy: 'fill-first',
+      forceModelPrefix: true,
+      requestRetry: 4,
+      disableCooling: true,
+      apiKeys: ['client-v8-key-1', 'client-v8-key-2'],
+      wsAuth: true,
+      quotaExceeded: { antigravityCredits: true },
+      pluginsEnabled: true,
+      oauthExcludedModels: { codex: ['gpt-4'] },
+    });
+    expect(normalized.claudeApiKeys?.[0]).toMatchObject({
+      name: 'Claude Group',
+      apiKey: 'sk-ant-v8',
+      authIndex: 'idx-claude-1',
+    });
+  });
+});

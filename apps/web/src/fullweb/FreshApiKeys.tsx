@@ -29,13 +29,15 @@ import { FreshKeyRegenerate } from './FreshKeyRegenerate';
 import { AccessInfoSummary, type AccessInfo } from './FreshAccessInfo';
 import { parseUsageSummary, type UsageSummary } from './freshKeyUsage';
 import {
+  customSecretValidationTextKey,
   effectBlockerTextKey,
   isTerminalKeyOperationOutcome,
   keyDisplayName,
-  maskedPreviewOf,
+  validateCustomClientSecret,
   validKey,
   validKeyNameInput,
   validKeyOperationResult,
+  validMask,
   validSavedSecret,
   type Key,
   type KeyOperation,
@@ -44,6 +46,16 @@ import {
 import { blockerOf, type ExternalBlocker } from './externalState';
 import { copyToClipboard } from '../utils/clipboard';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
+import {
+  DEFAULT_FRESH_API_KEYS_UI_STATE,
+  FRESH_API_KEYS_PAGE_SIZE_OPTIONS,
+  readFreshApiKeysUiState,
+  writeFreshApiKeysUiState,
+  type FreshApiKeysSortKey,
+  type FreshApiKeysUiState,
+  type FreshApiKeysUsageWindow,
+  type FreshApiKeysViewMode,
+} from './freshApiKeysUiState';
 
 function extractErrorKey(err: PublicApiError, expectedRequestId?: string): Key | null {
   const raw = err.key;
@@ -58,6 +70,85 @@ function extractErrorOperation(err: PublicApiError): KeyOperation | null {
   const res = err.operationResult as KeyOperationResult | undefined;
   if (!res || !validKeyOperationResult(res)) return null;
   return res.operation;
+}
+
+// ExternalUnmanagedSummary is the read-only count of unmanaged keys the user's
+// External CPA carries. It carries masked previews only, never a plaintext key.
+interface ExternalUnmanagedSummary {
+  adoptableCount: number;
+  previews: string[];
+  skippedRetiredCount?: number;
+  skippedAdminKeyCount?: number;
+}
+
+function validExternalUnmanagedSummary(raw: unknown): ExternalUnmanagedSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  if (!Number.isSafeInteger(v.adoptableCount) || (v.adoptableCount as number) < 0) return null;
+  const adoptableCount = v.adoptableCount as number;
+  // Older servers omit an empty previews array on a skipped-only summary; accept
+  // undefined only there, never for an adoptable summary or a non-array value.
+  if (v.previews === undefined) {
+    if (adoptableCount !== 0) return null;
+  } else if (!Array.isArray(v.previews)) {
+    return null;
+  }
+  const rawPreviews = v.previews === undefined ? [] : (v.previews as unknown[]);
+  const previews = rawPreviews.filter(
+    (item): item is string => typeof item === 'string' && validMask('adopted', item)
+  );
+  if (previews.length !== rawPreviews.length) return null;
+  // Previews are a bounded sample of the adoptable keys: never more than the
+  // count, and at least one whenever the server says a key is adoptable.
+  if (previews.length > adoptableCount) return null;
+  if (adoptableCount > 0 && previews.length === 0) return null;
+  if (
+    v.skippedRetiredCount !== undefined &&
+    (!Number.isSafeInteger(v.skippedRetiredCount) || (v.skippedRetiredCount as number) < 0)
+  )
+    return null;
+  if (
+    v.skippedAdminKeyCount !== undefined &&
+    (!Number.isSafeInteger(v.skippedAdminKeyCount) || (v.skippedAdminKeyCount as number) < 0)
+  )
+    return null;
+  const summary: ExternalUnmanagedSummary = {
+    adoptableCount,
+    previews,
+  };
+  if (v.skippedRetiredCount !== undefined)
+    summary.skippedRetiredCount = v.skippedRetiredCount as number;
+  if (v.skippedAdminKeyCount !== undefined)
+    summary.skippedAdminKeyCount = v.skippedAdminKeyCount as number;
+  return summary;
+}
+
+interface ExternalAdoptResult {
+  adoptedCount: number;
+  alreadyManagedCount: number;
+  skippedRetiredCount: number;
+  skippedAdminKeyCount: number;
+}
+
+function validExternalAdoptResult(raw: unknown): ExternalAdoptResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  const read = (key: keyof ExternalAdoptResult): number | null => {
+    const value = v[key];
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  const adoptedCount = read('adoptedCount');
+  const alreadyManagedCount = read('alreadyManagedCount');
+  const skippedRetiredCount = read('skippedRetiredCount');
+  const skippedAdminKeyCount = read('skippedAdminKeyCount');
+  if (
+    adoptedCount === null ||
+    alreadyManagedCount === null ||
+    skippedRetiredCount === null ||
+    skippedAdminKeyCount === null
+  )
+    return null;
+  return { adoptedCount, alreadyManagedCount, skippedRetiredCount, skippedAdminKeyCount };
 }
 
 const USAGE_STARTUP_RETRY_DELAYS_MS = [800, 1500, 3000, 5000] as const;
@@ -131,7 +222,7 @@ function isExternalOrSourceBlocker(code?: string): boolean {
   ].includes(code);
 }
 
-type KeySortKey = 'created' | 'recent' | 'calls24h' | 'cost' | 'tokens' | 'name';
+type KeySortKey = FreshApiKeysSortKey;
 
 const KEY_SORT_DEFAULT_DIRECTIONS: Record<KeySortKey, SortDirection> = {
   created: 'desc',
@@ -153,7 +244,7 @@ function usageSummaryResourceForWindow(
   return `api-keys/usage-summary?from_ms=${fromMs}&to_ms=${toMs}`;
 }
 
-const KEY_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+const KEY_PAGE_SIZE_OPTIONS = FRESH_API_KEYS_PAGE_SIZE_OPTIONS;
 const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 
 export function FreshApiKeys({
@@ -184,6 +275,11 @@ export function FreshApiKeys({
   keysRef.current = keys;
   const [gatewayPending, setGatewayPending] = useState(true);
   const [presenceUnverified, setPresenceUnverified] = useState(false);
+  const [externalUnmanaged, setExternalUnmanaged] = useState<ExternalUnmanagedSummary | null>(null);
+  const [adoptOpen, setAdoptOpen] = useState(false);
+  const [adoptBusy, setAdoptBusy] = useState(false);
+  const [adoptError, setAdoptError] = useState('');
+  const [adoptNotice, setAdoptNotice] = useState('');
   const [accessInfo, setAccessInfo] = useState<AccessInfo | null>(null);
   // A typed External blocker is the page's own contract. It is kept apart from
   // the generic failure so the page names the state and offers its way out
@@ -213,6 +309,9 @@ export function FreshApiKeys({
   } | null>(null);
   const [createName, setCreateName] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [createSecretMode, setCreateSecretMode] = useState<'random' | 'custom'>('random');
+  const [createCustomSecret, setCreateCustomSecret] = useState('');
+  const [createCustomSecretVisible, setCreateCustomSecretVisible] = useState(false);
   const [selected, setSelected] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -228,16 +327,17 @@ export function FreshApiKeys({
   } | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'saved' | 'replaced'>('saved');
-  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
-    'table' | 'cards'
-  >({
-    defaultMode: 'table',
-    validModes: ['table', 'cards'],
-  });
+  const [initialUiState] = useState<FreshApiKeysUiState>(() => readFreshApiKeysUiState());
+  const [storedViewMode, setStoredViewMode] = useState<FreshApiKeysViewMode>(
+    initialUiState.viewMode
+  );
+  const [storedPageSize, setStoredPageSize] = useState<number>(initialUiState.pageSize);
   const [workspaceTab, setWorkspaceTab] = useState<'keys' | 'access'>('keys');
   const [runtimeFilter, setRuntimeFilter] = useState<'all' | 'effective' | 'attention'>('all');
-  const [usageWindow, setUsageWindow] = useState<'24h' | '7d' | '30d'>('24h');
-  const usageWindowRef = useRef<'24h' | '7d' | '30d'>('24h');
+  const [usageWindow, setUsageWindow] = useState<FreshApiKeysUsageWindow>(
+    initialUiState.usageWindow
+  );
+  const usageWindowRef = useRef<FreshApiKeysUsageWindow>(initialUiState.usageWindow);
   usageWindowRef.current = usageWindow;
   const usageReqSeq = useRef(0);
   const latestServerToMsRef = useRef(0);
@@ -246,9 +346,49 @@ export function FreshApiKeys({
   const startupRetryWasVisibleRef = useRef(visible);
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
-  const [sortBy, setSortBy] = useState<{ key: KeySortKey; direction: SortDirection }>({
-    key: 'created',
-    direction: 'desc',
+  const [sortBy, setSortBy] = useState<FreshApiKeysUiState['sortBy']>(
+    initialUiState.sortBy
+  );
+  const uiStateRef = useRef<FreshApiKeysUiState>(initialUiState);
+  uiStateRef.current = {
+    viewMode: storedViewMode,
+    pageSize: storedPageSize,
+    sortBy,
+    usageWindow,
+  };
+  function persistUiState(patch: Partial<FreshApiKeysUiState>) {
+    const next: FreshApiKeysUiState = {
+      ...uiStateRef.current,
+      ...patch,
+    };
+    uiStateRef.current = next;
+    writeFreshApiKeysUiState(next);
+  }
+  function resetSortByToDefault() {
+    const defaultSortBy = DEFAULT_FRESH_API_KEYS_UI_STATE.sortBy;
+    const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+      key: defaultSortBy.key,
+      direction: defaultSortBy.direction,
+    };
+    setSortBy(nextSortBy);
+    if (
+      uiStateRef.current.sortBy.key !== nextSortBy.key ||
+      uiStateRef.current.sortBy.direction !== nextSortBy.direction
+    ) {
+      persistUiState({ sortBy: nextSortBy });
+    }
+  }
+  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
+    FreshApiKeysViewMode
+  >({
+    defaultMode: DEFAULT_FRESH_API_KEYS_UI_STATE.viewMode,
+    validModes: ['table', 'cards'],
+    value: storedViewMode,
+    onChange: (nextMode) => {
+      if (nextMode === uiStateRef.current.viewMode) return;
+      setStoredViewMode(nextMode);
+      persistUiState({ viewMode: nextMode });
+    },
   });
   const [detailPending, setDetailPending] = useState(false);
   const detailPendingRef = useRef(false);
@@ -266,6 +406,12 @@ export function FreshApiKeys({
   const [regenerateTargetId, setRegenerateTargetId] = useState('');
   const regeneratePendingRef = useRef(false);
   const creationPendingRef = useRef(false);
+  const adoptOpenRef = useRef(false);
+  const adoptBusyRef = useRef(false);
+  // Monotonic token for one adopt request: a retired run can never clear a
+  // newer run's or a post-rebind mutation's lock.
+  const adoptRunSeq = useRef(0);
+  const adoptOwnsMutationRef = useRef(false);
   const operationPendingRef = useRef(false);
   const revocationOpenRef = useRef(false);
   const regenerateOpenRef = useRef(false);
@@ -274,6 +420,8 @@ export function FreshApiKeys({
   regenerateOpenRef.current = Boolean(regenerateTargetId);
   const workspaceTabRef = useRef(workspaceTab);
   workspaceTabRef.current = workspaceTab;
+  adoptOpenRef.current = adoptOpen;
+  adoptBusyRef.current = adoptBusy;
   const hasUnresolvedUiRef = useRef(false);
   hasUnresolvedUiRef.current = Boolean(
     createOpen ||
@@ -285,7 +433,9 @@ export function FreshApiKeys({
       pending ||
       secret ||
       detailPending ||
-      operationPending
+      operationPending ||
+      adoptOpen ||
+      adoptBusy
   );
   const wasVisibleRef = useRef(visible);
   const visibleRef = useRef(visible);
@@ -316,6 +466,12 @@ export function FreshApiKeys({
   const pendingReapplyOpId = useRef('');
   const secretPendingRef = useRef(false);
   const auth = { kind: 'admin' as const, value: credential };
+
+  function resetCreateSecretDraft() {
+    setCreateSecretMode('random');
+    setCreateCustomSecret('');
+    setCreateCustomSecretVisible(false);
+  }
 
 
   function clearUsageStartupRetry(resetAttempt = false) {
@@ -351,7 +507,9 @@ export function FreshApiKeys({
         secretPendingRef.current ||
         detailPendingRef.current ||
         operationPendingRef.current ||
-        regeneratePendingRef.current
+        regeneratePendingRef.current ||
+        adoptOpenRef.current ||
+        adoptBusyRef.current
     );
   }
 
@@ -369,12 +527,61 @@ export function FreshApiKeys({
     }
   }
 
+  // clearAdoptForBlocker synchronously retires the adopt dialog and its summary
+  // when a blocker takes over the page.
+  function clearAdoptForBlocker() {
+    adoptOpenRef.current = false;
+    setAdoptOpen(false);
+    setAdoptError('');
+    setExternalUnmanaged(null);
+    reportPending();
+  }
+
+  // openAdoptModal / closeAdoptModal are the only adopt dialog transitions; they
+  // keep the ref synchronous so hasUnresolvedUi/pending classification never lags
+  // a render behind the open flag.
+  function openAdoptModal() {
+    adoptOpenRef.current = true;
+    setAdoptOpen(true);
+    setAdoptError('');
+    setAdoptNotice('');
+    reportPending();
+  }
+
+  function closeAdoptModal(preserveError = false) {
+    adoptOpenRef.current = false;
+    setAdoptOpen(false);
+    if (!preserveError) setAdoptError('');
+    reportPending();
+  }
+
+  // updateBlocker is the single blocker writer. A non-null blocker clears the
+  // adopt modal and its inline error so a stale confirm dialog never stays
+  // invisibly open while the page shows a blocker banner. The adopt clear runs
+  // outside the setBlocker functional updater: no side effects in a React state
+  // updater.
+  function updateBlocker(
+    next: ExternalBlocker | null | ((prev: ExternalBlocker | null) => ExternalBlocker | null)
+  ) {
+    if (typeof next === 'function') {
+      // Only recoveryKey (dismissRecoveryKey) calls the functional form, and
+      // only to merge the recovery key's blocker. Resolve the current blocker
+      // from ref-free state by calling the updater against the current value.
+      const resolved = next(blocker);
+      if (resolved) clearAdoptForBlocker();
+      setBlocker(resolved);
+      return;
+    }
+    if (next) clearAdoptForBlocker();
+    setBlocker(next);
+  }
+
   function failure(err: unknown) {
     if (err instanceof PublicApiError && err.kind === 'authentication') onUnauthorized();
     else {
       // A typed External code is a state the page names, not a generic outage.
       const typed = err instanceof PublicApiError ? blockerOf(err.code) : null;
-      setBlocker(
+      updateBlocker(
         typed && err instanceof PublicApiError
           ? typed.kind === 'key_rejected'
             ? { ...typed, detail: err.detail }
@@ -382,6 +589,97 @@ export function FreshApiKeys({
           : null
       );
       setError(typed ? '' : t('keysUnavailable'));
+    }
+  }
+
+  // adoptExternalKeys registers every unmanaged External key into this
+  // workspace through the server's one-click adopt endpoint. The submit lock
+  // (activeMutation) prevents a second adopt while the first is in flight, and
+  // ownerEpoch/rebindSeq fence every post-await write so a credential change or
+  // rebind cannot be overwritten by a stale reply.
+  async function adoptExternalKeys() {
+    if (adoptBusyRef.current || activeMutation.current) return;
+    const runToken = ++adoptRunSeq.current;
+    const ownerAtStart = ownerEpoch.current;
+    const rebindAtStart = rebindSeq.current;
+    const isCurrentAdopt = () =>
+      alive.current &&
+      ownerEpoch.current === ownerAtStart &&
+      rebindSeq.current === rebindAtStart &&
+      adoptRunSeq.current === runToken;
+    activeMutation.current = true;
+    adoptOwnsMutationRef.current = true;
+    adoptBusyRef.current = true;
+    setAdoptBusy(true);
+    setAdoptError('');
+    setAdoptNotice('');
+    syncBusy();
+    reportPending();
+    try {
+      const result = await client.post<unknown>('api-keys/adopt-external', {}, auth);
+      if (!isCurrentAdopt()) return;
+      const parsed = validExternalAdoptResult(result);
+      if (!parsed) {
+        setAdoptError(k('adoptError'));
+        return;
+      }
+      adoptOpenRef.current = false;
+      setAdoptOpen(false);
+      updateBlocker(null);
+      if (parsed.adoptedCount > 0) {
+        setAdoptNotice(k('adoptSuccess').replace('{count}', String(parsed.adoptedCount)));
+      } else if (parsed.alreadyManagedCount > 0) {
+        setAdoptNotice(
+          k('adoptAlreadyManaged').replace('{count}', String(parsed.alreadyManagedCount))
+        );
+      } else {
+        setAdoptNotice(k('adoptSuccessNone'));
+      }
+      if (isCurrentAdopt()) {
+        await refresh(true);
+      }
+    } catch (err) {
+      if (!isCurrentAdopt()) return;
+      if (err instanceof PublicApiError && err.kind === 'authentication') {
+        onUnauthorized();
+        return;
+      }
+      const typed = err instanceof PublicApiError ? blockerOf(err.code) : null;
+      if (typed && err instanceof PublicApiError) {
+        adoptOpenRef.current = false;
+        setAdoptOpen(false);
+        updateBlocker(typed.kind === 'key_rejected' ? { ...typed, detail: err.detail } : typed);
+        return;
+      }
+      // Codes that name a reconcilable state rather than an outage: show a
+      // distinct message and refresh the list so the user can retry.
+      const code = err instanceof PublicApiError ? err.code : '';
+      if (code === 'key_operation_conflict') {
+        setAdoptError(k('adoptConflictError'));
+        void refresh(true);
+        return;
+      }
+      if (code === 'key_operation_generation_mismatch') {
+        setAdoptError(k('adoptGenerationMismatchError'));
+        void refresh(true);
+        return;
+      }
+      if (code === 'external_credential_wait_cancelled') {
+        setAdoptError(k('adoptWaitCancelledError'));
+        void refresh(true);
+        return;
+      }
+      setAdoptError(k('adoptError'));
+    } finally {
+      // Only the current adopt run owns the mutation lock; a stale run never
+      // clears a newer owner's or a post-rebind mutation's lock.
+      if (isCurrentAdopt()) {
+        adoptOwnsMutationRef.current = false;
+        adoptBusyRef.current = false;
+        setAdoptBusy(false);
+        finishMutation();
+        reportPending();
+      }
     }
   }
 
@@ -418,6 +716,7 @@ export function FreshApiKeys({
         gatewayPending: boolean;
         revocationAvailable: boolean;
         presenceUnverified?: boolean;
+        externalUnmanaged?: unknown;
       }>('api-keys', auth);
       if (!alive.current || readEpoch.current !== epoch || ownerEpoch.current !== ownerAtStart)
         return;
@@ -440,7 +739,15 @@ export function FreshApiKeys({
       setGatewayPending(result.gatewayPending);
       setRevocationAvailable(result.revocationAvailable);
       setPresenceUnverified(!!result.presenceUnverified);
-      setBlocker(null);
+      const nextUnmanaged =
+        result.externalUnmanaged === undefined
+          ? null
+          : validExternalUnmanagedSummary(result.externalUnmanaged);
+      setExternalUnmanaged(nextUnmanaged);
+      if (!nextUnmanaged || nextUnmanaged.adoptableCount === 0) {
+        closeAdoptModal(true);
+      }
+      updateBlocker(null);
       lastRefreshCompletedAtRef.current = Date.now();
       if (
         result.revocationAvailable &&
@@ -629,6 +936,17 @@ export function FreshApiKeys({
       setKeys(null);
       setUsage(null);
       setPresenceUnverified(false);
+      setExternalUnmanaged(null);
+      // Retire any in-flight adopt and clear its refs BEFORE reportPending so
+      // the parent never stays stuck pending across a credential change.
+      adoptRunSeq.current += 1;
+      adoptOwnsMutationRef.current = false;
+      adoptOpenRef.current = false;
+      adoptBusyRef.current = false;
+      setAdoptOpen(false);
+      setAdoptBusy(false);
+      setAdoptError('');
+      setAdoptNotice('');
       setPending('');
       setRetryAllowed(false);
       setSecret('');
@@ -640,6 +958,7 @@ export function FreshApiKeys({
       setCreatedKeyId('');
       setRecoveryKey(null);
       setCreateName('');
+      resetCreateSecretDraft();
       setCreateOpen(false);
       setSelected('');
       setDetailIntent(null);
@@ -654,18 +973,34 @@ export function FreshApiKeys({
       setRevocationOpen(false);
       setRevocationPreset(null);
       setLatestOperationResult(null);
-      setUsageWindow('24h');
-      usageWindowRef.current = '24h';
       ++usageReqSeq.current;
       latestServerToMsRef.current = 0;
       setUsageReadsInFlight(0);
       clearUsageStartupRetry(true);
       reportPending();
     }
-    setBlocker(null);
+    // A same-credential rebind (reloadToken) also retires the adopt dialog and
+    // its summary so a confirm modal never outlives the target it was opened on.
+    adoptRunSeq.current += 1;
+    adoptOpenRef.current = false;
+    adoptBusyRef.current = false;
+    setAdoptOpen(false);
+    setAdoptBusy(false);
+    setAdoptError('');
+    setAdoptNotice('');
+    setExternalUnmanaged(null);
+    if (adoptOwnsMutationRef.current) {
+      // The retired adopt no longer owns the mutation lock; release it so the
+      // new rebind target is not left locked.
+      adoptOwnsMutationRef.current = false;
+      activeMutation.current = false;
+      syncBusy();
+    }
+    updateBlocker(null);
     setError('');
     setAccessInfo(null);
     void refresh(true);
+    reportPending();
   }, [reloadToken, credential]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -1033,6 +1368,7 @@ export function FreshApiKeys({
       setConfirmed(false);
       setConfirmedEffect(false);
       setCreatedKeyId('');
+      resetCreateSecretDraft();
       setCreateOpen(false);
       if (shouldRefreshUsage) {
         clearUsageStartupRetry(true);
@@ -1050,7 +1386,7 @@ export function FreshApiKeys({
     const code = recoveryKey.code || recoveryKey.key.effectCode;
     const typed = blockerOf(code);
     if (typed) {
-      setBlocker((prev) =>
+      updateBlocker((prev) =>
         typed.kind === 'key_rejected'
           ? recoveryKey.detail
             ? { ...typed, detail: recoveryKey.detail }
@@ -1067,6 +1403,7 @@ export function FreshApiKeys({
     setPersistedCopying(false);
     setRecoveryKey(null);
     setCreateName('');
+    resetCreateSecretDraft();
     setConfirmed(false);
     setConfirmedEffect(false);
     setCreatedKeyId('');
@@ -1111,6 +1448,7 @@ export function FreshApiKeys({
     setCreatedKeyId('');
     closeCreatedSecretState(shouldRefreshUsage);
     setCreateName('');
+    resetCreateSecretDraft();
     setCreateOpen(false);
   }
 
@@ -1173,6 +1511,13 @@ export function FreshApiKeys({
       setError(t('keysNameRejected'));
       return;
     }
+    if (createSecretMode === 'custom') {
+      const secretValidation = validateCustomClientSecret(createCustomSecret);
+      if (!secretValidation.valid) {
+        setError(k(customSecretValidationTextKey(secretValidation.reason)));
+        return;
+      }
+    }
     activeMutation.current = true;
     const rebindAtStart = rebindSeq.current;
     const ownerAtStart = ownerEpoch.current;
@@ -1195,7 +1540,12 @@ export function FreshApiKeys({
         ).join('');
       creationPendingRef.current = true;
       reportPending();
-      const payload = desiredName ? { requestId, name: desiredName } : { requestId };
+      const payload: { requestId: string; name?: string; secret?: string } = desiredName
+        ? { requestId, name: desiredName }
+        : { requestId };
+      if (createSecretMode === 'custom') {
+        payload.secret = createCustomSecret;
+      }
       const result = await client.post<{
         key: Key;
         createdSecret?: string;
@@ -1206,8 +1556,7 @@ export function FreshApiKeys({
         !validKey(result.key) ||
         result.key.requestId !== requestId ||
         (result.createdSecret !== undefined &&
-          (maskedPreviewOf(result.createdSecret) === '' ||
-            result.key.maskedPreview !== maskedPreviewOf(result.createdSecret)))
+          !validSavedSecret(result.key, result.createdSecret))
       )
         throw new Error();
       const ready = applySettledCreateKey(
@@ -1216,6 +1565,7 @@ export function FreshApiKeys({
         result.operation ?? null,
         result.key.effectCode || ''
       );
+      resetCreateSecretDraft();
       if (ready) {
         setCreateName('');
         creationPendingRef.current = false;
@@ -1233,6 +1583,7 @@ export function FreshApiKeys({
       const persisted =
         err instanceof PublicApiError && requestId ? extractErrorKey(err, requestId) : null;
       if (persisted) {
+        resetCreateSecretDraft();
         const errCode =
           (err instanceof PublicApiError ? err.code || '' : '') || persisted.effectCode || '';
         const errDetail = err instanceof PublicApiError ? err.detail || '' : '';
@@ -1250,8 +1601,29 @@ export function FreshApiKeys({
       }
       if (err instanceof PublicApiError && err.status === 400) {
         creationPendingRef.current = false;
+        setPending('');
+        setRetryAllowed(false);
         reportPending();
-        setError(t('keysNameRejected'));
+        setError(
+          err.code &&
+            (err.code === 'client_key_invalid' ||
+              err.code === 'client_key_matches_admin_key' ||
+              err.code === 'client_key_name_invalid')
+            ? k(effectBlockerTextKey(err.code))
+            : t('keysNameRejected')
+        );
+        return;
+      }
+      if (
+        err instanceof PublicApiError &&
+        err.status === 409 &&
+        (err.code === 'client_key_duplicate' || err.code === 'client_key_retired')
+      ) {
+        creationPendingRef.current = false;
+        setPending('');
+        setRetryAllowed(false);
+        reportPending();
+        setError(k(effectBlockerTextKey(err.code)));
         return;
       }
       if (requestId) setPending(requestId);
@@ -1341,7 +1713,7 @@ export function FreshApiKeys({
         });
         if (rebindAtStart === rebindSeq.current && resolvedCode) {
           const typed = blockerOf(resolvedCode);
-          if (typed) setBlocker(typed);
+          if (typed) updateBlocker(typed);
         }
         if (retired) {
           creationPendingRef.current = false;
@@ -1374,8 +1746,9 @@ export function FreshApiKeys({
           setRecoveryKey(null);
           setConfirmed(true);
           setConfirmedEffect(true);
-          if (rebindAtStart === rebindSeq.current) setBlocker(null);
+          if (rebindAtStart === rebindSeq.current) updateBlocker(null);
           setCreateName('');
+          resetCreateSecretDraft();
           creationPendingRef.current = false;
           reportPending();
         } else {
@@ -1481,7 +1854,7 @@ export function FreshApiKeys({
           if (rebindAtStart === rebindSeq.current && !retired) {
             const typed = blockerOf(resolvedCode);
             if (typed) {
-              setBlocker(
+              updateBlocker(
                 typed.kind === 'key_rejected' && resolvedDetail
                   ? { ...typed, detail: resolvedDetail }
                   : typed
@@ -1609,8 +1982,9 @@ export function FreshApiKeys({
         setRecoveryKey(null);
         setConfirmed(true);
         setConfirmedEffect(true);
-        if (rebindAtStart === rebindSeq.current) setBlocker(null);
+        if (rebindAtStart === rebindSeq.current) updateBlocker(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
         reportPending();
       } else {
@@ -1767,8 +2141,9 @@ export function FreshApiKeys({
         setRecoveryKey(null);
         setConfirmed(true);
         setConfirmedEffect(true);
-        if (rebindAtStart === rebindSeq.current) setBlocker(null);
+        if (rebindAtStart === rebindSeq.current) updateBlocker(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
         reportPending();
       } else {
@@ -1797,7 +2172,7 @@ export function FreshApiKeys({
         if (rebindAtStart === rebindSeq.current && !retired) {
           const typed = blockerOf(resolvedCode);
           if (typed) {
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && resolvedDetail
                 ? { ...typed, detail: resolvedDetail }
                 : typed
@@ -1890,6 +2265,7 @@ export function FreshApiKeys({
         setPending('');
         setRecoveryKey(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
       } else {
         setConfirmed(false);
@@ -1901,6 +2277,7 @@ export function FreshApiKeys({
           operation: null,
           statusUnknown: key.runtimeState === 'effect_unknown',
         });
+        resetCreateSecretDraft();
         creationPendingRef.current = true;
       }
       reportPending();
@@ -2081,7 +2458,17 @@ export function FreshApiKeys({
     endItem,
     pageItems: pagedKeys,
   } = useClientPagination(visibleKeys, {
-    initialPageSize: 20,
+    pageSize: storedPageSize,
+    onPageSizeChange: (nextPageSize) => {
+      if (
+        !(FRESH_API_KEYS_PAGE_SIZE_OPTIONS as readonly number[]).includes(nextPageSize) ||
+        nextPageSize === uiStateRef.current.pageSize
+      ) {
+        return;
+      }
+      setStoredPageSize(nextPageSize);
+      persistUiState({ pageSize: nextPageSize });
+    },
     resetDeps: [search, filter, runtimeFilter, sortBy.key, sortBy.direction],
   });
   const locked =
@@ -2116,6 +2503,16 @@ export function FreshApiKeys({
     (recoveryRetired ||
       (!recoveryKey.statusUnknown && recoveryKey.key.runtimeState === 'not_applied') ||
       isExternalOrSourceBlocker(recoveryBlockerCode));
+  const createNameValid = validKeyNameInput(createName.trim());
+  const createSecretValidation =
+    createSecretMode === 'custom'
+      ? validateCustomClientSecret(createCustomSecret)
+      : { valid: true as const };
+  const createSecretValid = createSecretMode === 'random' || createSecretValidation.valid;
+  const createCustomSecretInvalidVisible =
+    createSecretMode === 'custom' &&
+    createCustomSecret.length > 0 &&
+    !createSecretValidation.valid;
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
       <h1 id="client-key-title" className="sr-only">
@@ -2192,6 +2589,7 @@ export function FreshApiKeys({
                   setConfirmedEffect(false);
                   setCreatedKeyId('');
                   setRecoveryKey(null);
+                  resetCreateSecretDraft();
                   setCreateOpen(true);
                 }}
                 disabled={
@@ -2270,18 +2668,29 @@ export function FreshApiKeys({
                     value={sortBy.key}
                     direction={sortBy.direction}
                     onChangeValue={(nextKey) => {
-                      setSortBy((prev) => ({
-                        key: nextKey,
-                        direction:
-                          prev.key === nextKey ? prev.direction : KEY_SORT_DEFAULT_DIRECTIONS[nextKey],
-                      }));
+                      const prev = uiStateRef.current.sortBy;
+                      const nextDirection =
+                        prev.key === nextKey
+                          ? prev.direction
+                          : KEY_SORT_DEFAULT_DIRECTIONS[nextKey];
+                      if (prev.key !== nextKey || prev.direction !== nextDirection) {
+                        const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+                          key: nextKey,
+                          direction: nextDirection,
+                        };
+                        setSortBy(nextSortBy);
+                        persistUiState({ sortBy: nextSortBy });
+                      }
                       setPage(1);
                     }}
                     onToggleDirection={() => {
-                      setSortBy((prev) => ({
+                      const prev = uiStateRef.current.sortBy;
+                      const nextSortBy: FreshApiKeysUiState['sortBy'] = {
                         key: prev.key,
                         direction: prev.direction === 'asc' ? 'desc' : 'asc',
-                      }));
+                      };
+                      setSortBy(nextSortBy);
+                      persistUiState({ sortBy: nextSortBy });
                       setPage(1);
                     }}
                     ariaLabel={`${k('sortLabel')}: ${selectedSortLabel}`}
@@ -2317,7 +2726,7 @@ export function FreshApiKeys({
                         setSearch('');
                         setFilter('saved');
                         setRuntimeFilter('all');
-                        setSortBy({ key: 'created', direction: 'desc' });
+                        resetSortByToDefault();
                         setPage(1);
                       }}
                     >
@@ -2334,7 +2743,7 @@ export function FreshApiKeys({
           state={blocker}
           onRebind={onRebind}
           onReload={() => void refresh(true)}
-          onDismiss={() => setBlocker(null)}
+          onDismiss={() => updateBlocker(null)}
         />
       )}
       {error && !createOpen && !pending && !recoveryKey && (
@@ -2343,6 +2752,106 @@ export function FreshApiKeys({
           <span>{error}</span>
         </p>
       )}
+      {adoptNotice && !adoptOpen && (
+        <p role="status" className="key-notice key-notice-success" data-testid="adopt-success-notice">
+          <FullWebIcon name="check" />
+          <span>{adoptNotice}</span>
+        </p>
+      )}
+      {adoptError && !adoptOpen && (
+        <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-page-error">
+          <FullWebIcon name="alert" />
+          <span>{adoptError}</span>
+        </p>
+      )}
+      {(() => {
+        if (!externalUnmanaged) return null;
+        const adoptable = externalUnmanaged.adoptableCount;
+        const skippedRetired = externalUnmanaged.skippedRetiredCount ?? 0;
+        const skippedAdmin = externalUnmanaged.skippedAdminKeyCount ?? 0;
+        const hasSkipped = skippedRetired > 0 || skippedAdmin > 0;
+        const previews = externalUnmanaged.previews;
+        if (adoptable > 0 && !adoptOpen && keys !== null && keys.length > 0) {
+          const adoptInFlight = adoptBusy || busy;
+          const adoptDisabled = adoptInFlight || !!error || !!blocker || operationPending;
+          const overflow = adoptable - previews.length;
+          return (
+            <section
+              className="key-adopt-banner"
+              data-testid="external-adopt-banner"
+              aria-label={k('adoptBannerTitle')}
+            >
+              <div className="key-adopt-banner-head">
+                <span className="key-adopt-banner-icon" aria-hidden="true">
+                  <FullWebIcon name="key" size={18} />
+                </span>
+                <div className="key-adopt-banner-text">
+                  <strong>{k('adoptBannerTitle')}</strong>
+                  <p>{k('adoptBannerHelp')}</p>
+                  {previews.length > 0 && (
+                    <div className="key-adopt-previews" aria-label={k('adoptBannerTitle')}>
+                      {previews.map((preview, index) => (
+                        <code key={`${preview}-${index}`} className="key-adopt-preview">
+                          {preview}
+                        </code>
+                      ))}
+                      {overflow > 0 && (
+                        <span className="key-adopt-preview-more" data-testid="adopt-previews-more">
+                          {k('adoptMorePreviews').replace('{count}', String(overflow))}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  data-testid="adopt-external-open"
+                  disabled={adoptDisabled}
+                  onClick={openAdoptModal}
+                >
+                  {k('adoptAction').replace('{count}', String(adoptable))}
+                </Button>
+              </div>
+              {hasSkipped && (
+                <p className="key-adopt-banner-skipped" data-testid="external-adopt-skipped">
+                  {skippedRetired > 0
+                    ? k('adoptBannerSkippedRetired').replace('{count}', String(skippedRetired))
+                    : ''}
+                  {skippedRetired > 0 && skippedAdmin > 0 ? ' ' : ''}
+                  {skippedAdmin > 0
+                    ? k('adoptBannerSkippedAdmin').replace('{count}', String(skippedAdmin))
+                    : ''}
+                </p>
+              )}
+            </section>
+          );
+        }
+        if (adoptable === 0 && hasSkipped && !adoptOpen) {
+          return (
+            <p
+              role="status"
+              className="key-notice key-notice-info key-adopt-skipped-notice"
+              data-testid="external-adopt-skipped-only"
+            >
+              <FullWebIcon name="info" />
+              <span>
+                <strong>{k('adoptBannerSkippedTitle')}</strong>{' '}
+                {k('adoptBannerSkippedHelp')}{' '}
+                {skippedRetired > 0
+                  ? k('adoptBannerSkippedRetired').replace('{count}', String(skippedRetired))
+                  : ''}
+                {skippedRetired > 0 && skippedAdmin > 0 ? ' ' : ''}
+                {skippedAdmin > 0
+                  ? k('adoptBannerSkippedAdmin').replace('{count}', String(skippedAdmin))
+                  : ''}
+              </span>
+            </p>
+          );
+        }
+        return null;
+      })()}
       {(() => {
         const showPendingOperationBanner =
           operationPending && !revocationOpen && !regenerateTargetId;
@@ -2476,7 +2985,8 @@ export function FreshApiKeys({
                   busy ||
                   operationPending ||
                   keys === null ||
-                  !validKeyNameInput(createName.trim())
+                  !createNameValid ||
+                  !createSecretValid
                 }
               >
                 {t('keysCreate')}
@@ -2612,7 +3122,102 @@ export function FreshApiKeys({
                 disabled={busy || operationPending || !!pending}
                 onChange={(event) => setCreateName(event.target.value)}
               />
-              <p className="key-field-help">{k('generatedOnServer')}</p>
+            </div>
+            <div className="key-field-group">
+              <span className="key-field-label">{k('createSecretModeLabel')}</span>
+              <SegmentedTabs<'random' | 'custom'>
+                ariaLabel={k('createSecretModeLabel')}
+                idBase="create-key-secret-mode"
+                variant="joined"
+                size="sm"
+                roleMode="group"
+                responsiveFullWidth={false}
+                activeTab={createSecretMode}
+                disabled={busy || operationPending || !!pending}
+                onChange={(nextMode) => {
+                  setCreateSecretMode(nextMode);
+                  setError('');
+                }}
+                items={[
+                  {
+                    id: 'random',
+                    label: k('secretModeRandom'),
+                    testId: 'create-key-mode-random',
+                  },
+                  {
+                    id: 'custom',
+                    label: k('secretModeCustom'),
+                    testId: 'create-key-mode-custom',
+                  },
+                ]}
+              />
+              {createSecretMode === 'random' ? (
+                <p className="key-field-help">{k('generatedOnServer')}</p>
+              ) : (
+                <>
+                  <div
+                    className={`key-custom-secret-wrap${createCustomSecretInvalidVisible ? ' is-invalid' : ''}`}
+                  >
+                    <input
+                      id="create-key-secret"
+                      className="key-custom-secret-input"
+                      data-testid="create-key-secret-input"
+                      type={createCustomSecretVisible ? 'text' : 'password'}
+                      aria-label={k('customSecretLabel')}
+                      aria-describedby="create-key-secret-help"
+                      aria-invalid={createCustomSecretInvalidVisible || undefined}
+                      placeholder={k('customSecretPlaceholder')}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={createCustomSecret}
+                      disabled={busy || operationPending || !!pending}
+                      onChange={(event) => {
+                        setCreateCustomSecret(event.target.value);
+                        setError('');
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="key-custom-secret-toggle"
+                      data-testid="toggle-create-key-secret-visibility"
+                      aria-pressed={createCustomSecretVisible}
+                      aria-label={k(
+                        createCustomSecretVisible ? 'customSecretHide' : 'customSecretShow'
+                      )}
+                      disabled={busy || operationPending || !!pending}
+                      onClick={() => setCreateCustomSecretVisible((prev) => !prev)}
+                    >
+                      <FullWebIcon name={createCustomSecretVisible ? 'eyeOff' : 'eye'} size={14} />
+                      <span>
+                        {k(createCustomSecretVisible ? 'customSecretHide' : 'customSecretShow')}
+                      </span>
+                    </button>
+                  </div>
+                  {createCustomSecret === '' ? (
+                    <p id="create-key-secret-help" className="key-field-help">
+                      {k('customSecretRulesHint')}
+                    </p>
+                  ) : !createSecretValidation.valid ? (
+                    <p
+                      id="create-key-secret-help"
+                      className="key-field-help is-error"
+                      data-testid="create-key-secret-validation"
+                    >
+                      {k(customSecretValidationTextKey(createSecretValidation.reason))}
+                    </p>
+                  ) : (
+                    <p
+                      id="create-key-secret-help"
+                      className="key-field-help is-ok"
+                      data-testid="create-key-secret-validation"
+                    >
+                      {k('customSecretReadyHint')}
+                    </p>
+                  )}
+                </>
+              )}
             </div>
           </form>
         )}
@@ -2803,6 +3408,71 @@ export function FreshApiKeys({
           </div>
         )}
       </Modal>
+      <Modal
+        open={visible && adoptOpen && !!externalUnmanaged && externalUnmanaged.adoptableCount > 0}
+        title={k('adoptConfirmTitle')}
+        className="key-adopt-modal"
+        width={520}
+        closeDisabled={adoptBusy}
+        onClose={() => {
+          if (!adoptBusy) closeAdoptModal();
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              data-testid="adopt-external-cancel"
+              disabled={adoptBusy}
+              onClick={() => closeAdoptModal()}
+            >
+              {k('cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="adopt-external-confirm"
+              disabled={adoptBusy || busy || !!blocker || operationPending}
+              onClick={() => void adoptExternalKeys()}
+            >
+              {adoptBusy
+                ? k('adoptConfirmBusy')
+                : k('adoptConfirmSubmit').replace(
+                    '{count}',
+                    String(externalUnmanaged?.adoptableCount ?? 0)
+                  )}
+            </button>
+          </>
+        }
+      >
+        <div className="key-adopt-modal-body" data-testid="adopt-external-modal">
+          <p>{k('adoptConfirmHelp')}</p>
+          {externalUnmanaged && externalUnmanaged.previews.length > 0 && (
+            <ul className="key-adopt-modal-list" aria-label={k('adoptConfirmTitle')}>
+              {externalUnmanaged.previews.map((preview, index) => (
+                <li key={`${preview}-${index}`}>
+                  <code>{preview}</code>
+                </li>
+              ))}
+              {externalUnmanaged.adoptableCount - externalUnmanaged.previews.length > 0 && (
+                <li className="key-adopt-modal-more" data-testid="adopt-modal-previews-more">
+                  {k('adoptMorePreviews').replace(
+                    '{count}',
+                    String(externalUnmanaged.adoptableCount - externalUnmanaged.previews.length)
+                  )}
+                </li>
+              )}
+            </ul>
+          )}
+          <p className="key-adopt-modal-note">{k('adoptConfirmNote')}</p>
+          {adoptError && (
+            <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-external-error">
+              <FullWebIcon name="alert" />
+              <span>{adoptError}</span>
+            </p>
+          )}
+        </div>
+      </Modal>
       <div
         id="key-workspace-panel-keys"
         role="tabpanel"
@@ -2833,6 +3503,7 @@ export function FreshApiKeys({
                 clearUsageStartupRetry(true);
                 usageWindowRef.current = nextWin;
                 setUsageWindow(nextWin);
+                persistUiState({ usageWindow: nextWin });
                 setUsage(null);
                 void refreshUsageSummarySilently(
                   ownerEpoch.current,
@@ -2955,7 +3626,82 @@ export function FreshApiKeys({
           }
           empty={Boolean(keys && (keys.length === 0 || visibleKeys.length === 0))}
           emptyFallback={
-            keys && keys.length === 0 ? (
+            keys && keys.length === 0 && externalUnmanaged && externalUnmanaged.adoptableCount > 0 ? (
+              <div className="key-empty key-empty-adopt" data-testid="empty-external-adopt">
+                <span className="key-resource-icon">
+                  <FullWebIcon name="key" size={26} />
+                </span>
+                <h3>{k('adoptBannerEmptyTitle')}</h3>
+                <p>{k('adoptBannerHelp')}</p>
+                {externalUnmanaged.previews.length > 0 && (
+                  <div className="key-adopt-previews" aria-label={k('adoptBannerTitle')}>
+                    {externalUnmanaged.previews.map((preview, index) => (
+                      <code key={`${preview}-${index}`} className="key-adopt-preview">
+                        {preview}
+                      </code>
+                    ))}
+                    {externalUnmanaged.adoptableCount - externalUnmanaged.previews.length > 0 && (
+                      <span className="key-adopt-preview-more" data-testid="empty-adopt-previews-more">
+                        {k('adoptMorePreviews').replace(
+                          '{count}',
+                          String(
+                            externalUnmanaged.adoptableCount - externalUnmanaged.previews.length
+                          )
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {((externalUnmanaged.skippedRetiredCount ?? 0) > 0 ||
+                  (externalUnmanaged.skippedAdminKeyCount ?? 0) > 0) && (
+                  <p className="key-adopt-banner-skipped" data-testid="empty-external-adopt-skipped">
+                    {(externalUnmanaged.skippedRetiredCount ?? 0) > 0
+                      ? k('adoptBannerSkippedRetired').replace(
+                          '{count}',
+                          String(externalUnmanaged.skippedRetiredCount)
+                        )
+                      : ''}
+                    {(externalUnmanaged.skippedRetiredCount ?? 0) > 0 &&
+                    (externalUnmanaged.skippedAdminKeyCount ?? 0) > 0
+                      ? ' '
+                      : ''}
+                    {(externalUnmanaged.skippedAdminKeyCount ?? 0) > 0
+                      ? k('adoptBannerSkippedAdmin').replace(
+                          '{count}',
+                          String(externalUnmanaged.skippedAdminKeyCount)
+                        )
+                      : ''}
+                  </p>
+                )}
+                <div className="key-empty-adopt-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    data-testid="empty-adopt-external"
+                    disabled={adoptBusy || busy || !!error || !!blocker || operationPending}
+                    onClick={openAdoptModal}
+                  >
+                    {k('adoptAction').replace('{count}', String(externalUnmanaged.adoptableCount))}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    data-testid="empty-create-key"
+                    disabled={locked || operationPending || !!error || !validKeyNameInput(createName.trim())}
+                    onClick={() => {
+                      setConfirmed(false);
+                      setConfirmedEffect(false);
+                      setCreatedKeyId('');
+                      setRecoveryKey(null);
+                      resetCreateSecretDraft();
+                      setCreateOpen(true);
+                    }}
+                  >
+                    {t('keysCreate')}
+                  </button>
+                </div>
+              </div>
+            ) : keys && keys.length === 0 ? (
               <div className="key-empty">
                 <span className="key-resource-icon">
                   <FullWebIcon name="key" size={26} />
@@ -2972,6 +3718,7 @@ export function FreshApiKeys({
                     setConfirmedEffect(false);
                     setCreatedKeyId('');
                     setRecoveryKey(null);
+                    resetCreateSecretDraft();
                     setCreateOpen(true);
                   }}
                 >
@@ -2996,7 +3743,7 @@ export function FreshApiKeys({
                     setSearch('');
                     setFilter(savedCount > 0 ? 'saved' : 'all');
                     setRuntimeFilter('all');
-                    setSortBy({ key: 'created', direction: 'desc' });
+                    resetSortByToDefault();
                     setPage(1);
                   }}
                 >
@@ -3093,7 +3840,7 @@ export function FreshApiKeys({
           key={selected}
           id={selected}
           initialTab={detailIntent?.tab}
-          initialWindow={detailIntent?.window}
+          initialWindow={detailIntent?.window ?? usageWindow}
           initialAction={detailIntent?.action}
           client={client}
           gatewayPending={gatewayPending}
@@ -3143,7 +3890,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed
@@ -3181,6 +3928,7 @@ export function FreshApiKeys({
           onCreateReplacement={() => {
             closeRevocationModal();
             setConfirmed(false);
+            resetCreateSecretDraft();
             setCreateOpen(true);
           }}
           onRegenerate={(targetId) => openRegenerateFor(targetId)}
@@ -3202,7 +3950,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed
@@ -3252,7 +4000,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed

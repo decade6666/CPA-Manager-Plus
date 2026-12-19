@@ -2,10 +2,13 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,7 +138,7 @@ func TestCodexInspectionWorkersConcurrentTickCreateOneRun(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			once.Do(func() { close(started) })
 			<-r.Context().Done()
 			return
@@ -262,6 +265,139 @@ func TestCodexInspectionWorkerUsesLatestScheduledRunBeyondHistoryPage(t *testing
 	}
 }
 
+func TestCodexInspectionWorkerScheduledXAIUsesUpgradedClientHeaders(t *testing.T) {
+	type capturedCall struct {
+		Method string
+		URL    string
+		Header map[string]string
+	}
+	var mu sync.Mutex
+	var calls []capturedCall
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"files":[{"name":"xai-scheduled.json","auth_index":"xai-worker-1","provider":"xai","auth_kind":"oauth","account":"worker@example.com","user":{"id":"worker-user-1"}}]}`))
+		case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
+			var payload struct {
+				Method string            `json:"method"`
+				URL    string            `json:"url"`
+				Header map[string]string `json:"header"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode api-call payload: %v", err)
+			}
+			mu.Lock()
+			calls = append(calls, capturedCall{
+				Method: payload.Method,
+				URL:    payload.URL,
+				Header: payload.Header,
+			})
+			mu.Unlock()
+			switch {
+			case strings.Contains(payload.URL, "format=credits"):
+				_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"credit_usage_percent":18,"current_period":{"end":"2026-07-22T00:00:00Z"}}}}`))
+			case strings.HasSuffix(payload.URL, "/responses"):
+				_, _ = w.Write([]byte(`{"status_code":200,"body":{"object":"response","status":"completed","error":null,"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}`))
+			case strings.Contains(payload.URL, "/billing"):
+				_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"monthly_limit":10000,"used":2000,"billing_period_end":"2026-08-01T00:00:00Z"}}}`))
+			default:
+				t.Fatalf("unexpected xAI scheduled URL: %s", payload.URL)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	st := newWorkerInspectionStore(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+	cfg := newWorkerManagerConfig(upstream.URL, true)
+	cfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
+	cfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
+	cfg.CodexInspection.XAIInferenceEnabled = true
+	cfg.CodexInspection.XAIInferenceUserAgent = "xai-grok-workspace/0.2.101"
+	if err := st.SaveManagerConfig(context.Background(), cfg); err != nil {
+		t.Fatalf("save manager config: %v", err)
+	}
+
+	service := newWorkerInspectionService(t, st)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = service.StopAndWait(shutdownCtx)
+	})
+
+	NewCodexInspectionWorker(st, service).tick(context.Background())
+
+	var completedRun model.CodexInspectionRun
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := st.ListCodexInspectionRuns(context.Background(), 10)
+		if err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs) == 1 && runs[0].Status == model.CodexInspectionStatusCompleted {
+			completedRun = runs[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if completedRun.ID == 0 || completedRun.Status != model.CodexInspectionStatusCompleted {
+		runs, _ := st.ListCodexInspectionRuns(context.Background(), 10)
+		t.Fatalf("scheduled xAI run did not complete: runs=%#v", runs)
+	}
+	if completedRun.TriggerType != model.CodexInspectionTriggerScheduled {
+		t.Fatalf("triggerType = %q, want %q", completedRun.TriggerType, model.CodexInspectionTriggerScheduled)
+	}
+	if completedRun.Settings.XAIInferenceUserAgent != model.DefaultXAIInferenceUserAgent {
+		t.Fatalf("persisted run settings xaiInferenceUserAgent = %q, want %q", completedRun.Settings.XAIInferenceUserAgent, model.DefaultXAIInferenceUserAgent)
+	}
+
+	detail, err := service.GetRun(context.Background(), completedRun.ID)
+	if err != nil {
+		t.Fatalf("get scheduled run detail: %v", err)
+	}
+	if len(detail.Results) != 1 || detail.Results[0].Provider != "xai" || detail.Results[0].ErrorKind != "inference_healthy" || detail.Results[0].Action != "keep" {
+		t.Fatalf("scheduled xAI results = %#v", detail.Results)
+	}
+
+	mu.Lock()
+	recorded := append([]capturedCall(nil), calls...)
+	mu.Unlock()
+	if len(recorded) != 3 {
+		t.Fatalf("captured xAI api-call count = %d, want 3 (%#v)", len(recorded), recorded)
+	}
+	var sawWeekly, sawMonthly, sawInference bool
+	for _, call := range recorded {
+		if call.Header["x-grok-client-version"] != "1.0.46" {
+			t.Fatalf("call %s x-grok-client-version = %q, want 1.0.46", call.URL, call.Header["x-grok-client-version"])
+		}
+		if call.Header["x-xai-token-auth"] != "xai-grok-cli" {
+			t.Fatalf("call %s x-xai-token-auth = %q, want xai-grok-cli", call.URL, call.Header["x-xai-token-auth"])
+		}
+		switch {
+		case strings.Contains(call.URL, "format=credits"):
+			sawWeekly = true
+			if call.Header["User-Agent"] != model.DefaultXAIGrokUserAgent {
+				t.Fatalf("weekly billing User-Agent = %q, want %q", call.Header["User-Agent"], model.DefaultXAIGrokUserAgent)
+			}
+		case strings.HasSuffix(call.URL, "/responses"):
+			sawInference = true
+			if call.Header["User-Agent"] != "xai-grok-workspace/1.0.46" {
+				t.Fatalf("inference User-Agent = %q, want %q", call.Header["User-Agent"], "xai-grok-workspace/1.0.46")
+			}
+		case strings.Contains(call.URL, "/billing"):
+			sawMonthly = true
+			if call.Header["User-Agent"] != model.DefaultXAIGrokUserAgent {
+				t.Fatalf("monthly billing User-Agent = %q, want %q", call.Header["User-Agent"], model.DefaultXAIGrokUserAgent)
+			}
+		}
+	}
+	if !sawWeekly || !sawMonthly || !sawInference {
+		t.Fatalf("missing expected xAI calls: weekly=%v monthly=%v inference=%v", sawWeekly, sawMonthly, sawInference)
+	}
+}
+
 func newWorkerInspectionStore(t *testing.T, path string) *store.Store {
 	t.Helper()
 	st, err := store.Open(path)
@@ -319,7 +455,7 @@ func newWorkerManagerConfig(upstreamURL string, enabled bool) store.ManagerConfi
 func newWorkerInspectionServer(t *testing.T, block bool) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			if block {
 				<-r.Context().Done()
 				return
@@ -331,4 +467,87 @@ func newWorkerInspectionServer(t *testing.T, block bool) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestCodexInspectionWorkerInitialDelay(t *testing.T) {
+	t.Run("SetInitialDelay clamps negative values", func(t *testing.T) {
+		w := NewCodexInspectionWorker(nil, nil)
+		w.SetInitialDelay(-5 * time.Second)
+		if w.initialDelay != 0 {
+			t.Fatalf("initialDelay = %v, want 0", w.initialDelay)
+		}
+		var nilWorker *CodexInspectionWorker
+		nilWorker.SetInitialDelay(time.Second)
+	})
+
+	t.Run("cancels cleanly before initialDelay expires without ticking", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = w.Write([]byte(`{"files":[]}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		st := newWorkerInspectionStore(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err := st.SaveManagerConfig(context.Background(), newWorkerManagerConfig(srv.URL, true)); err != nil {
+			t.Fatalf("save manager config: %v", err)
+		}
+		w := NewCodexInspectionWorker(st, newWorkerInspectionService(t, st))
+		w.SetInitialDelay(time.Hour)
+		w.Start(context.Background())
+
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelStop()
+		if err := w.StopAndWait(stopCtx); err != nil {
+			t.Fatalf("StopAndWait: %v", err)
+		}
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("upstream auth-files requests during canceled initialDelay = %d, want 0", got)
+		}
+	})
+
+	t.Run("runs first tick after initialDelay elapses", func(t *testing.T) {
+		hitCh := make(chan time.Time, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v0/management/auth-files" {
+				select {
+				case hitCh <- time.Now():
+				default:
+				}
+				_, _ = w.Write([]byte(`{"files":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		st := newWorkerInspectionStore(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err := st.SaveManagerConfig(context.Background(), newWorkerManagerConfig(srv.URL, true)); err != nil {
+			t.Fatalf("save manager config: %v", err)
+		}
+		w := NewCodexInspectionWorker(st, newWorkerInspectionService(t, st))
+		w.SetInitialDelay(120 * time.Millisecond)
+		start := time.Now()
+		w.Start(context.Background())
+		t.Cleanup(func() {
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelStop()
+			_ = w.StopAndWait(stopCtx)
+		})
+
+		select {
+		case hit := <-hitCh:
+			t.Fatalf("codex inspection ran too early after %v (want >= 120ms)", hit.Sub(start))
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		select {
+		case hit := <-hitCh:
+			if elapsed := hit.Sub(start); elapsed < 80*time.Millisecond {
+				t.Fatalf("codex inspection ran after %v, want staggered initialDelay", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for codex inspection tick after initialDelay")
+		}
+	})
 }

@@ -30,7 +30,7 @@ const DIGEST = 'sha256:' + 'a'.repeat(64);
 function validStatus(overrides: Record<string, unknown> = {}) {
   return {
     schemaVersion: 1,
-    pinned: { version: '8.0.55', artifactId: DIGEST },
+    pinned: { version: '8.1.29', artifactId: DIGEST },
     active: null,
     required: true,
     operation: null,
@@ -120,7 +120,7 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
     expect(isArtifactPinnedMismatch(mismatched)).toBe(true);
     expect(isArtifactReady(mismatched)).toBe(false);
     expect(isArtifactPinnedMismatch(active)).toBe(false);
-    expect(formatArtifactPinnedMismatch('8.0.55', 'en').code).toBe('pinned_mismatch');
+    expect(formatArtifactPinnedMismatch('8.1.29', 'en').code).toBe('pinned_mismatch');
   });
 
   it('validates operation and probe wire contracts strictly', () => {
@@ -167,7 +167,7 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
 
   it('maps every artifact error code to its message key and remedy across all four locales', () => {
     const codes = Object.keys(ARTIFACT_ERROR_CODES) as ArtifactErrorCode[];
-    expect(codes).toHaveLength(39);
+    expect(codes).toHaveLength(42);
 
     // Table-driven check of every server code reachable on the Fresh and Upgrade artifact routes.
     const serverArtifactCodes: Array<[ArtifactErrorCode, string]> = [
@@ -207,13 +207,16 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       ['source_ownership_unavailable', 'remedy_source_ownership_unavailable'],
       ['upgrade_source_lock_unavailable', 'remedy_source_ownership_unavailable'],
       ['upgrade_store_locked', 'remedy_upgrade_store_locked'],
+      ['upgrade_store_permission_denied', 'remedy_upgrade_store_permission_denied'],
+      ['upgrade_store_lock_invalid', 'remedy_upgrade_store_lock_invalid'],
+      ['upgrade_store_lock_failed', 'remedy_upgrade_store_lock_failed'],
       ['upgrade_store_unavailable', 'remedy_upgrade_store_unavailable'],
       ['upgrade_store_schema_outdated', 'remedy_upgrade_store_schema_outdated'],
       ['upgrade_request_invalid', 'remedy_invalid_request'],
     ];
     for (const [serverCode, expectedRemedyKey] of serverArtifactCodes) {
       expect(ARTIFACT_ERROR_MAP[serverCode].remedyKey).toBe(expectedRemedyKey);
-      const mapped = mapArtifactErrorCode(serverCode, '8.0.55', 'en');
+      const mapped = mapArtifactErrorCode(serverCode, '8.1.29', 'en');
       expect(mapped.code).toBe(serverCode);
       expect(mapped.code).not.toBe('unknown');
       expect(mapped.remedyKey).toBe(expectedRemedyKey);
@@ -221,19 +224,19 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
 
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru']) {
       for (const code of codes) {
-        const mapped = mapArtifactErrorCode(code, '8.0.55', locale);
+        const mapped = mapArtifactErrorCode(code, '8.1.29', locale);
         expect(mapped.code).toBe(code);
         expect(mapped.message.length).toBeGreaterThan(0);
         expect(mapped.remedy.length).toBeGreaterThan(0);
       }
-      const archiveError = mapArtifactErrorCode('artifact_mismatch', '8.0.55', locale);
-      expect(archiveError.remedy).toContain('CLIProxyAPI_8.0.55_linux_<arch>.tar.gz');
+      const archiveError = mapArtifactErrorCode('artifact_mismatch', '8.1.29', locale);
+      expect(archiveError.remedy).toContain('CLIProxyAPI_8.1.29_linux_<arch>.tar.gz');
     }
 
     for (const locale of ['en', 'ru']) {
       expect(artifactText('title', undefined, locale)).not.toMatch(/[\u4e00-\u9fff]/);
       for (const code of codes) {
-        const mapped = mapArtifactErrorCode(code, '8.0.55', locale);
+        const mapped = mapArtifactErrorCode(code, '8.1.29', locale);
         expect(mapped.text).not.toMatch(/[\u4e00-\u9fff]/);
       }
     }
@@ -253,7 +256,10 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
         | 'error_upgrade_store_schema_outdated'
         | 'error_source_ownership_unavailable'
         | 'error_upgrade_store_unavailable'
-        | 'error_upgrade_worker_peer_refused';
+        | 'error_upgrade_worker_peer_refused'
+        | 'error_upgrade_store_permission_denied'
+        | 'error_upgrade_store_lock_invalid'
+        | 'error_upgrade_store_lock_failed';
       remedyKey:
         | 'remedy_upgrade_artifact_unavailable'
         | 'remedy_upgrade_execution_busy'
@@ -263,7 +269,10 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
         | 'remedy_upgrade_store_schema_outdated'
         | 'remedy_source_ownership_unavailable'
         | 'remedy_upgrade_store_unavailable'
-        | 'remedy_upgrade_worker_peer_refused';
+        | 'remedy_upgrade_worker_peer_refused'
+        | 'remedy_upgrade_store_permission_denied'
+        | 'remedy_upgrade_store_lock_invalid'
+        | 'remedy_upgrade_store_lock_failed';
       nonTransient: boolean;
     }> = [
       {
@@ -356,6 +365,39 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       },
       {
         envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_permission_denied',
+        },
+        expectedCode: 'upgrade_store_permission_denied',
+        messageKey: 'error_upgrade_store_permission_denied',
+        remedyKey: 'remedy_upgrade_store_permission_denied',
+        nonTransient: true,
+      },
+      {
+        envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_lock_invalid',
+        },
+        expectedCode: 'upgrade_store_lock_invalid',
+        messageKey: 'error_upgrade_store_lock_invalid',
+        remedyKey: 'remedy_upgrade_store_lock_invalid',
+        nonTransient: true,
+      },
+      {
+        envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_lock_failed',
+        },
+        expectedCode: 'upgrade_store_lock_failed',
+        messageKey: 'error_upgrade_store_lock_failed',
+        remedyKey: 'remedy_upgrade_store_lock_failed',
+        nonTransient: true,
+      },
+      {
+        envelope: {
           kind: 'authentication',
           status: 403,
           code: 'upgrade_worker_peer_refused',
@@ -370,12 +412,12 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       expect(extractArtifactErrorCode(item.envelope)).toBe(item.expectedCode);
       expect(isNonTransientArtifactReadError(item.envelope)).toBe(item.nonTransient);
       for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru']) {
-        const formatted = formatArtifactError(item.envelope, '8.0.55', locale);
+        const formatted = formatArtifactError(item.envelope, '8.1.29', locale);
         expect(formatted.code).toBe(item.expectedCode);
         expect(formatted.messageKey).toBe(item.messageKey);
         expect(formatted.remedyKey).toBe(item.remedyKey);
-        expect(formatted.message).toBe(artifactText(item.messageKey, { version: '8.0.55' }, locale));
-        expect(formatted.remedy).toBe(artifactText(item.remedyKey, { version: '8.0.55' }, locale));
+        expect(formatted.message).toBe(artifactText(item.messageKey, { version: '8.1.29' }, locale));
+        expect(formatted.remedy).toBe(artifactText(item.remedyKey, { version: '8.1.29' }, locale));
       }
     }
 
@@ -423,7 +465,7 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
     for (const tc of nestedCases) {
       expect(extractArtifactErrorCode(tc.input)).toBe(tc.expectedCode);
       expect(isNonTransientArtifactReadError(tc.input)).toBe(tc.nonTransient);
-      const formatted = formatArtifactError(tc.input, '8.0.55', 'en');
+      const formatted = formatArtifactError(tc.input, '8.1.29', 'en');
       expect(formatted.code).toBe(tc.expectedCode);
       expect(formatted.code).not.toBe('unknown');
     }
@@ -440,8 +482,8 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
     expect(isNonTransientArtifactReadError(lockEnvelope)).toBe(false);
 
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru']) {
-      const formatted = formatArtifactError(lockEnvelope, '8.0.55', locale);
-      const ownership = formatArtifactError(ownershipEnvelope, '8.0.55', locale);
+      const formatted = formatArtifactError(lockEnvelope, '8.1.29', locale);
+      const ownership = formatArtifactError(ownershipEnvelope, '8.1.29', locale);
       expect(formatted.code).toBe('upgrade_source_lock_unavailable');
       expect(formatted.code).not.toBe('upgrade_artifact_unavailable');
       expect(formatted.code).not.toBe('unknown');
@@ -449,6 +491,30 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       expect(formatted.remedyKey).toBe('remedy_source_ownership_unavailable');
       expect(formatted.message).toBe(ownership.message);
       expect(formatted.remedy).toBe(ownership.remedy);
+    }
+  });
+
+  it('keeps store permission, lock validation, and filesystem lock failures distinct from active-lock waiting in all four locales', () => {
+    const nonContentionCodes: ArtifactErrorCode[] = [
+      'upgrade_store_permission_denied',
+      'upgrade_store_lock_invalid',
+      'upgrade_store_lock_failed',
+    ];
+    expect(isNonTransientArtifactReadError({ kind: 'http', status: 503, code: 'upgrade_store_locked' })).toBe(
+      false
+    );
+    for (const code of nonContentionCodes) {
+      expect(isArtifactErrorCode(code)).toBe(true);
+      expect(isNonTransientArtifactReadError({ kind: 'http', status: 503, code })).toBe(true);
+    }
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru']) {
+      const locked = mapArtifactErrorCode('upgrade_store_locked', '8.1.29', locale);
+      for (const code of nonContentionCodes) {
+        const mapped = mapArtifactErrorCode(code, '8.1.29', locale);
+        expect(mapped.message).not.toBe(locked.message);
+        expect(mapped.remedy).not.toBe(locked.remedy);
+        expect(mapped.remedy).not.toContain(locked.remedy);
+      }
     }
   });
 

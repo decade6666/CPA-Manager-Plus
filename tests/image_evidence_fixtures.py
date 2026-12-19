@@ -25,11 +25,13 @@ SOURCE = {"schemaVersion": 1, "status": "SOURCE_MANIFESTS_VERIFIED",
                         for component in evidence.MODULES},
           "webDependencies": {"example-web": "1.0.0"}}
 SOURCE["inputs"].update({name: evidence.digest(b"fixture " + name.encode())
-                         for name in ("apps/web/package.json", "package-lock.json")})
+                         for name in ("apps/web/package.json", "package-lock.json",
+                                      "bin/release/third-party-license-sources/manifest.json")})
+SOURCE["webBundledSources"] = [{"name": "example-bundled", "version": "abc12345"}]
 SOURCE_BYTES = evidence.encoded(SOURCE)
 
 
-def make_evidence(role, files, source_bytes=SOURCE_BYTES, cpa_official=True, cpa_bundled=True):
+def make_evidence(role, files, source_bytes=SOURCE_BYTES, cpa_official=True, cpa_bundled=True, platform="linux/amd64"):
     """Use the real generator on synthetic originals and caller-supplied binaries."""
     lay = evidence.LAYOUTS[evidence.ROLE_TARGET[role]]
     target = evidence.ROLE_TARGET[role]
@@ -49,8 +51,16 @@ def make_evidence(role, files, source_bytes=SOURCE_BYTES, cpa_official=True, cpa
             inputs = {"go.mod": SOURCE["inputs"][evidence.MODULES[component] + "/go.mod"]}
         elif component == "web":
             ecosystem = "npm"
-            dependencies = [{"name": "example-web", "version": "1.0.0", "notices": notices}]
-            inputs = {name: SOURCE["inputs"][name] for name in ("apps/web/package.json", "package-lock.json")}
+            bundled = b"original fixture bundled Web notice\n"
+            dependencies = [
+                {"name": "example-web", "version": "1.0.0", "notices": notices},
+                {"name": "example-bundled", "version": "abc12345", "sourceKind": "bundled-source",
+                 "notices": [{"path": "fixture/BUNDLED-LICENSE", "sha256": evidence.digest(bundled)}]},
+            ]
+            files[evidence.notice_path(component, "fixture/BUNDLED-LICENSE", target)] = bundled
+            inputs = {name: SOURCE["inputs"][name] for name in (
+                "apps/web/package.json", "package-lock.json",
+                "bin/release/third-party-license-sources/manifest.json")}
         elif component == "glibc-runtime":
             ecosystem = "debian"
             dependencies = [{"name": "libc6", "version": "2.36-r1", "notices": notices}]
@@ -77,7 +87,7 @@ def make_evidence(role, files, source_bytes=SOURCE_BYTES, cpa_official=True, cpa
             destination.write_bytes(data)
         source = root / "source.json"
         source.write_bytes(source_bytes)
-        evidence.build(root, role, VERSION, SHA, "linux/amd64", source,
+        evidence.build(root, role, VERSION, SHA, platform, source,
                        cpa_official=cpa_official, cpa_bundled=cpa_bundled)
         prefix = "/" if target == "image" else ""
         return {prefix + path.relative_to(root).as_posix(): path.read_bytes()

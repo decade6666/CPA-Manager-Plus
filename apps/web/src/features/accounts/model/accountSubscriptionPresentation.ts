@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
-import type { CodexQuotaState } from '@/types';
+import type { CodexQuotaState, GenericQuotaState } from '@/types';
+import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { normalizeStringValue, parseIdTokenPayload } from '@/utils/quota/parsers';
 import { parseTimestampMs } from '@/utils/timestamp';
 import { getPlanPresentation, resolveAuthFilePlanType, type PlanPresentation } from '@/utils/plans';
@@ -15,6 +16,20 @@ export interface AccountSubscriptionPresentation {
   subscriptionUntilLabelKey: string;
   remainingDays: number | null;
 }
+
+/**
+ * Codex quota for list-card subscription presentation.
+ * Same input `buildAccountRows` uses for `subscriptionUntilMs` when AccountsPage
+ * passes `accountQuotaOverrides`: display/override quota only, including `undefined`
+ * when the override map omits the key. Never the live store quota.
+ */
+export const resolveAccountListSubscriptionQuota = (input: {
+  provider: string;
+  displayCodexQuota?: CodexQuotaState | null;
+}): CodexQuotaState | null | undefined => {
+  if (input.provider !== 'codex') return undefined;
+  return input.displayCodexQuota;
+};
 
 export const parseValidSubscriptionUntilMs = (value: unknown): number | null => {
   const numeric =
@@ -39,7 +54,7 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
     : null;
 
 export const resolveCodexSubscriptionUntilMs = (
-  row: AccountRow,
+  row: Pick<AccountRow, 'provider' | 'raw'>,
   codexQuota?: CodexQuotaState | null
 ): {
   liveSubscriptionUntilMs: number | null;
@@ -82,14 +97,20 @@ export const resolveCodexSubscriptionUntilMs = (
 };
 
 export const buildAccountSubscriptionPresentation = (input: {
-  row: AccountRow;
+  row: Pick<AccountRow, 'provider' | 'planType' | 'raw'>;
   codexQuota?: CodexQuotaState | null;
+  genericQuota?: GenericQuotaState | null;
+  snapshotPlanType?: string | null;
   t?: TFunction;
   nowMs?: number;
 }): AccountSubscriptionPresentation => {
-  const { row, codexQuota, t, nowMs = Date.now() } = input;
+  const { row, codexQuota, genericQuota, snapshotPlanType, t, nowMs = Date.now() } = input;
   const effectivePlanType = normalizeStringValue(
-    codexQuota?.planType ?? row.planType ?? resolveAuthFilePlanType(row.raw)
+    codexQuota?.planType ??
+      resolveGenericQuotaPlanType(genericQuota?.subscription) ??
+      row.planType ??
+      snapshotPlanType ??
+      resolveAuthFilePlanType(row.raw)
   );
   const planPresentation = getPlanPresentation({
     provider: row.provider,

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -59,6 +60,9 @@ func TestEmbeddedPanelIsServedNoStoreWithoutValidators(t *testing.T) {
 	// response carried, so it must not be reused from any cache.
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("cache control = %q, want no-store", got)
+	}
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("referrer policy = %q, want same-origin", got)
 	}
 	// No validator may exist, because a 304 would pair a fresh nonce header with
 	// the stored body's old nonce.
@@ -180,6 +184,9 @@ func TestPanelPathStillServesExternalFile(t *testing.T) {
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("external panel cache control = %q, want no-store", got)
 	}
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("external panel referrer policy = %q, want same-origin", got)
+	}
 	if got := rr.Header().Get("Last-Modified"); got != "" {
 		t.Fatalf("external panel last modified = %q, want none", got)
 	}
@@ -203,5 +210,55 @@ func TestPanelPathFallsBackToEmbeddedWhenMissing(t *testing.T) {
 	}
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("fallback cache control = %q, want no-store", got)
+	}
+}
+
+func TestPanelEdgeAuthSameOriginCookiesMetaOptInPreservesCSPNonce(t *testing.T) {
+	const panelWithHead = `<html><head><title>Panel</title></head><body><script>a()</script></body></html>`
+	defaultSvc := New("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}})
+	defaultRR := serve(t, defaultSvc, http.MethodGet, "/management.html", nil)
+	if defaultRR.Code != http.StatusOK {
+		t.Fatalf("default status = %d, want 200", defaultRR.Code)
+	}
+	if strings.Contains(defaultRR.Body.String(), "cpamp-edge-auth-same-origin-cookies") {
+		t.Fatalf("default panel unexpectedly contained edge-auth meta: %s", defaultRR.Body.String())
+	}
+	assertNonceMatchesBody(t, defaultRR)
+
+	optInSvc := NewWithEdgeAuth("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}}, true)
+	optInRR := serve(t, optInSvc, http.MethodGet, "/management.html", nil)
+	if optInRR.Code != http.StatusOK {
+		t.Fatalf("opt-in status = %d, want 200", optInRR.Code)
+	}
+	if !strings.Contains(optInRR.Body.String(), `<meta name="cpamp-edge-auth-same-origin-cookies" content="true"></head>`) {
+		t.Fatalf("opt-in panel missing edge-auth meta in head: %s", optInRR.Body.String())
+	}
+	assertNonceMatchesBody(t, optInRR)
+}
+
+func TestPanelHTMLDocumentCarriesSameOriginReferrerPolicyOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
+		}
+		if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
+	}
+}
+
+func TestPanelHTMLDocumentCarriesSingleNoIndexRobotsTagOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	want := []string{noIndexRobotsTag}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
+		}
+		if got := rr.Header().Values("X-Robots-Tag"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s X-Robots-Tag = %v, want %v", method, got, want)
+		}
 	}
 }

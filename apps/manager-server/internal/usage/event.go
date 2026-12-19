@@ -326,7 +326,7 @@ func NormalizeCacheAccountingWithRawJSON(
 		cacheReadTokens,
 		cacheCreationTokens,
 	)
-	if _, known := classifyCacheInputMode(context); known {
+	if _, strong := classifyStrongCacheInputMode(context); strong {
 		return accounting
 	}
 	if breakdown, ok := canonicalTokenBreakdownFromJSON(raw); ok {
@@ -347,8 +347,10 @@ func NormalizeCacheAccountingWithRawJSON(
 	// Sanitized JSONL exports omit canonical raw evidence. Keep their marked
 	// derived result across migration without reclassifying it as raw explicit
 	// mode or trusting arbitrary persisted cache_input_mode columns.
-	if mode := RawCacheAccountingHintsFromJSON(raw).ImportedDerivedMode; mode != "" {
-		return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+	if _, known := classifyCacheInputMode(context); !known {
+		if mode := RawCacheAccountingHintsFromJSON(raw).ImportedDerivedMode; mode != "" {
+			return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+		}
 	}
 	return accounting
 }
@@ -541,12 +543,19 @@ func InferCacheInputMode(context CacheInputContext, cacheReadTokens, cacheCreati
 	return CacheInputModeIncluded
 }
 
-func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+func classifyStrongCacheInputMode(context CacheInputContext) (string, bool) {
 	mode := normalizeCacheInputMode(context.ExplicitMode)
 	if mode == CacheInputModeIncluded || mode == CacheInputModeSeparate || mode == CacheInputModeReadIncludedCreationSeparate {
 		return mode, true
 	}
 	if classified, ok := classifyExecutorCacheInputMode(context.ExecutorType); ok {
+		return classified, true
+	}
+	return "", false
+}
+
+func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+	if classified, ok := classifyStrongCacheInputMode(context); ok {
 		return classified, true
 	}
 	for _, provider := range []string{context.Provider, context.ProviderSnapshot} {
@@ -631,6 +640,36 @@ func classifyModelCacheInputMode(model string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func reasoningTokensSeparateFromOutput(context CacheInputContext) bool {
+	for _, model := range []string{context.ResolvedModel, context.RequestedModel, context.DisplayModel} {
+		m := strings.ToLower(strings.TrimSpace(model))
+		if m == "" {
+			continue
+		}
+		if strings.Contains(m, "gemini") {
+			return true
+		}
+		if strings.Contains(m, "claude") || strings.Contains(m, "anthropic") ||
+			strings.Contains(m, "gpt-") || strings.Contains(m, "openai") ||
+			strings.Contains(m, "o1") || strings.Contains(m, "o3") || strings.Contains(m, "o4") ||
+			strings.Contains(m, "codex") {
+			return false
+		}
+	}
+	for _, field := range []string{context.ExecutorType, context.Provider, context.ProviderSnapshot, context.AuthType} {
+		v := strings.ToLower(strings.TrimSpace(field))
+		if v == "" {
+			continue
+		}
+		for _, marker := range []string{"gemini", "aistudio", "ai_studio", "ai-studio"} {
+			if strings.Contains(v, marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func RawCacheAccountingHintsFromJSON(raw string) RawCacheAccountingHints {
@@ -860,8 +899,15 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	clientIP := readString(record, "client_ip", "clientIp")
 	xForwardedFor := readString(record, "x_forwarded_for", "xForwardedFor")
 	userAgent := readString(record, "user_agent", "userAgent")
-	requestServiceTier := readString(record, "request_service_tier", "requestServiceTier", "service_tier", "serviceTier")
-	responseServiceTier := readString(record, "response_service_tier", "responseServiceTier")
+	// CPA v8.0.39+ reports effective_service_tier: the tier actually sent
+	// upstream after protocol translation and payload rules. service_tier keeps
+	// the client's original value, which stays "auto" when a payload override
+	// injects priority, so the effective tier wins whenever CPA provides it.
+	requestServiceTier := firstTrimmedString(record, "effective_service_tier", "effectiveServiceTier")
+	if requestServiceTier == "" {
+		requestServiceTier = firstTrimmedString(record, "request_service_tier", "requestServiceTier", "service_tier", "serviceTier")
+	}
+	responseServiceTier := firstTrimmedString(record, "response_service_tier", "responseServiceTier")
 	authProviderSnapshot := readString(record, "auth_provider_snapshot", "authProviderSnapshot")
 	usageContext := CacheInputContext{
 		ExplicitMode:     cacheInputModeFromRecord(record),
@@ -887,7 +933,10 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		cacheCreationTokens,
 	)
 	if totalTokens <= 0 {
-		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0) + maxInt64(reasoningTokens, 0)
+		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0)
+		if reasoningTokensSeparateFromOutput(usageContext) {
+			totalTokens += maxInt64(reasoningTokens, 0)
+		}
 	}
 
 	event := Event{
@@ -1253,6 +1302,23 @@ func readString(record map[string]any, keys ...string) string {
 	default:
 		return strings.TrimSpace(fmt.Sprint(value))
 	}
+}
+
+func firstTrimmedString(record map[string]any, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := record[key]
+		if !ok {
+			continue
+		}
+		value, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // NormalizeRequestMetadata applies the storage limits and character policy for

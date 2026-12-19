@@ -22,13 +22,20 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
   --public-origin ORIGIN canonical http(s)://host[:port] behind a TLS/reverse proxy
   --state-dir PATH       isolated private state directory outside source/CPA mounts
   --target-data-dir PATH opt-in single empty host directory for /data (no /runtime volume)
+  --scratch-dir PATH     optional host directory mounted at /upgrade/scratch for temp staging
   --handoff-compose      hand off a completed --target-data-dir upgrade to docker-compose.bind.yml
   --compose-file PATH    Compose file for --handoff-compose (default: docker-compose.bind.yml)
   --compose-project NAME Compose project name for --handoff-compose
   --handoff-env-file PATH Compose env output path for --handoff-compose
   --rollback             explicit, identity-checked restart of original objects
   --confirm-v2-removed   allow rollback after verified removal of the handed-off v2 service
-  --confirm              accept the printed stop/backup/deployment plan
+  --plan-only            preview a new operation using Docker metadata; do not stop,
+                         pull, create, write state, or qualify source data
+  --confirm              accept the printed Manager stop/backup/deployment plan
+  --authorize-cpa-stop-import
+                         explicitly authorize stopping the exclusively owned CPA
+                         and importing its config/auths (required for managed mode
+                         with --confirm; rejected for external/--plan-only)
 
 An explicit v2 image is mandatory on first use; mutable latest/slim/full tags
 are not accepted. Release tags/digests are pulled before services stop, then
@@ -631,6 +638,52 @@ validate_host_bind_dir_syntax() {
   [[ "$p" != *//* ]] && [[ "$p" != */. ]] && [[ "$p" != */.. ]] &&
     [[ "$p" != */./* ]] && [[ "$p" != */../* ]] || fail "$label must be a clean path without dot segments"
 }
+validate_scratch_dir_path() {
+  local raw="$1" cur='/' rest seg next canon_tail
+  validate_host_bind_dir_syntax --scratch-dir "$raw"
+  [ "$raw" = / ] || raw="${raw%/}"
+  [ ! -L "$raw" ] || fail "--scratch-dir must not be a symlink: $raw"
+  if [ -e "$raw" ] && [ ! -d "$raw" ]; then
+    fail "--scratch-dir must be a directory: $raw"
+  fi
+  rest="${raw#/}/"
+  while [ -n "$rest" ]; do
+    seg="${rest%%/*}"; rest="${rest#*/}"
+    [ -n "$seg" ] || continue
+    next="${cur%/}/$seg"
+    if [ -L "$next" ]; then
+      if [ "$next" = /tmp ] || [ "$next" = /var ]; then
+        cur="$next"
+        continue
+      fi
+      fail "--scratch-dir must not traverse a symlink: $next"
+    fi
+    if [ -e "$next" ]; then
+      [ -d "$next" ] || fail "--scratch-dir ancestor is not a directory: $next"
+    else
+      break
+    fi
+    cur="$next"
+  done
+  canon_tail="$(canonical_path "$raw")" || exit 1
+  [ "$canon_tail" != / ] || fail '--scratch-dir cannot resolve to /'
+  [ ! -L "$canon_tail" ] || fail "--scratch-dir must not be a symlink: $canon_tail"
+  if [ -e "$canon_tail" ] && [ ! -d "$canon_tail" ]; then
+    fail "--scratch-dir must be a directory: $canon_tail"
+  fi
+  mount_value --scratch-dir "$canon_tail"
+  scratch_dir="$canon_tail"
+}
+ensure_scratch_dir_ready() {
+  [ -n "$scratch_dir" ] || return 0
+  validate_scratch_dir_path "$scratch_dir"
+  if [ ! -e "$scratch_dir" ]; then
+    (umask 077 && mkdir -p "$scratch_dir") || fail "Cannot create --scratch-dir: $scratch_dir"
+  fi
+  [ ! -L "$scratch_dir" ] && [ -d "$scratch_dir" ] || fail "--scratch-dir must be an unlinked directory: $scratch_dir"
+  scratch_dir="$(canonical_path "$scratch_dir")" || exit 1
+  check_state_dir_isolation
+}
 validate_target_data_dir_ready() {
   local dir="$1" require_empty="${2:-0}" entries='' first_entry=''
   [ -e "$dir" ] || fail "Target data directory does not exist: $dir"
@@ -765,17 +818,36 @@ confirm() {
   printf '%s ' "$1"; IFS= read -r reply
   [ "$reply" = "$2" ] || fail 'Not confirmed; no source service was stopped'
 }
+confirm_cpa_stop_import() {
+  local reply
+  [ "$mode" = managed ] || return 0
+  [ "$cpa_stop_import_authorized" = 1 ] && return 0
+  if [ "$authorize_cpa_stop_import" = 1 ]; then
+    cpa_stop_import_authorized=1
+    return 0
+  fi
+  if [ "$confirmed" = 1 ]; then
+    fail 'Managed mode requires explicit CPA stop/import authorization: pass --authorize-cpa-stop-import only if this CPA is exclusively owned and may be stopped and imported, or pass --mode external to keep it running'
+  fi
+  [ -t 0 ] || fail 'Managed mode requires explicit CPA stop/import authorization; review the plan and pass --authorize-cpa-stop-import or --mode external'
+  printf '%s ' "Type STOP-CPA-IMPORT to confirm CPA $cpa_id is exclusively owned, stop it, and import its config/auths:"
+  IFS= read -r reply
+  [ "$reply" = STOP-CPA-IMPORT ] || fail 'CPA stop/import not authorized; no source service was stopped (pass --mode external to keep the CPA running)'
+  cpa_stop_import_authorized=1
+}
 
 image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_version=''
 mode=''; extra_network=''; public_host=''; public_origin=''; env_public_origin="${CPAMP_PUBLIC_ORIGIN:-}"
-inherited_env_names=''; target_data_dir=''
+inherited_env_names=''; target_data_dir=''; scratch_dir=''
 handoff_compose=0; compose_file=''; compose_project=''; handoff_env_file=''
-state_dir=''; confirmed=0; rollback=0
+state_dir=''; confirmed=0; authorize_cpa_stop_import=0; rollback=0; plan_only=0
 confirm_v2_removed=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --confirm) confirmed=1; shift ;;
+    --authorize-cpa-stop-import) authorize_cpa_stop_import=1; shift ;;
+    --plan-only) plan_only=1; shift ;;
     --rollback) rollback=1; shift ;;
     --confirm-v2-removed) confirm_v2_removed=1; shift ;;
     --handoff-compose) handoff_compose=1; shift ;;
@@ -787,7 +859,7 @@ while [ "$#" -gt 0 ]; do
         inherited_env_names="${inherited_env_names:+$inherited_env_names,}$2"
       fi
       shift 2 ;;
-    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--compose-file|--compose-project|--handoff-env-file)
+    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--scratch-dir|--compose-file|--compose-project|--handoff-env-file)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
       scalar "$1" "$2"
       case "$1" in
@@ -796,6 +868,7 @@ while [ "$#" -gt 0 ]; do
         --mode) mode="$2" ;; --network) extra_network="$2" ;; --public-host) public_host="$2" ;;
         --public-origin) public_origin="$2" ;; --state-dir) state_dir="$2" ;;
         --target-data-dir) target_data_dir="$2" ;;
+        --scratch-dir) scratch_dir="$2" ;;
         --compose-file) compose_file="$2" ;;
         --compose-project) compose_project="$2" ;;
         --handoff-env-file) handoff_env_file="$2" ;;
@@ -804,14 +877,24 @@ while [ "$#" -gt 0 ]; do
     *) fail "Unknown option: $1" ;;
   esac
 done
+if [ "$plan_only" = 1 ]; then
+  [ "$confirmed" = 0 ] && [ "$authorize_cpa_stop_import" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--plan-only cannot be combined with confirmation, CPA stop/import authorization, rollback or Compose handoff'
+fi
+if [ "$authorize_cpa_stop_import" = 1 ]; then
+  [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--authorize-cpa-stop-import cannot be combined with rollback or Compose handoff'
+  [ "$mode" != external ] || fail '--authorize-cpa-stop-import cannot be combined with --mode external'
+fi
 command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
 [ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
 [ "$confirm_v2_removed" = 0 ] || [ "$rollback" = 1 ] || fail '--confirm-v2-removed requires --rollback'
+[ "$rollback" = 0 ] || [ -z "$scratch_dir" ] || fail '--rollback does not accept --scratch-dir'
 if [ "$handoff_compose" = 0 ] && { [ -n "$compose_file" ] || [ -n "$compose_project" ] || [ -n "$handoff_env_file" ]; }; then
   fail '--compose-file, --compose-project, and --handoff-env-file require --handoff-compose'
 fi
 if [ "$handoff_compose" = 1 ]; then
-  if [ -n "$target_data_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
+  if [ -n "$target_data_dir" ] || [ -n "$scratch_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
      [ -n "$extra_network" ] || [ -n "$inherited_env_names" ] || [ -n "$public_host" ] ||
      [ -n "$public_origin" ] || [ -n "$source_destination" ]; then
     fail '--handoff-compose does not accept upgrade configuration flags; use the existing --state-dir'
@@ -824,6 +907,9 @@ if [ -n "$target_data_dir" ]; then
   target_data_dir="$(canonical_path "$target_data_dir")" || exit 1
   [ "$target_data_dir" != / ] || fail '--target-data-dir cannot resolve to /'
   mount_value --target-data-dir "$target_data_dir"
+fi
+if [ -n "$scratch_dir" ]; then
+  validate_scratch_dir_path "$scratch_dir"
 fi
 if [ -n "$compose_project" ]; then
   [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || fail 'Invalid --compose-project (use lowercase letters, digits, _ or -)'
@@ -875,7 +961,7 @@ fi
 # The manifest is a data file, not an env file or a second migration journal.
 # Docker labels bind these deployment resources; upgrade_operations remains the
 # sole authority for data stages, gap decisions and completion.
-keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source mode image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
+keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source cpa_stop_import_authorized mode image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
 write_state() {
   local key tmp="$state_dir/manifest.$$.new"
   [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || fail 'Unexpected manifest staging file; preserve it and investigate'
@@ -901,6 +987,9 @@ write_state() {
           manager_restart_policy|cpa_restart_policy) continue ;;
         esac
       fi
+      if [ "$key" = cpa_stop_import_authorized ] && [ "$cpa_stop_import_authorized" != 1 ]; then
+        continue
+      fi
       printf '%s\t%s\n' "$key" "${!key}"
     done
   ) > "$tmp"
@@ -912,6 +1001,7 @@ handoff_compose_file=''; handoff_project=''; handoff_container_id=''
 has_target_mount_sources=0
 has_restart_policy_keys=0
 has_handoff_keys=0
+cpa_stop_import_authorized=''
 load_state() {
   local line key value allowed seen='|' target_mount_keys=0 restart_policy_keys=0 handoff_keys_count=0 bind_keys_count=0
   [ -f "$state_dir/manifest" ] && [ ! -L "$state_dir/manifest" ] || fail 'State manifest is not a regular file'
@@ -925,6 +1015,7 @@ load_state() {
   has_target_mount_sources=0
   has_restart_policy_keys=0
   has_handoff_keys=0
+  cpa_stop_import_authorized=''
   while IFS= read -r line; do
     [[ "$line" == *$'\t'* ]] || fail 'Malformed manifest line'
     key="${line%%$'\t'*}"; value="${line#*$'\t'}"
@@ -939,10 +1030,13 @@ load_state() {
   done < "$state_dir/manifest"
   for key in "${keys[@]}"; do
     case "$key" in
-      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|public_origin|cpa_auth_destination|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
+      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|public_origin|cpa_auth_destination|cpa_stop_import_authorized|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
       *) [[ "$seen" == *"|$key|"* ]] || fail "Missing manifest key $key" ;;
     esac
   done
+  if [[ "$seen" == *"|cpa_stop_import_authorized|"* ]]; then
+    [ "$cpa_stop_import_authorized" = 1 ] && [ "$mode" = managed ] || fail 'Invalid recorded CPA stop/import authorization'
+  fi
   for key in target_topology target_data_dir target_data_daemon_source target_storage_id; do
     [[ "$seen" != *"|$key|"* ]] || bind_keys_count=$((bind_keys_count + 1))
   done
@@ -1238,11 +1332,45 @@ check_target_data_dir_isolation() {
     fi
   fi
 }
+check_scratch_dir_isolation() {
+  local canon_state="$1" canon_scratch
+  [ -n "$scratch_dir" ] || return 0
+  canon_scratch="$(canonical_path "$scratch_dir")" || exit 1
+  [ "$canon_scratch" != / ] || fail 'Scratch directory cannot be /'
+  if bind_overlaps_state_dir "$canon_state" "$canon_scratch"; then
+    fail "Scratch directory ($scratch_dir) overlaps state directory ($state_dir); choose an isolated --scratch-dir"
+  fi
+  if [ -n "${target_data_dir:-}" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$target_data_dir" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_data_daemon_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps --target-data-dir ($target_data_dir); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$source_type" = bind ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$source_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_source_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original Manager source bind path ($source_source); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$cpa_config_type" = bind ] && [ -n "$cpa_config_source" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$cpa_config_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_cpa_config_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original CPA config bind path ($cpa_config_source); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$cpa_auth_type" = bind ] && [ -n "$cpa_auth_source" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$cpa_auth_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_cpa_auth_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original CPA auth bind path ($cpa_auth_source); choose an isolated --scratch-dir"
+    fi
+  fi
+}
 check_state_dir_isolation() {
   local canon_state
   canon_state="$(canonical_path "$state_dir")" || exit 1
   [ "$canon_state" != / ] || fail 'State directory cannot be /'
   check_target_data_dir_isolation "$canon_state"
+  check_scratch_dir_isolation "$canon_state"
   if [ "$source_type" = bind ]; then
     if bind_overlaps_state_dir "$canon_state" "$source_source" ||
        bind_overlaps_state_dir "$canon_state" "${target_source_source:-}"; then
@@ -1434,6 +1562,7 @@ case "$state_dir" in /*) ;; *) state_dir="$(pwd -P)/$state_dir" ;; esac
 resume=0
 persist_public_host_update=0
 if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
+  [ "$plan_only" = 0 ] || fail '--plan-only is for new operations only; preserve existing state and use its recovery instructions'
   # State is operator-owned. Reject group/world-writable or foreign state before locking.
   [ -d "$state_dir" ] && [ ! -L "$state_dir" ] || fail 'State directory must be an unlinked directory'
   state_access="$(ls -ldn "$state_dir")"
@@ -1459,6 +1588,7 @@ if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
   [ -z "$req_source_version" ] || [ "$req_source_version" = "$source_version" ] || fail 'Conflicting --source-version for existing state directory'
   [ -z "$req_cpa_version" ] || [ "$req_cpa_version" = "$cpa_version" ] || fail 'Conflicting --cpa-version for existing state directory'
   [ -z "$req_mode" ] || [ "$req_mode" = "$mode" ] || fail 'Conflicting --mode for existing state directory'
+  [ "$authorize_cpa_stop_import" = 0 ] || [ "$mode" = managed ] || fail '--authorize-cpa-stop-import is only valid for managed mode'
   if [ "$rollback" = 0 ] && [ -n "$extra_network" ]; then
     resolve_extra_network "$extra_network"
     if [ "$resolved_extra_network" != "$extra_network" ]; then
@@ -1653,6 +1783,9 @@ else
   if [ -z "$mode" ]; then
     if [ -n "$cpa_config_source" ] && [ -n "$cpa_auth_source" ]; then mode=managed; else mode=external; fi
   fi
+  if [ "$authorize_cpa_stop_import" = 1 ] && [ "$mode" != managed ]; then
+    fail '--authorize-cpa-stop-import is only valid for managed mode'
+  fi
   if [ "$mode" = managed ]; then
     [ -n "$cpa_config_source" ] && [ -n "$cpa_auth_source" ] || fail 'Managed import needs exact CPA config.yaml and auth mounts; select --cpa with those mounts or --mode external'
   fi
@@ -1786,7 +1919,11 @@ else
   say "Target: $image_ref (will pull and verify v2 release identity after confirmation, before stopping any source service)"
 fi
 say "Mode: $mode; associated CPA: ${cpa_id:-not identified (external connection must be proven in UI)}; observed release: ${cpa_version:-unknown}"
-say "Will stop only original Manager (clearing --restart always until explicit rollback); CPA is stopped only for managed mode. Source data remains intact."
+if [ "$mode" = managed ]; then
+  say "Will stop original Manager ($manager_id) AND associated CPA ($cpa_id) after separate authorizations (clearing --restart always until explicit rollback). Source data remains intact."
+else
+  say "Will stop only original Manager ($manager_id) (clearing --restart always until explicit rollback); CPA is NOT stopped in external mode. Source data remains intact."
+fi
 if [ "$target_topology" = single-bind-data ]; then
   say "Target bind data directory: $target_data_dir (no separate /runtime volume); backup volume: $backup_volume"
 else
@@ -1794,6 +1931,19 @@ else
 fi
 say "Published endpoint: ${host_ips:-${host_ip:-0.0.0.0}}:$host_port; public origin: ${public_origin:-request host (local HTTP)}; networks: $display_networks"
 say "Private deployment state: $state_dir/manifest (no credentials); no automatic rollback after possible v2 writes."
+if [ "$plan_only" = 1 ]; then
+  say 'Preview only: Docker metadata is not source-data qualification or CPA ownership authorization.'
+  say 'Mode and version information above are candidate selections from Docker metadata or operator input, not verified admission.'
+  say 'No approval is saved by this preview; re-identify the source, image, mounts, and CPA ownership before execution.'
+  if [ "$mode" = managed ]; then
+    say 'Full Embedded is a candidate only for an exclusively controlled CPA with explicit permission to stop and import it (requires --authorize-cpa-stop-import with --confirm). Otherwise choose --mode external or stop here.'
+  else
+    say 'External keeps the CPA under its existing owner; verify the connection and single collector before activation.'
+  fi
+  say 'Pause any external deployment reconciler or automatic updater before applying a separately reviewed plan. Re-run discovery and confirmation for the actual operation.'
+  say 'No deployment changes performed. Offline preflight, backup, capacity and business verification remain required.'
+  exit 0
+fi
 
 target_identity() {
   local ref actual_id mount_lines kind name src dst rw destination expected expected_rw
@@ -3477,7 +3627,8 @@ case "$phase" in
     fail 'Upgrade has already handed off to Docker Compose; manage via docker compose, pass --handoff-compose to inspect, or --rollback for recovery' ;;
 esac
 if [ "$resume" = 0 ]; then
-  confirm 'Type UPGRADE to stop the identified source and prepare the new deployment:' UPGRADE
+  confirm 'Type UPGRADE to stop the identified Manager and prepare the new deployment:' UPGRADE
+  confirm_cpa_stop_import
   if [[ ! "$image" =~ ^sha256:[a-f0-9]{64}$ ]]; then
     say "Prefetching explicit image $image before stopping any source service."
     docker pull "$image"
@@ -3501,6 +3652,7 @@ if [ "$resume" = 0 ]; then
   probe_daemon_bind_sources init
   has_target_mount_sources=1
   check_state_dir_isolation
+  ensure_scratch_dir_ready
   write_state
 else
   if [ -n "$extra_network" ]; then
@@ -3508,9 +3660,23 @@ else
     extra_network="$resolved_extra_network"
   fi
   [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
+  target_exists=0
+  if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+    target_exists=1
+  fi
+  if [ "$target_exists" = 0 ] && [ "$mode" = managed ] && [ "$cpa_stop_import_authorized" != 1 ]; then
+    confirm_cpa_stop_import
+    persist_public_host_update=1
+  fi
   if [ "$persist_public_host_update" = 1 ]; then write_state; fi
 fi
-if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+if [ "$resume" = 0 ]; then
+  target_exists=0
+  if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+    target_exists=1
+  fi
+fi
+if [ "$target_exists" = 1 ]; then
   case "$phase" in
     reconcile-pending|reconciled|deployed) ;;
     *) fail 'Target container already exists before offline migration completed; preserve state and inspect' ;;
@@ -3535,6 +3701,7 @@ if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
   docker start "$target_id" >/dev/null
 else
   [ "$phase" != deployed ] && [ -z "$target_id" ] || fail 'Recorded target disappeared; preserve v2 volumes and recover the original deployment, do not repeat migration'
+  [ "$mode" != managed ] || [ "$cpa_stop_import_authorized" = 1 ] || fail 'Managed mode requires explicit CPA stop/import authorization'
   check_source_identity
   if [ "$phase" = prepared ]; then
     if [ "$target_topology" = single-bind-data ]; then
@@ -3580,6 +3747,12 @@ else
     verify_original_stopped_posture active_upgrade
   fi
   assert_distinct_operation_volumes
+  scratch_mount=(); scratch_args=()
+  if [ -n "$scratch_dir" ]; then
+    ensure_scratch_dir_ready
+    scratch_mount=(--mount "type=bind,src=$scratch_dir,dst=/upgrade/scratch")
+    scratch_args=(--scratch-dir /upgrade/scratch)
+  fi
   if [ "$target_topology" = single-bind-data ]; then
     validate_target_data_dir_ready "$target_data_dir" 0
     if [ "$phase" = stopped ]; then
@@ -3593,21 +3766,21 @@ else
       run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     fi
     ensure_volume "$backup_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   else
     ensure_volume "$target_volume"; ensure_volume "$backup_volume"; ensure_volume "$runtime_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   fi
   version_args=(); [ -z "$source_version" ] || version_args=(--source-version "$source_version")
   # No acknowledgement flags: any decision belongs to the authenticated UI.
   if [ "$phase" = stopped ]; then
-    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data ${version_args[@]+"${version_args[@]}"}
+    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
     phase=preflighted; write_state
   fi
-  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${version_args[@]+"${version_args[@]}"}
+  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
   if [ "$phase" = preflighted ]; then phase=copied-in; write_state; fi
   reconcile_code=0
-  reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
+  reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
   reconcile_error_code=''
   reconcile_code_re='"errorCode"[[:space:]]*:[[:space:]]*"([^"]+)"'
   reconcile_ready_re='"ready"[[:space:]]*:[[:space:]]*true'

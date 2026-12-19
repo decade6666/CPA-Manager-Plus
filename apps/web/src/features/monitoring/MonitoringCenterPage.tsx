@@ -22,6 +22,7 @@ import {
   useMonitoringData,
 } from '@/features/monitoring/hooks/useMonitoringData';
 import {
+  DEFAULT_ACCOUNT_SORT,
   ACCOUNT_OVERVIEW_CARD_PAGE_SIZE_OPTIONS,
   ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS,
   buildEmptyMonitoringStatusData,
@@ -43,6 +44,7 @@ import {
 } from '@/features/monitoring/accountOverviewState';
 import {
   buildMonitoringAccountQuotaTargetsByRowId,
+  matchesMonitoringQuotaProviderMutation,
   type MonitoringAccountQuotaTarget,
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import {
@@ -60,9 +62,16 @@ import {
 import { MonitoringDataPanel } from '@/features/monitoring/components/MonitoringDataPanel';
 import { MonitoringActionBar } from '@/features/monitoring/components/MonitoringActionBar';
 import { MonitoringDatabaseMaintenanceHint } from '@/features/monitoring/components/MonitoringDatabaseMaintenanceHint';
-import { MonitoringCustomRangeModal } from '@/features/monitoring/components/MonitoringCustomRangeModal';
 import { MonitoringFiltersPanel } from '@/features/monitoring/components/MonitoringFiltersPanel';
 import { UsageImportProgressModal } from '@/features/monitoring/components/UsageImportProgressModal';
+import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
+import {
+  formatDateTimeLocalInput,
+  getLocalDayStartMs,
+  parseDateTimeLocalInput,
+  type UsageTimeRangeBounds,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
@@ -84,9 +93,9 @@ import {
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   KIMI_CONFIG,
-  PLUGIN_CONFIG,
   XAI_CONFIG,
   refreshQuotaWithConfig,
+  refreshGenericPluginQuota,
   type QuotaConfig,
   type QuotaRefreshResult,
   type QuotaSetter,
@@ -113,12 +122,9 @@ import {
   buildSecondarySummaryCards,
   buildStatusOptions,
   formatAccountOverviewScopeText,
-  getCurrentInputValue,
-  getTodayStartInputValue,
   isUsageImportFile,
   mergeSharedAccountQuotaState,
   mergeObservedAccountQuotaState,
-  parseDateTimeLocalValue,
   updateMonitoringAccountQuotaStateByRowId,
   type FocusSnapshot,
   type MonitoringProviderQuotaState,
@@ -136,6 +142,7 @@ import {
 import {
   readMonitoringCenterUiState,
   writeMonitoringCenterUiState,
+  type MonitoringCenterUiState,
   type MonitoringDataTab,
 } from '@/features/monitoring/monitoringCenterUiState';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
@@ -182,7 +189,6 @@ type MonitoringQuotaRefreshResult = {
   error?: string;
 };
 
-const DEFAULT_ACCOUNT_PAGE_SIZE = ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS[0];
 const EMPTY_STATUS_BAR_DATA: StatusBarData = {
   blocks: [],
   blockDetails: [],
@@ -195,6 +201,64 @@ const shortLabel = (t: TFunction, shortKey: string, fallbackKey: string) => {
   const fallback = t(fallbackKey);
   const label = t(shortKey, { defaultValue: fallback });
   return label === shortKey ? fallback : label;
+};
+
+type PersistedMonitoringUiField = keyof MonitoringCenterUiState;
+
+const parsePositiveQueryTimestamp = (params: URLSearchParams, key: string) => {
+  const value = Number(params.get(key));
+  return Number.isFinite(value) && value > 0 ? value : null;
+};
+
+const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringUiField> => {
+  const overridden = new Set<PersistedMonitoringUiField>();
+  const params = new URLSearchParams(search);
+  const fromMs = parsePositiveQueryTimestamp(params, 'from_ms');
+  const toMs = parsePositiveQueryTimestamp(params, 'to_ms');
+  const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  const model = params.get('model')?.trim();
+  const apiKeyHash = params.get('api_key_hash')?.trim();
+  const apiKeyId = params.get('apiKeyId')?.trim();
+  const status = params.get('status')?.trim();
+  const provider = params.get('provider')?.trim();
+  const searchQuery = params.get('search')?.trim();
+  const headerTraceId = params.get('header_trace_id')?.trim();
+  const hasStructuredScopeFilter = Boolean(
+    params.get('auth_file')?.trim() ||
+    params.get('auth_index')?.trim() ||
+    params.get('project_id')?.trim() ||
+    params.get('request_type')?.trim() ||
+    params.get('min_latency_ms')?.trim() ||
+    params.get('cache_status')?.trim() ||
+    headerTraceId
+  );
+
+  if (
+    hasRange ||
+    model ||
+    apiKeyHash ||
+    apiKeyId ||
+    status ||
+    provider ||
+    searchQuery ||
+    hasStructuredScopeFilter
+  ) {
+    overridden.add('activeDataTab');
+  }
+  if (hasRange) {
+    overridden.add('timeRange');
+    overridden.add('customStartInput');
+    overridden.add('customEndInput');
+  }
+  if (model) overridden.add('selectedModel');
+  if (provider) overridden.add('selectedProvider');
+  if (apiKeyHash || apiKeyId) overridden.add('selectedApiKeyHash');
+  if (status === 'success' || status === 'failed' || status === 'all') {
+    overridden.add('selectedStatus');
+  }
+  if (searchQuery) overridden.add('searchInput');
+  if (headerTraceId) overridden.add('selectedHeaderTraceId');
+  return overridden;
 };
 
 export function MonitoringCenterPage() {
@@ -232,8 +296,13 @@ export function MonitoringCenterPage() {
     ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
     : true;
   const initialAccountOverviewUiState = useRef(readAccountOverviewUiState());
+  const persistedUiStateBaselineRef = useRef<MonitoringCenterUiState>(readMonitoringCenterUiState());
+  const urlOverriddenFieldsRef = useRef<Set<PersistedMonitoringUiField>>(
+    resolveMonitoringUrlOverrides(location.search)
+  );
+  const hasUserMutatedMonitoringUiRef = useRef(false);
   const initialMonitoringCenterUiState = useRef(
-    buildMonitoringInitialStateFromQuery(location.search, readMonitoringCenterUiState())
+    buildMonitoringInitialStateFromQuery(location.search, persistedUiStateBaselineRef.current)
   );
   const initialMonitoringDrilldownFilters = useRef(
     (() => {
@@ -255,16 +324,12 @@ export function MonitoringCenterPage() {
   const databaseMaintenance = managerStatus?.databaseMaintenance;
   const monitoringMaintenanceWarning = databaseMaintenance?.performanceDegraded === true;
   const [customStartInput, setCustomStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
+    () =>
+      initialMonitoringCenterUiState.current.customStartInput ||
+      formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
   );
   const [customEndInput, setCustomEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
-  );
-  const [customDraftStartInput, setCustomDraftStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
-  );
-  const [customDraftEndInput, setCustomDraftEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
+    () => initialMonitoringCenterUiState.current.customEndInput || formatDateTimeLocalInput(Date.now())
   );
   const [searchInput, setSearchInput] = useState(
     () => initialMonitoringCenterUiState.current.searchInput
@@ -281,25 +346,25 @@ export function MonitoringCenterPage() {
   const claudeQuota = useQuotaStore((state) => state.claudeQuota);
   const codexQuota = useQuotaStore((state) => state.codexQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
-  const pluginQuota = useQuotaStore((state) => state.pluginQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
+  const genericQuota = useQuotaStore((state) => state.genericQuota);
   const sharedQuotaStores = useMemo<MonitoringQuotaStores>(
     () => ({
       antigravityQuota,
       claudeQuota,
       codexQuota,
       kimiQuota,
-      pluginQuota,
       xaiQuota,
+      genericQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, pluginQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota, genericQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
-  const setPluginQuota = useQuotaStore((state) => state.setPluginQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
+  const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [selectedAccount, setSelectedAccount] = useState(
     () => initialMonitoringCenterUiState.current.selectedAccount
   );
@@ -340,7 +405,6 @@ export function MonitoringCenterPage() {
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [expandedApiKeys, setExpandedApiKeys] = useState<Record<string, boolean>>({});
   const [focusedAccountId, setFocusedAccountId] = useState<string | null>(null);
-  const [isCustomRangeModalOpen, setIsCustomRangeModalOpen] = useState(false);
   const [usageExporting, setUsageExporting] = useState(false);
   const [usageImporting, setUsageImporting] = useState(false);
   const [usageImportCancelling, setUsageImportCancelling] = useState(false);
@@ -368,7 +432,7 @@ export function MonitoringCenterPage() {
     card: initialAccountOverviewUiState.current.cardPagination.page,
   }));
   const [accountPageSizeByMode, setAccountPageSizeByMode] = useState(() => ({
-    table: DEFAULT_ACCOUNT_PAGE_SIZE,
+    table: initialAccountOverviewUiState.current.tablePageSize,
     card: initialAccountOverviewUiState.current.cardPagination.pageSize,
   }));
   const [apiKeyPage, setApiKeyPage] = useState(1);
@@ -407,34 +471,16 @@ export function MonitoringCenterPage() {
   const accountPageSize =
     accountOverviewMode === 'card' ? accountPageSizeByMode.card : accountPageSizeByMode.table;
   const customStartMs = useMemo(
-    () => parseDateTimeLocalValue(customStartInput),
+    () => parseDateTimeLocalInput(customStartInput),
     [customStartInput]
   );
-  const customEndMs = useMemo(() => parseDateTimeLocalValue(customEndInput), [customEndInput]);
-  const customDraftStartMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftStartInput),
-    [customDraftStartInput]
-  );
-  const customDraftEndMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftEndInput),
-    [customDraftEndInput]
-  );
-  const customTimeRangeError = useMemo(() => {
-    if (timeRange !== 'custom') return '';
-    if (customStartMs === null || customEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customStartMs > customEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customEndMs, customStartMs, t, timeRange]);
+  const customEndMs = useMemo(() => parseDateTimeLocalInput(customEndInput), [customEndInput]);
   const customTimeRange = useMemo<MonitoringCustomTimeRange | null>(() => {
     if (
       timeRange !== 'custom' ||
-      customTimeRangeError ||
       customStartMs === null ||
-      customEndMs === null
+      customEndMs === null ||
+      customStartMs >= customEndMs
     ) {
       return null;
     }
@@ -442,24 +488,14 @@ export function MonitoringCenterPage() {
       startMs: customStartMs,
       endMs: customEndMs,
     };
-  }, [customEndMs, customStartMs, customTimeRangeError, timeRange]);
-  const monitoringMaintenanceLongRange =
-    timeRange === '7d' ||
-    timeRange === '14d' ||
-    timeRange === '30d' ||
-    timeRange === 'all' ||
-    (timeRange === 'custom' &&
-      customTimeRange !== null &&
-      customTimeRange.endMs - customTimeRange.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
-  const customDraftTimeRangeError = useMemo(() => {
-    if (customDraftStartMs === null || customDraftEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customDraftStartMs > customDraftEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customDraftEndMs, customDraftStartMs, t]);
+  }, [customEndMs, customStartMs, timeRange]);
+  const monitoringMaintenanceLongRange = useMemo(() => {
+    if (timeRange === 'this_month') return true;
+    if (timeRange !== 'this_week' && timeRange !== 'custom') return false;
+    const nowMs = Date.now();
+    const bounds = getRangeBounds(timeRange, nowMs, customTimeRange);
+    return Boolean(bounds && bounds.endMs - bounds.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
+  }, [customTimeRange, timeRange]);
 
   const {
     loading: usageLoading,
@@ -484,6 +520,16 @@ export function MonitoringCenterPage() {
     primaryHash: string;
     hashes: string[];
   } | null>(null);
+
+  const markPersistedMonitoringFieldsMutated = useCallback(
+    (...fields: PersistedMonitoringUiField[]) => {
+      hasUserMutatedMonitoringUiRef.current = true;
+      for (const field of fields) {
+        urlOverriddenFieldsRef.current.delete(field);
+      }
+    },
+    []
+  );
 
   const stripApiKeyIdQueryParam = useCallback(() => {
     const params = new URLSearchParams(location.search);
@@ -520,6 +566,8 @@ export function MonitoringCenterPage() {
     setAppliedApiKeyId(apiKeyIdParam);
     if (matchingHashes.length === 0) {
       const unmatchedHash = '__no_matching_api_key_id__';
+      urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
+      urlOverriddenFieldsRef.current.add('activeDataTab');
       setScopedApiKeySelection({
         apiKeyId: apiKeyIdParam,
         primaryHash: unmatchedHash,
@@ -556,6 +604,8 @@ export function MonitoringCenterPage() {
       preferredCandidate !== '__no_matching_api_key_id__'
         ? preferredCandidate
         : matchingHashes[0];
+    urlOverriddenFieldsRef.current.add('selectedApiKeyHash');
+    urlOverriddenFieldsRef.current.add('activeDataTab');
     setScopedApiKeySelection({
       apiKeyId: apiKeyIdParam,
       primaryHash: targetHash,
@@ -566,8 +616,14 @@ export function MonitoringCenterPage() {
     setRealtimePage(1);
   }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId]);
 
+  const apiKeyIdResolutionFailed =
+    Boolean(apiKeyIdParam) &&
+    appliedApiKeyId !== apiKeyIdParam &&
+    apiKeyAliasesError === true;
   const awaitingApiKeyIdResolution =
-    Boolean(apiKeyIdParam) && appliedApiKeyId !== apiKeyIdParam;
+    Boolean(apiKeyIdParam) &&
+    appliedApiKeyId !== apiKeyIdParam &&
+    apiKeyAliasesError !== true;
   const activeScopedApiKeyHashes =
     scopedApiKeySelection && selectedApiKeyHash === scopedApiKeySelection.primaryHash
       ? scopedApiKeySelection.hashes
@@ -615,6 +671,7 @@ export function MonitoringCenterPage() {
     summary: monitoringSummary,
     accountRows: monitoringAccountRows,
     apiKeyRows: monitoringApiKeyRows,
+    coverage: monitoringCoverage,
     apiKeyDisplayMap: monitoringApiKeyDisplayMap,
     filterOptions: monitoringFilterOptions,
     filteredRows,
@@ -640,7 +697,7 @@ export function MonitoringCenterPage() {
     scopeFilters: monitoringScopeFilters,
     activeDataTab,
     language: i18n.language,
-    suspendAnalytics: awaitingApiKeyIdResolution,
+    suspendAnalytics: awaitingApiKeyIdResolution || apiKeyIdResolutionFailed,
   });
 
   const loadHeaderSnapshots = useHeaderSnapshotsLoader({
@@ -904,18 +961,16 @@ export function MonitoringCenterPage() {
   }, [requestMonitoringSwitch.failed, showNotification]);
   const overallLoading =
     usageLoading || monitoringBlockingLoading || requestMonitoringAvailability.checking;
-  const apiKeyDeepLinkError =
-    Boolean(apiKeyIdParam) &&
-    appliedApiKeyId !== apiKeyIdParam &&
-    apiKeyAliasesError === true
-      ? t('monitoring.api_key_directory_unavailable', {
-          defaultValue: 'Failed to resolve Client API Key filter. Refresh to retry.',
-        })
-      : '';
+  const apiKeyDeepLinkError = apiKeyIdResolutionFailed
+    ? t('monitoring.api_key_directory_unavailable', {
+        defaultValue: 'Failed to resolve Client API Key filter. Refresh to retry.',
+      })
+    : '';
   const combinedError = monitoringUnavailable
     ? monitoringError
     : [apiKeyDeepLinkError, usageError, monitoringError].filter(Boolean).join('；');
   const hasPrices = Object.keys(modelPrices).length > 0;
+  const pricingUnavailable = Boolean(monitoringCoverage?.pricing_unavailable);
 
   useEffect(() => {
     accountQuotaStatesByRowIdRef.current = accountQuotaStatesByRowId;
@@ -926,6 +981,7 @@ export function MonitoringCenterPage() {
       mode: accountOverviewMode,
       accountDisplayMode,
       sort: accountSort,
+      tablePageSize: accountPageSizeByMode.table,
       cardPagination: {
         page: accountPageByMode.card,
         pageSize: accountPageSizeByMode.card,
@@ -936,29 +992,53 @@ export function MonitoringCenterPage() {
     accountOverviewMode,
     accountPageByMode.card,
     accountPageSizeByMode.card,
+    accountPageSizeByMode.table,
     accountSort,
   ]);
 
   useEffect(() => {
     if (awaitingApiKeyIdResolution) return;
-    writeMonitoringCenterUiState({
-      activeDataTab,
-      timeRange,
-      customStartInput,
-      customEndInput,
-      searchInput,
-      autoRefreshMs,
-      selectedAccount,
-      selectedProvider,
-      selectedModel,
-      selectedChannel,
-      selectedApiKeyHash:
-        selectedApiKeyHash === '__no_matching_api_key_id__' ? 'all' : selectedApiKeyHash,
-      selectedHeaderTraceId,
-      selectedStatus,
-      apiKeyPageSize,
-      realtimePageSize,
-    });
+    if (urlOverriddenFieldsRef.current.size > 0 && !hasUserMutatedMonitoringUiRef.current) {
+      return;
+    }
+
+    const overridden = urlOverriddenFieldsRef.current;
+    const baseline = persistedUiStateBaselineRef.current;
+    const nextState: MonitoringCenterUiState = {
+      activeDataTab: overridden.has('activeDataTab') ? baseline.activeDataTab : activeDataTab,
+      timeRange: overridden.has('timeRange') ? baseline.timeRange : timeRange,
+      customStartInput: overridden.has('customStartInput')
+        ? baseline.customStartInput
+        : customStartInput,
+      customEndInput: overridden.has('customEndInput') ? baseline.customEndInput : customEndInput,
+      searchInput: overridden.has('searchInput') ? baseline.searchInput : searchInput,
+      autoRefreshMs: overridden.has('autoRefreshMs') ? baseline.autoRefreshMs : autoRefreshMs,
+      selectedAccount: overridden.has('selectedAccount')
+        ? baseline.selectedAccount
+        : selectedAccount,
+      selectedProvider: overridden.has('selectedProvider')
+        ? baseline.selectedProvider
+        : selectedProvider,
+      selectedModel: overridden.has('selectedModel') ? baseline.selectedModel : selectedModel,
+      selectedChannel: overridden.has('selectedChannel')
+        ? baseline.selectedChannel
+        : selectedChannel,
+      selectedApiKeyHash: overridden.has('selectedApiKeyHash')
+        ? baseline.selectedApiKeyHash
+        : selectedApiKeyHash === '__no_matching_api_key_id__'
+          ? 'all'
+          : selectedApiKeyHash,
+      selectedHeaderTraceId: overridden.has('selectedHeaderTraceId')
+        ? baseline.selectedHeaderTraceId
+        : selectedHeaderTraceId,
+      selectedStatus: overridden.has('selectedStatus') ? baseline.selectedStatus : selectedStatus,
+      apiKeyPageSize: overridden.has('apiKeyPageSize') ? baseline.apiKeyPageSize : apiKeyPageSize,
+      realtimePageSize: overridden.has('realtimePageSize')
+        ? baseline.realtimePageSize
+        : realtimePageSize,
+    };
+    persistedUiStateBaselineRef.current = nextState;
+    writeMonitoringCenterUiState(nextState);
   }, [
     activeDataTab,
     apiKeyPageSize,
@@ -1103,9 +1183,16 @@ export function MonitoringCenterPage() {
       ),
     [accountRows, accountSourceProviderStateBySourceKey, authFilesByAuthIndex]
   );
+  const effectiveAccountSort = useMemo(
+    () =>
+      pricingUnavailable && accountSort.key === 'totalCost'
+        ? DEFAULT_ACCOUNT_SORT
+        : accountSort,
+    [accountSort, pricingUnavailable]
+  );
   const sortedAccountRows = useMemo(
-    () => sortAccountRows(accountRows, accountSort),
-    [accountRows, accountSort]
+    () => sortAccountRows(accountRows, effectiveAccountSort, { pricingUnavailable }),
+    [accountRows, effectiveAccountSort, pricingUnavailable]
   );
   const groupedRealtimeRows = useMemo(
     () => buildRealtimeMonitorRows(scopedStatsRows),
@@ -1271,7 +1358,10 @@ export function MonitoringCenterPage() {
           ? t('common.error')
           : t('common.disconnected_status');
 
-  const accountOverviewColumns = useMemo(() => buildAccountOverviewColumns(t), [t]);
+  const accountOverviewColumns = useMemo(
+    () => buildAccountOverviewColumns(t, pricingUnavailable),
+    [pricingUnavailable, t]
+  );
 
   const apiKeyOverviewColumns = useMemo(() => buildApiKeyOverviewColumns(t), [t]);
 
@@ -1292,10 +1382,11 @@ export function MonitoringCenterPage() {
         accountCount,
         failedGroupCount,
         hasPrices,
+        pricingUnavailable,
         locale: i18n.language,
         t,
       }),
-    [accountCount, failedGroupCount, hasPrices, i18n.language, scopedSummary, t]
+    [accountCount, failedGroupCount, hasPrices, i18n.language, pricingUnavailable, scopedSummary, t]
   );
 
   const secondarySummaryCards = useMemo(
@@ -1340,14 +1431,19 @@ export function MonitoringCenterPage() {
     ];
   }, [accountCount, apiKeyCount, scopedFailureCount, scopedSummary.totalCalls, t]);
 
-  const handleDataTabChange = useCallback((tab: MonitoringDataTab) => {
-    setActiveDataTab(tab);
-  }, []);
+  const handleDataTabChange = useCallback(
+    (tab: MonitoringDataTab) => {
+      markPersistedMonitoringFieldsMutated('activeDataTab');
+      setActiveDataTab(tab);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const restoreFocusSnapshot = useCallback(() => {
     const snapshot = focusSnapshotRef.current;
     focusSnapshotRef.current = null;
     setFocusedAccountId(null);
+    markPersistedMonitoringFieldsMutated('selectedAccount');
 
     if (!snapshot) {
       setSelectedAccount('all');
@@ -1362,7 +1458,7 @@ export function MonitoringCenterPage() {
     setSelectedApiKeyHash(snapshot.selectedApiKeyHash);
     setSelectedHeaderTraceId(snapshot.selectedHeaderTraceId);
     setSelectedStatus(snapshot.selectedStatus);
-  }, []);
+  }, [markPersistedMonitoringFieldsMutated]);
 
   const handleApiKeyFilterChange = useCallback(
     (value: string) => {
@@ -1370,23 +1466,40 @@ export function MonitoringCenterPage() {
         if (scopedApiKeySelection?.primaryHash === '__no_matching_api_key_id__') {
           return;
         }
+        markPersistedMonitoringFieldsMutated('selectedApiKeyHash');
         setScopedApiKeySelection(null);
         setAppliedApiKeyId(apiKeyIdParam);
         stripApiKeyIdQueryParam();
         setSelectedApiKeyHash('all');
         return;
       }
+      markPersistedMonitoringFieldsMutated('selectedApiKeyHash');
       setScopedApiKeySelection(null);
       setAppliedApiKeyId(apiKeyIdParam);
       stripApiKeyIdQueryParam();
       setSelectedApiKeyHash(value);
     },
-    [apiKeyIdParam, scopedApiKeySelection?.primaryHash, stripApiKeyIdQueryParam]
+    [
+      apiKeyIdParam,
+      markPersistedMonitoringFieldsMutated,
+      scopedApiKeySelection?.primaryHash,
+      stripApiKeyIdQueryParam,
+    ]
   );
 
   const clearFilters = useCallback(() => {
     focusSnapshotRef.current = null;
     setFocusedAccountId(null);
+    markPersistedMonitoringFieldsMutated(
+      'searchInput',
+      'selectedAccount',
+      'selectedProvider',
+      'selectedModel',
+      'selectedChannel',
+      'selectedApiKeyHash',
+      'selectedHeaderTraceId',
+      'selectedStatus'
+    );
     setScopedApiKeySelection(null);
     setAppliedApiKeyId(apiKeyIdParam);
     stripApiKeyIdQueryParam();
@@ -1403,7 +1516,7 @@ export function MonitoringCenterPage() {
     setDrilldownRequestType('');
     setDrilldownMinLatencyMs(undefined);
     setDrilldownCacheStatus('');
-  }, [apiKeyIdParam, stripApiKeyIdQueryParam]);
+  }, [apiKeyIdParam, markPersistedMonitoringFieldsMutated, stripApiKeyIdQueryParam]);
 
   const renderMonitoringEmptyState = () => (
     <EmptyState
@@ -1422,42 +1535,28 @@ export function MonitoringCenterPage() {
     />
   );
 
-  const openCustomRangeModal = useCallback(() => {
-    setCustomDraftStartInput(customStartInput || getTodayStartInputValue());
-    setCustomDraftEndInput(customEndInput || getCurrentInputValue());
-    setIsCustomRangeModalOpen(true);
-  }, [customEndInput, customStartInput]);
-
   const handleTimeRangeChange = useCallback(
-    (range: MonitoringTimeRange) => {
-      if (range === 'custom') {
-        openCustomRangeModal();
-        return;
-      }
-      setIsCustomRangeModalOpen(false);
+    (range: UsageVisibleTimeRange) => {
+      markPersistedMonitoringFieldsMutated('timeRange');
       setTimeRange(range);
     },
-    [openCustomRangeModal]
+    [markPersistedMonitoringFieldsMutated]
   );
 
-  const handleCustomDraftStartChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftStartInput(event.target.value);
-  }, []);
-
-  const handleCustomDraftEndChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftEndInput(event.target.value);
-  }, []);
-  const applyCustomTimeRange = useCallback(() => {
-    if (customDraftTimeRangeError) return;
-    setCustomStartInput(customDraftStartInput);
-    setCustomEndInput(customDraftEndInput);
-    setTimeRange('custom');
-    setIsCustomRangeModalOpen(false);
-  }, [customDraftEndInput, customDraftStartInput, customDraftTimeRangeError]);
+  const handleCustomRangeApply = useCallback(
+    (range: UsageTimeRangeBounds) => {
+      markPersistedMonitoringFieldsMutated('timeRange', 'customStartInput', 'customEndInput');
+      setCustomStartInput(formatDateTimeLocalInput(range.startMs));
+      setCustomEndInput(formatDateTimeLocalInput(range.endMs));
+      setTimeRange('custom');
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const toggleFailedOnly = useCallback(() => {
+    markPersistedMonitoringFieldsMutated('selectedStatus');
     setSelectedStatus((previous) => (previous === 'failed' ? 'all' : 'failed'));
-  }, []);
+  }, [markPersistedMonitoringFieldsMutated]);
 
   const toggleApiKeyExpanded = useCallback((apiKeyId: string) => {
     setExpandedApiKeys((previous) => ({
@@ -1536,18 +1635,39 @@ export function MonitoringCenterPage() {
             setKimiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.kimiQuota, target.file)
           );
-        case 'plugin':
-          return run(
-            PLUGIN_CONFIG,
-            setPluginQuota,
-            getCredentialScopedQuotaState(sharedQuotaStores.pluginQuota ?? {}, target.file)
-          );
         case 'xai':
           return run(
             XAI_CONFIG,
             setXaiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.xaiQuota, target.file)
           );
+        case 'generic': {
+          if (!target.pluginId) return null;
+          const result = await refreshGenericPluginQuota({
+            file: target.file,
+            pluginId: target.pluginId,
+            provider: target.quotaProvider || target.provider,
+            setQuota: setGenericQuota,
+            t,
+            isCurrent,
+            requestScope: quotaRequestScope,
+            currentState: getCredentialScopedQuotaState(
+              sharedQuotaStores.genericQuota ?? {},
+              target.file
+            ),
+          });
+          if (!result) return null;
+          return result.status === 'error'
+            ? {
+                status: 'error',
+                state: result.state,
+                error: result.error,
+              }
+            : {
+                status: 'success',
+                state: result.state,
+              };
+        }
       }
     },
     [
@@ -1557,8 +1677,8 @@ export function MonitoringCenterPage() {
       setClaudeQuota,
       setCodexQuota,
       setKimiQuota,
-      setPluginQuota,
       setXaiQuota,
+      setGenericQuota,
       t,
     ]
   );
@@ -1752,10 +1872,14 @@ export function MonitoringCenterPage() {
     const providers = new Set(pendingCredentialMutationProviders);
     const affectedRowIds = new Set<string>();
     accountQuotaTargetsByRowId.forEach((targets, rowId) => {
-      if (targets.some((target) => providers.has(target.provider))) affectedRowIds.add(rowId);
+      if (targets.some((target) => matchesMonitoringQuotaProviderMutation(target, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
     Object.entries(accountQuotaStatesByRowIdRef.current).forEach(([rowId, state]) => {
-      if (state.entries.some((entry) => providers.has(entry.provider))) affectedRowIds.add(rowId);
+      if (state.entries.some((entry) => matchesMonitoringQuotaProviderMutation(entry, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
 
     const previousStates = accountQuotaStatesByRowIdRef.current;
@@ -1812,11 +1936,13 @@ export function MonitoringCenterPage() {
         };
       }
 
+      markPersistedMonitoringFieldsMutated('selectedAccount');
       setFocusedAccountId(action.rowId);
       setSelectedAccount(action.filterValue);
     },
     [
       focusedAccountId,
+      markPersistedMonitoringFieldsMutated,
       restoreFocusSnapshot,
       searchInput,
       selectedAccount,
@@ -1831,6 +1957,7 @@ export function MonitoringCenterPage() {
 
   const handleAccountFilterChange = useCallback(
     (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedAccount');
       setSelectedAccount(value);
 
       if (focusedAccountId) {
@@ -1838,7 +1965,55 @@ export function MonitoringCenterPage() {
         setFocusedAccountId(null);
       }
     },
-    [focusedAccountId]
+    [focusedAccountId, markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleAutoRefreshChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('autoRefreshMs');
+      setAutoRefreshMs(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleProviderChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedProvider');
+      setSelectedProvider(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleModelChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedModel');
+      setSelectedModel(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleChannelChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedChannel');
+      setSelectedChannel(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleStatusChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('selectedStatus');
+      setSelectedStatus(value as StatusFilter);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
+
+  const handleSearchChange = useCallback(
+    (value: string) => {
+      markPersistedMonitoringFieldsMutated('searchInput');
+      setSearchInput(value);
+    },
+    [markPersistedMonitoringFieldsMutated]
   );
 
   const handleAccountPageSizeChange = useCallback(
@@ -1852,18 +2027,27 @@ export function MonitoringCenterPage() {
     [accountOverviewMode, resetCurrentAccountPage]
   );
 
-  const handleApiKeyPageSizeChange = useCallback((pageSize: number) => {
-    setApiKeyPageSize(normalizeAccountOverviewPageSize(pageSize, 'table'));
-    setApiKeyPage(1);
-  }, []);
+  const handleApiKeyPageSizeChange = useCallback(
+    (pageSize: number) => {
+      markPersistedMonitoringFieldsMutated('apiKeyPageSize');
+      setApiKeyPageSize(normalizeAccountOverviewPageSize(pageSize, 'table'));
+      setApiKeyPage(1);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
-  const handleRealtimePageSizeChange = useCallback((pageSize: number) => {
-    setRealtimePageSize(pageSize);
-    setRealtimePage(1);
-  }, []);
+  const handleRealtimePageSizeChange = useCallback(
+    (pageSize: number) => {
+      markPersistedMonitoringFieldsMutated('realtimePageSize');
+      setRealtimePageSize(pageSize);
+      setRealtimePage(1);
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const handleAccountSortKeyChange = useCallback(
     (key: AccountSortKey) => {
+      if (pricingUnavailable && key === 'totalCost') return;
       resetCurrentAccountPage();
       setAccountSort((previous) =>
         previous.key === key
@@ -1874,11 +2058,12 @@ export function MonitoringCenterPage() {
             }
       );
     },
-    [resetCurrentAccountPage]
+    [pricingUnavailable, resetCurrentAccountPage]
   );
 
   const handleAccountSort = useCallback(
     (key: AccountSortKey) => {
+      if (pricingUnavailable && key === 'totalCost') return;
       resetCurrentAccountPage();
       setAccountSort((previous) =>
         previous.key === key
@@ -1892,7 +2077,7 @@ export function MonitoringCenterPage() {
             }
       );
     },
-    [resetCurrentAccountPage]
+    [pricingUnavailable, resetCurrentAccountPage]
   );
 
   const dataPanelActions = useMemo(() => {
@@ -1901,7 +2086,7 @@ export function MonitoringCenterPage() {
         <AccountOverviewPanelActions
           mode={accountOverviewMode}
           accountDisplayMode={accountDisplayMode}
-          accountSort={accountSort}
+          accountSort={effectiveAccountSort}
           accountSortOptions={accountSortOptions}
           t={t}
           onAccountSortKeyChange={handleAccountSortKeyChange}
@@ -1929,7 +2114,7 @@ export function MonitoringCenterPage() {
   }, [
     accountOverviewMode,
     accountDisplayMode,
-    accountSort,
+    effectiveAccountSort,
     accountSortOptions,
     activeDataTab,
     apiKeyRows.length,
@@ -2299,6 +2484,7 @@ export function MonitoringCenterPage() {
         toolbar={
           <MonitoringFiltersPanel
             timeRange={timeRange}
+            customRange={customTimeRange}
             autoRefreshMs={autoRefreshMs}
             selectedAccount={selectedAccount}
             selectedProvider={selectedProvider}
@@ -2318,18 +2504,25 @@ export function MonitoringCenterPage() {
             overallLoading={overallLoading}
             t={t}
             onTimeRangeChange={handleTimeRangeChange}
-            onAutoRefreshChange={setAutoRefreshMs}
+            onCustomRangeApply={handleCustomRangeApply}
+            onAutoRefreshChange={handleAutoRefreshChange}
             onRefreshAll={refreshAll}
             onAccountFilterChange={handleAccountFilterChange}
-            onProviderChange={setSelectedProvider}
-            onModelChange={setSelectedModel}
-            onChannelChange={setSelectedChannel}
+            onProviderChange={handleProviderChange}
+            onModelChange={handleModelChange}
+            onChannelChange={handleChannelChange}
             onApiKeyChange={handleApiKeyFilterChange}
-            onStatusChange={(value) => setSelectedStatus(value as StatusFilter)}
-            onSearchChange={setSearchInput}
+            onStatusChange={handleStatusChange}
+            onSearchChange={handleSearchChange}
             onClearFilters={clearFilters}
           />
         }
+      />
+
+      <UsageCoverageWarning
+        coverage={monitoringCoverage}
+        storageKey="monitoring.coverage_warning_dismissed"
+        t={t}
       />
 
       <MonitoringSummarySection
@@ -2353,7 +2546,7 @@ export function MonitoringCenterPage() {
                 columns={accountOverviewColumns}
                 rows={sortedAccountRows}
                 pagination={accountPagination}
-                accountSort={accountSort}
+                accountSort={effectiveAccountSort}
                 accountSortOptions={accountSortOptions}
                 expandedAccounts={expandedAccounts}
                 focusedAccountId={focusedAccountId}
@@ -2365,6 +2558,7 @@ export function MonitoringCenterPage() {
                 accountPageSizeOptions={accountPageSizeOptions}
                 accountOverviewScopeText={accountOverviewScopeText}
                 hasPrices={hasPrices}
+                pricingUnavailable={pricingUnavailable}
                 locale={i18n.language}
                 emptyState={renderMonitoringEmptyState()}
                 t={t}
@@ -2390,6 +2584,7 @@ export function MonitoringCenterPage() {
                 pagination={apiKeyPagination}
                 expandedApiKeys={expandedApiKeys}
                 hasPrices={hasPrices}
+                pricingUnavailable={pricingUnavailable}
                 locale={i18n.language}
                 pageSize={apiKeyPageSize}
                 pageSizeOptions={ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS}
@@ -2417,6 +2612,7 @@ export function MonitoringCenterPage() {
               eventsLoadedCount={eventsLoadedCount}
               overallLoading={overallLoading}
               hasPrices={hasPrices}
+              pricingUnavailable={pricingUnavailable}
               accountDisplayMode={accountDisplayMode}
               locale={i18n.language}
               emptyState={renderMonitoringEmptyState()}
@@ -2429,18 +2625,6 @@ export function MonitoringCenterPage() {
             />
           );
         }}
-      />
-
-      <MonitoringCustomRangeModal
-        open={isCustomRangeModalOpen}
-        onClose={() => setIsCustomRangeModalOpen(false)}
-        startInput={customDraftStartInput}
-        endInput={customDraftEndInput}
-        error={customDraftTimeRangeError}
-        t={t}
-        onApply={applyCustomTimeRange}
-        onStartChange={handleCustomDraftStartChange}
-        onEndChange={handleCustomDraftEndChange}
       />
 
       <UsageImportProgressModal

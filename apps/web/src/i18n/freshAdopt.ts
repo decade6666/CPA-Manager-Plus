@@ -11,10 +11,10 @@ const en = {
   help: 'Copy the configuration of another CPA into the CPA this Manager runs. The source CPA is only read, never written.',
   sourceTitle: 'Source CPA',
   sourceHelp:
-    'Enter the address and management key of the CPA you are adopting from. It must be CPA v8.0.55 with remote management enabled.',
+    'Enter the address and management key of the CPA you are adopting from. It must be CPA v8.1.29 with remote management enabled.',
   baseURL: 'Source address',
   baseURLHelp:
-    'For example http://127.0.0.1:8317 (requires CPA v8.0.55 with remote management enabled).',
+    'For example http://127.0.0.1:8317 (requires CPA v8.1.29 with remote management enabled).',
   managementKey: 'Source management key',
   managementKeyHelp:
     'Used only to read the source and to verify this attempt. It stays in this page’s memory and is never saved.',
@@ -121,6 +121,10 @@ const en = {
     'This file’s name is too long for the migration record, so it stayed on the source. Copy it into the destination CPA’s auth directory by hand.',
   guidanceCredentialInventoryExcess:
     '{count} credential file(s) did not fit in the migration record and stayed on the source. Copy them into the destination CPA’s auth directory by hand.',
+  guidanceCredentialIdentityConflict:
+    'Do not overwrite the destination credential blindly. Inspect the conflicting files on the source and destination CPAs, remove or rename the conflicting file, or re-authenticate the provider in the destination Console.',
+  guidanceCredentialRefreshTokenDiverged:
+    'Do not overwrite the destination token blindly. Inspect both credentials to verify which refresh token is active, or re-authenticate the provider in the destination Console.',
   guidanceConfigLeaf:
     'Set this gateway setting on the destination CPA’s gateway configuration page.',
   guidanceConfigFamily:
@@ -131,6 +135,12 @@ const en = {
     'The source config.yaml could not be completely scanned for archived settings; review the source config.yaml and reconfigure any needed settings on the destination CPA.',
   guidanceUnknownArchiveCandidates:
     'The source config.yaml contains archived or commented-out entries that may have been omitted; review the source config.yaml and reconfigure any needed settings on the destination CPA.',
+  guidanceApplyUnknown:
+    'The destination did not confirm this write. Read the destination CPA and copy or correct this item by hand; do not resend it from here.',
+  guidanceNotCanonical:
+    'The source stored this value in a form that does not read back identically. Re-enter it on the destination CPA from the source UI.',
+  guidanceWriteRetry:
+    'The destination write did not finish. Retry once the destination CPA is reachable.',
   guidanceProviderSection:
     'Copy this provider section into the destination CPA’s configuration, including its provider keys.',
   guidanceFallback: 'Review this item on the destination CPA.',
@@ -147,9 +157,9 @@ const zh: typeof en = {
   help: '把另一个 CPA 的配置复制到本管理程序运行的 CPA。源 CPA 只会被读取，绝不会被写入。',
   sourceTitle: '源 CPA',
   sourceHelp:
-    '填写要接管来源 CPA 的地址与管理密钥。该 CPA 必须是已开启远程管理、版本为 v8.0.55 的 CPA。',
+    '填写要接管来源 CPA 的地址与管理密钥。该 CPA 必须是已开启远程管理、版本为 v8.1.29 的 CPA。',
   baseURL: '源地址',
-  baseURLHelp: '例如 http://127.0.0.1:8317（需为已开启远程管理的 CPA v8.0.55）。',
+  baseURLHelp: '例如 http://127.0.0.1:8317（需为已开启远程管理的 CPA v8.1.29）。',
   managementKey: '源管理密钥',
   managementKeyHelp: '仅用于读取源 CPA 与校验本次操作。只保留在当前页面内存中，不会被保存。',
   plugins: '在目标启用插件运行时',
@@ -229,6 +239,10 @@ const zh: typeof en = {
     '该文件名超出迁移记录的上限，因此留在了源端。请手动复制到目标 CPA 的认证目录。',
   guidanceCredentialInventoryExcess:
     '有 {count} 个凭证文件放不进迁移记录，留在了源端。请手动复制到目标 CPA 的认证目录。',
+  guidanceCredentialIdentityConflict:
+    '请勿直接覆盖目标凭证。请核对源端与目标 CPA 中的同名冲突文件后手动处理，或在目标控制台重新认证对应提供商。',
+  guidanceCredentialRefreshTokenDiverged:
+    '请勿直接覆盖目标端现有令牌。请核对源端与目标 CPA 的凭证状态以确认最新有效令牌，或在目标控制台重新认证该提供商。',
   guidanceConfigLeaf: '请在目标 CPA 的网关配置页面设置该配置项。',
   guidanceConfigFamily: '请在目标 CPA 的网关配置页面替换该载荷规则列表。',
   guidanceUnknownConfig:
@@ -237,6 +251,12 @@ const zh: typeof en = {
     '未能完整扫描源端 config.yaml 中的已归档配置；请检查源端 config.yaml，并在目标 CPA 中按需重新配置。',
   guidanceUnknownArchiveCandidates:
     '源端 config.yaml 含有可能被省略的已归档或注释配置；请检查源端 config.yaml，并在目标 CPA 中按需重新配置。',
+  guidanceApplyUnknown:
+    '目标未确认这次写入。请读取目标 CPA，手动复制或修正该项；不要从这里再次发送。',
+  guidanceNotCanonical:
+    '源端保存该值的形式无法原样读回。请按源端界面在目标 CPA 上重新录入。',
+  guidanceWriteRetry:
+    '目标写入未完成。待目标 CPA 可用后重试。',
   guidanceProviderSection: '请把该提供商配置段（含其提供商密钥）复制到目标 CPA 的配置中。',
   guidanceFallback: '请在目标 CPA 上检查该项。',
   pluginConflict: '本次操作记录的插件选项不同。请刷新页面并按已记录的选项继续。',
@@ -250,9 +270,9 @@ const tw: typeof en = {
   help: '把另一個 CPA 的設定複製到本管理程式執行的 CPA。來源 CPA 只會被讀取，絕不會被寫入。',
   sourceTitle: '來源 CPA',
   sourceHelp:
-    '填寫要接管來源 CPA 的位址與管理金鑰。該 CPA 必須是已開啟遠端管理、版本為 v8.0.55 的 CPA。',
+    '填寫要接管來源 CPA 的位址與管理金鑰。該 CPA 必須是已開啟遠端管理、版本為 v8.1.29 的 CPA。',
   baseURL: '來源位址',
-  baseURLHelp: '例如 http://127.0.0.1:8317（需為已開啟遠端管理的 CPA v8.0.55）。',
+  baseURLHelp: '例如 http://127.0.0.1:8317（需為已開啟遠端管理的 CPA v8.1.29）。',
   managementKey: '來源管理金鑰',
   managementKeyHelp: '僅用於讀取來源 CPA 與驗證本次操作。只保留在目前頁面的記憶體中，不會被儲存。',
   plugins: '在目標啟用外掛執行環境',
@@ -332,6 +352,10 @@ const tw: typeof en = {
     '該檔名超出遷移記錄的上限，因此留在來源端。請手動複製到目標 CPA 的認證目錄。',
   guidanceCredentialInventoryExcess:
     '有 {count} 個憑證檔案放不進遷移記錄，留在來源端。請手動複製到目標 CPA 的認證目錄。',
+  guidanceCredentialIdentityConflict:
+    '請勿直接覆寫目標憑證。請核對來源端與目標 CPA 中的同名衝突檔案後手動處理，或在目標主控台重新認證對應供應商。',
+  guidanceCredentialRefreshTokenDiverged:
+    '請勿直接覆寫目標端現有權杖。請核對來源端與目標 CPA 的憑證狀態以確認最新有效權杖，或在目標主控台重新認證該供應商。',
   guidanceConfigLeaf: '請在目標 CPA 的閘道設定頁面設定該項目。',
   guidanceConfigFamily: '請在目標 CPA 的閘道設定頁面取代該載荷規則清單。',
   guidanceUnknownConfig:
@@ -340,6 +364,12 @@ const tw: typeof en = {
     '未能完整掃描來源端 config.yaml 中的已封存設定；請檢查來源端 config.yaml，並在目標 CPA 中依需要重新設定。',
   guidanceUnknownArchiveCandidates:
     '來源端 config.yaml 含有可能被省略的已封存或註解設定；請檢查來源端 config.yaml，並在目標 CPA 中依需要重新設定。',
+  guidanceApplyUnknown:
+    '目標未確認這次寫入。請讀取目標 CPA，手動複製或修正該項目；不要從這裡再次送出。',
+  guidanceNotCanonical:
+    '來源端保存該值的形式無法原樣讀回。請依來源端介面在目標 CPA 上重新輸入。',
+  guidanceWriteRetry:
+    '目標寫入未完成。待目標 CPA 可用後重試。',
   guidanceProviderSection: '請把該供應商設定區段（含其供應商金鑰）複製到目標 CPA 的設定中。',
   guidanceFallback: '請在目標 CPA 上檢查該項目。',
   pluginConflict: '本次操作記錄的外掛選項不同。請重新整理頁面並依已記錄的選項繼續。',
@@ -353,10 +383,10 @@ const ru: typeof en = {
   help: 'Скопировать конфигурацию другого CPA в CPA, которым управляет этот Manager. Исходный CPA только читается и никогда не изменяется.',
   sourceTitle: 'Исходный CPA',
   sourceHelp:
-    'Укажите адрес и ключ управления CPA, который вы подключаете. Это должен быть CPA v8.0.55 с включённым удалённым управлением.',
+    'Укажите адрес и ключ управления CPA, который вы подключаете. Это должен быть CPA v8.1.29 с включённым удалённым управлением.',
   baseURL: 'Адрес источника',
   baseURLHelp:
-    'Например http://127.0.0.1:8317 (требуется CPA v8.0.55 с включённым удалённым управлением).',
+    'Например http://127.0.0.1:8317 (требуется CPA v8.1.29 с включённым удалённым управлением).',
   managementKey: 'Ключ управления источника',
   managementKeyHelp:
     'Используется только для чтения источника и проверки этой попытки. Хранится в памяти страницы и не сохраняется.',
@@ -454,6 +484,10 @@ const ru: typeof en = {
     'Имя этого файла длиннее, чем принимает запись переноса, поэтому он остался на источнике. Скопируйте его в каталог аутентификации целевого CPA вручную.',
   guidanceCredentialInventoryExcess:
     'Файлы учётных данных не поместились в запись переноса и остались на источнике: {count}. Скопируйте их в каталог аутентификации целевого CPA вручную.',
+  guidanceCredentialIdentityConflict:
+    'Не перезаписывайте целевой файл вслепую. Сравните конфликтующие файлы на исходном и целевом CPA, устраните конфликт вручную или повторно авторизуйте провайдера в консоли целевого CPA.',
+  guidanceCredentialRefreshTokenDiverged:
+    'Не перезаписывайте целевой токен вслепую. Проверьте оба файла учётных данных, чтобы определить актуальный токен, или повторно авторизуйте провайдера в консоли целевого CPA.',
   guidanceConfigLeaf: 'Задайте эту настройку шлюза на странице конфигурации шлюза целевого CPA.',
   guidanceConfigFamily:
     'Замените этот список правил нагрузки на странице конфигурации шлюза целевого CPA.',
@@ -463,6 +497,12 @@ const ru: typeof en = {
     'Не удалось полностью просканировать config.yaml источника на наличие архивных настроек; проверьте config.yaml источника и при необходимости задайте нужные настройки на целевом CPA.',
   guidanceUnknownArchiveCandidates:
     'Файл config.yaml источника содержит архивные или закомментированные записи, которые могли быть пропущены; проверьте config.yaml источника и при необходимости задайте нужные настройки на целевом CPA.',
+  guidanceApplyUnknown:
+    'Целевой CPA не подтвердил эту запись. Прочитайте целевой CPA и скопируйте или исправьте элемент вручную; не отправляйте его повторно отсюда.',
+  guidanceNotCanonical:
+    'Источник хранит это значение в форме, которая не читается обратно без изменений. Введите его заново на целевом CPA по интерфейсу источника.',
+  guidanceWriteRetry:
+    'Запись на целевом CPA не завершена. Повторите, когда целевой CPA будет доступен.',
   guidanceProviderSection:
     'Скопируйте этот раздел провайдера, включая его ключи провайдера, в конфигурацию целевого CPA.',
   guidanceFallback: 'Проверьте этот элемент на целевом CPA.',
@@ -563,6 +603,21 @@ const enReasons: Record<string, string> = {
     'The source config.yaml could not be scanned completely for archived settings.',
   archived_or_commented_settings:
     'The source config.yaml contains archived or commented-out settings that may have been omitted.',
+  identity_conflict:
+    'The destination CPA already holds a credential file with this name for a different provider or account, so this item was skipped without overwriting.',
+  destination_refresh_token_diverged:
+    'The destination CPA holds an OAuth credential with a different refresh token whose continuity cannot be proven from the source, so this item was skipped without overwriting to protect rotated tokens.',
+  cpa_rejected: 'The destination CPA rejected this value. Correct it on the destination.',
+  apply_unknown:
+    'The destination did not confirm whether this write landed. Read the destination before retrying.',
+  destination_unavailable:
+    'The destination CPA could not be asked, or its answer contradicted what it stored. Retry once it is available.',
+  value_not_canonical:
+    'The source stored this value in a form that does not read back identically, so it was not copied.',
+  write_failed:
+    'The destination write failed without a definite refusal, so the item may or may not have changed.',
+  readback_failed:
+    'The item was sent but could not be read back, so this run cannot prove the destination holds it.'
 };
 const zhReasons: Record<string, string> = {
   runtime_only_credential: '该凭证只存在于源进程中，没有对应文件。请在目标重新认证。',
@@ -585,6 +640,15 @@ const zhReasons: Record<string, string> = {
   reconfigure_after_adoption: '请在目标重新配置该资源。',
   archive_scan_incomplete: '无法完整扫描源端 config.yaml 中的已归档配置。',
   archived_or_commented_settings: '源端 config.yaml 含有已归档或被注释掉的配置，可能未被自动迁移。',
+  identity_conflict: '目标 CPA 已存在同名但属于不同提供商或账号的凭证文件，已跳过且未覆盖。',
+  destination_refresh_token_diverged:
+    '目标 CPA 中的同名 OAuth 凭证持有不同的 refresh token，无法从源端证明刷新连续性；为保护已轮换令牌，已跳过且未覆盖。',
+  cpa_rejected: '目标 CPA 拒绝了该值。请在目标上修正。',
+  apply_unknown: '目标未确认这次写入是否已生效。重试前请先读取目标。',
+  destination_unavailable: '无法询问目标 CPA，或它的回答与其存储内容矛盾。待其可用后重试。',
+  value_not_canonical: '源端保存该值的形式无法原样读回，因此未复制。',
+  write_failed: '目标写入失败且没有明确拒绝，该项可能已改变也可能未改变。',
+  readback_failed: '已发送该项，但无法回读确认，因此本次运行无法证明目标已保存该项。',
 };
 const twReasons: Record<string, string> = {
   runtime_only_credential: '該憑證只存在於來源程序，沒有對應檔案。請在目標重新認證。',
@@ -607,6 +671,15 @@ const twReasons: Record<string, string> = {
   reconfigure_after_adoption: '請在目標重新設定該資源。',
   archive_scan_incomplete: '無法完整掃描來源端 config.yaml 中的已封存設定。',
   archived_or_commented_settings: '來源端 config.yaml 含有已封存或被註解掉的設定，可能未被自動遷移。',
+  identity_conflict: '目標 CPA 已存在同名但屬於不同供應商或帳號的憑證檔案，已略過且未覆寫。',
+  destination_refresh_token_diverged:
+    '目標 CPA 中的同名 OAuth 憑證持有不同的 refresh token，無法從來源端證明重新整理連續性；為保護已輪換權杖，已略過且未覆寫。',
+  cpa_rejected: '目標 CPA 拒絕了該值。請在目標上修正。',
+  apply_unknown: '目標未確認這次寫入是否已生效。重試前請先讀取目標。',
+  destination_unavailable: '無法詢問目標 CPA，或它的回答與其儲存內容矛盾。待其可用後重試。',
+  value_not_canonical: '來源端保存該值的形式無法原樣讀回，因此未複製。',
+  write_failed: '目標寫入失敗且沒有明確拒絕，該項目可能已變更也可能未變更。',
+  readback_failed: '已送出該項目，但無法回讀確認，因此本次執行無法證明目標已保存該項目。',
 };
 const ruReasons: Record<string, string> = {
   runtime_only_credential:
@@ -632,6 +705,21 @@ const ruReasons: Record<string, string> = {
     'Не удалось полностью просканировать config.yaml источника на наличие архивных настроек.',
   archived_or_commented_settings:
     'Файл config.yaml источника содержит архивные или закомментированные настройки, которые могли быть пропущены.',
+  identity_conflict:
+    'Целевой CPA уже содержит файл учётных данных с тем же именем для другого провайдера или аккаунта; элемент пропущен без перезаписи.',
+  destination_refresh_token_diverged:
+    'Целевой CPA содержит OAuth-учётные данные с другим токеном обновления, преемственность которого нельзя подтвердить от источника; элемент пропущен без перезаписи для защиты обновлённых токенов.',
+  cpa_rejected: 'Целевой CPA отклонил это значение. Исправьте его на целевом CPA.',
+  apply_unknown:
+    'Целевой CPA не подтвердил, применилась ли запись. Перед повтором прочитайте целевой CPA.',
+  destination_unavailable:
+    'К целевому CPA не удалось обратиться, или его ответ противоречит сохранённому. Повторите, когда он будет доступен.',
+  value_not_canonical:
+    'Источник хранит это значение в форме, которая не читается обратно без изменений, поэтому оно не скопировано.',
+  write_failed:
+    'Запись на целевом CPA не удалась без явного отказа, поэтому элемент мог измениться, а мог и нет.',
+  readback_failed:
+    'Элемент отправлен, но прочитать его не удалось, поэтому этот запуск не может доказать, что целевой CPA его сохранил.',
 };
 
 // Strategy blockers. `adoption_source_read_unavailable` also covers a v7 or
@@ -646,11 +734,11 @@ const enBlockers: Record<string, string> = {
   adoption_source_class_refused:
     'That source type is not supported here. Only a CPA v8 reachable over the network can be adopted.',
   adoption_source_qualification_required:
-    'This build has not qualified the network source class. Use a qualified CPA v8.0.55 build.',
+    'This build has not qualified the network source class. Use a qualified CPA v8.1.29 build.',
   adoption_resource_qualification_required:
-    'This build has not qualified the resources Adopt copies. Use a qualified CPA v8.0.55 build.',
+    'This build has not qualified the resources Adopt copies. Use a qualified CPA v8.1.29 build.',
   exact_v8_artifact_qualification_required:
-    'This build has no qualified CPA v8.0.55 artifact. Use a qualified runtime.',
+    'This build has no qualified CPA v8.1.29 artifact. Use a qualified runtime.',
   adoption_destination_staging_required:
     'This CPA cannot stage an adoption destination yet. Update the runtime and retry.',
   adoption_destination_stage_unresolved:
@@ -690,11 +778,11 @@ const zhBlockers: Record<string, string> = {
     '源地址就是本管理程序自己的 CPA。请填写你要迁移的源 CPA。',
   adoption_source_class_refused: '不支持该来源类型。这里只能接管可通过网络访问的 CPA v8。',
   adoption_source_qualification_required:
-    '当前构建尚未取得网络来源类别的资格。请使用已取得资格的 CPA v8.0.55 构建。',
+    '当前构建尚未取得网络来源类别的资格。请使用已取得资格的 CPA v8.1.29 构建。',
   adoption_resource_qualification_required:
-    '当前构建尚未取得接管所需资源的资格。请使用已取得资格的 CPA v8.0.55 构建。',
+    '当前构建尚未取得接管所需资源的资格。请使用已取得资格的 CPA v8.1.29 构建。',
   exact_v8_artifact_qualification_required:
-    '当前构建没有已取得资格的 CPA v8.0.55 制品。请使用已取得资格的运行时。',
+    '当前构建没有已取得资格的 CPA v8.1.29 制品。请使用已取得资格的运行时。',
   adoption_destination_staging_required: '该 CPA 目前无法准备接管目标。请更新运行时后重试。',
   adoption_destination_stage_unresolved: '目标 CPA 未返回准备结果。请等 CPA 可用后重试。',
   adoption_destination_stage_failed: '目标 CPA 无法从源快照启动。请重试本次操作。',
@@ -722,11 +810,11 @@ const twBlockers: Record<string, string> = {
     '來源位址就是本管理程式自己的 CPA。請填寫你要遷移的來源 CPA。',
   adoption_source_class_refused: '不支援該來源類型。此處只能接管可透過網路存取的 CPA v8。',
   adoption_source_qualification_required:
-    '目前建置尚未取得網路來源類別的資格。請使用已取得資格的 CPA v8.0.55 建置。',
+    '目前建置尚未取得網路來源類別的資格。請使用已取得資格的 CPA v8.1.29 建置。',
   adoption_resource_qualification_required:
-    '目前建置尚未取得接管所需資源的資格。請使用已取得資格的 CPA v8.0.55 建置。',
+    '目前建置尚未取得接管所需資源的資格。請使用已取得資格的 CPA v8.1.29 建置。',
   exact_v8_artifact_qualification_required:
-    '目前建置沒有已取得資格的 CPA v8.0.55 產物。請使用已取得資格的執行環境。',
+    '目前建置沒有已取得資格的 CPA v8.1.29 產物。請使用已取得資格的執行環境。',
   adoption_destination_staging_required: '該 CPA 目前無法準備接管目標。請更新執行環境後重試。',
   adoption_destination_stage_unresolved: '目標 CPA 未回傳準備結果。請等 CPA 可用後重試。',
   adoption_destination_stage_failed: '目標 CPA 無法從來源快照啟動。請重試本次操作。',
@@ -758,11 +846,11 @@ const ruBlockers: Record<string, string> = {
   adoption_source_class_refused:
     'Этот тип источника здесь не поддерживается. Перенести можно только CPA v8, доступный по сети.',
   adoption_source_qualification_required:
-    'Эта сборка не квалифицировала сетевой класс источника. Используйте квалифицированную сборку CPA v8.0.55.',
+    'Эта сборка не квалифицировала сетевой класс источника. Используйте квалифицированную сборку CPA v8.1.29.',
   adoption_resource_qualification_required:
-    'Эта сборка не квалифицировала ресурсы, которые переносит Adopt. Используйте квалифицированную сборку CPA v8.0.55.',
+    'Эта сборка не квалифицировала ресурсы, которые переносит Adopt. Используйте квалифицированную сборку CPA v8.1.29.',
   exact_v8_artifact_qualification_required:
-    'В этой сборке нет квалифицированного артефакта CPA v8.0.55. Используйте квалифицированную среду выполнения.',
+    'В этой сборке нет квалифицированного артефакта CPA v8.1.29. Используйте квалифицированную среду выполнения.',
   adoption_destination_staging_required:
     'Этот CPA пока не может подготовить целевой CPA. Обновите среду выполнения и повторите.',
   adoption_destination_stage_unresolved:
@@ -871,11 +959,24 @@ const reasonGuidanceKeys: Record<string, keyof typeof en> = {
   runtime_only_credential: 'guidanceRuntimeOnlyCredential',
   adoption_item_name_too_long: 'guidanceCredentialNameTooLong',
   adoption_inventory_too_large: 'guidanceCredentialInventoryExcess',
+  identity_conflict: 'guidanceCredentialIdentityConflict',
+  destination_refresh_token_diverged: 'guidanceCredentialRefreshTokenDiverged',
 };
 
 const unknownReasonGuidanceKeys: Record<string, keyof typeof en> = {
   archive_scan_incomplete: 'guidanceUnknownArchiveIncomplete',
   archived_or_commented_settings: 'guidanceUnknownArchiveCandidates',
+};
+
+// A write that did not definitely land changes what the operator may do next, so
+// it earns its own next step instead of the generic credential/config line.
+const writeGuidanceKeys: Record<string, keyof typeof en> = {
+  apply_unknown: 'guidanceApplyUnknown',
+  write_failed: 'guidanceApplyUnknown',
+  destination_unavailable: 'guidanceWriteRetry',
+  cpa_rejected: 'guidanceWriteRetry',
+  readback_failed: 'guidanceWriteRetry',
+  value_not_canonical: 'guidanceNotCanonical',
 };
 
 /** adoptGuidanceText is the operator's next step for one recorded item. */
@@ -889,7 +990,9 @@ export const adoptGuidanceText = (
     const unknownKey = unknownReasonGuidanceKeys[reason] ?? 'guidanceUnknownConfig';
     return adoptText(unknownKey, { count });
   }
-  const key = (kind === 'credential' && reasonGuidanceKeys[reason]) || guidanceKeys[kind];
+  const key =
+    writeGuidanceKeys[reason] ??
+    ((kind === 'credential' && reasonGuidanceKeys[reason]) || guidanceKeys[kind]);
   return key ? adoptText(key, { count }) : copy[locale()].guidanceFallback;
 };
 /** adoptBlockerText explains one strategy refusal. */

@@ -734,7 +734,7 @@ describe('ModelPricesPage price action scope isolation', () => {
     });
 
     expect(mocks.notify).toHaveBeenCalledWith(
-      'usage_service_errors.model_price_structure_locked_by_usage_archive',
+      'model_prices.structure_locked_by_usage_archive',
       'error'
     );
     expect(notifiedWith('usage_stats.model_price_saved')).toBe(false);
@@ -771,7 +771,7 @@ describe('ModelPricesPage price action scope isolation', () => {
       await Promise.resolve();
     });
     expect(mocks.notify).toHaveBeenCalledWith(
-      'usage_service_errors.model_price_structure_locked_by_usage_archive',
+      'model_prices.structure_locked_by_usage_archive',
       'error'
     );
     expect(notifiedWith('model_prices.candidate_confirmed')).toBe(false);
@@ -1172,6 +1172,111 @@ describe('ModelPricesPage price action scope isolation', () => {
     );
   });
 
+  it.each([
+    [
+      Object.assign(new Error('raw backend structure lock error'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_structure_locked_by_usage_archive',
+      }),
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      {
+        response: {
+          status: 409,
+          data: {
+            code: 'model_price_structure_locked_by_usage_archive',
+            error: 'structure locked',
+          },
+        },
+      },
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_stats.model_price_sync_failed: usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Upstream gateway timeout'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'request_failed',
+      }),
+      'usage_stats.model_price_sync_failed: Upstream gateway timeout',
+    ],
+    [
+      Object.assign(new Error('pricing catalog upstream 503'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'model_price_sync_failed',
+      }),
+      'usage_stats.model_price_sync_failed: pricing catalog upstream 503',
+    ],
+    [
+      new Error('model_price_sync_requires_usage_service'),
+      'usage_stats.model_price_sync_failed: usage_stats.model_price_sync_requires_usage_service',
+    ],
+    [new Error('Sync failed'), 'usage_stats.model_price_sync_failed: Sync failed'],
+  ])(
+    'maps syncModelPrices errors with structured archive-lock and upstream detail handling: %#',
+    async (error, expectedNotification) => {
+      mocks.availability = {
+        modelPricesAvailable: true,
+        managerServiceBase: 'http://manager.local',
+      };
+      mocks.prices = { 'tiered-model': tieredPrice() };
+      await mountAndSettle();
+
+      mocks.sync.mockRejectedValueOnce(error);
+
+      await clickBySpanLabel('usage_stats.model_price_sync');
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mocks.notify).toHaveBeenCalledWith(expectedNotification, 'error');
+      expect(mocks.attention.acknowledgeSnapshot).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Internal Server Error'), {
+        name: 'UsageServiceApiError',
+        status: 500,
+        code: 'request_failed',
+      }),
+      'usage_service_errors.request_failed',
+    ],
+  ])('maps structured usage service save errors cleanly: %#', async (error, expectedNotification) => {
+    mocks.prices = { 'tiered-model': tieredPrice() };
+    await mountAndSettle();
+    await act(async () => {
+      renderer.root.findAllByProps({ 'aria-label': 'common.edit' })[0].props.onClick();
+    });
+    mocks.save.mockRejectedValueOnce(error);
+    await clickBySpanLabel('common.save');
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mocks.notify).toHaveBeenCalledWith(expectedNotification, 'error');
+    expect(hasDraftEditor()).toBe(true);
+  });
+
   it('omits the legacy back_to_monitoring link and renders a unified PageControlBar', async () => {
     mocks.availability = {
       modelPricesAvailable: true,
@@ -1399,5 +1504,137 @@ describe('ModelPricesPage runtime discovery and attention integration', () => {
       'model_prices.sync_runtime_discovery_failed_empty',
       'warning'
     );
+  });
+});
+
+describe('ModelPricesPage UI state persistence and deep-link protection', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  let store: Map<string, string>;
+
+  beforeEach(() => {
+    store = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    };
+  });
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  });
+
+  it('persists pageSize across remounts', async () => {
+    const manyModels = Object.fromEntries(
+      Array.from({ length: 60 }, (_, index) => [
+        `model-${String(index + 1).padStart(2, '0')}`,
+        tieredPrice(),
+      ])
+    );
+    mocks.prices = manyModels;
+
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+
+    const footer = renderer.root.findByType(PaginationFooter);
+    expect(footer.props.pageSize).toBe(50);
+    await act(async () => {
+      footer.props.onPageSizeChange?.(20);
+    });
+    expect(renderer.root.findByType(PaginationFooter).props.pageSize).toBe(20);
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toMatchObject({
+      pageSize: 20,
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    expect(renderer.root.findByType(PaginationFooter).props.pageSize).toBe(20);
+  });
+
+  it('does not overwrite saved filter when opened or navigated with ?filter= until user changes filter tab', async () => {
+    const manyModels = Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [
+        `model-${String(index + 1).padStart(2, '0')}`,
+        tieredPrice(),
+      ])
+    );
+    mocks.prices = manyModels;
+    mocks.attention.runtimeModels = ['missing-runtime-model'];
+    store.set(
+      'modelPricesPage.uiState',
+      JSON.stringify({
+        search: 'model',
+        filter: 'saved',
+        pageSize: 50,
+      })
+    );
+    mocks.searchParams = new URLSearchParams('filter=missing');
+
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+
+    expect(renderer.root.findByType(SegmentedTabs).props.activeTab).toBe('missing');
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toEqual({
+      search: 'model',
+      filter: 'saved',
+      pageSize: 50,
+    });
+
+    // Updating search or pageSize must NOT overwrite the user's saved filter.
+    const searchInput = renderer.root
+      .findAllByType(Input)
+      .find((input) => input.props.placeholder === 'model_prices.search_placeholder');
+    await act(async () => {
+      searchInput?.props.onChange({ target: { value: 'missing-runtime' } });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toEqual({
+      search: 'missing-runtime',
+      filter: 'saved',
+      pageSize: 50,
+    });
+
+    // Navigating to another ?filter= param must also preserve saved filter.
+    mocks.searchParams = new URLSearchParams('filter=candidates');
+    await act(async () => {
+      renderer.update(<ModelPricesPage />);
+    });
+    expect(renderer.root.findByType(SegmentedTabs).props.activeTab).toBe('candidates');
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('saved');
+
+    // Explicitly clicking the active URL-overridden tab button persists it immediately.
+    const candidatesTabButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props.id === 'model-prices-filter-candidates');
+    expect(candidatesTabButton).toBeDefined();
+    await act(async () => {
+      candidatesTabButton?.props.onClick({ preventDefault: vi.fn() });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('candidates');
+
+    // Clicking another filter tab button persists the user's new choice.
+    const allTabButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props.id === 'model-prices-filter-all');
+    expect(allTabButton).toBeDefined();
+    await act(async () => {
+      allTabButton?.props.onClick({ preventDefault: vi.fn() });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('all');
   });
 });

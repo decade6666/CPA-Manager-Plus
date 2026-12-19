@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -77,13 +78,19 @@ func cpampLegacyClientKeyWriteReplaced(path, method string) bool {
 	}
 	trimmed := strings.TrimRight(path, "/")
 	switch trimmed {
-	case "/v0/management/api-keys", "/v0/management/api-key-aliases", "/v0/management/config.yaml", "/v0/management/config":
+	case "/v0/management/api-keys",
+		"/v0/management/api-key-aliases",
+		"/v0/management/config.yaml",
+		"/v0/management/config",
+		"/v8/management/config/access/api-keys",
+		"/v8/management/config.yaml",
+		"/v8/management/config",
+		"/v8/management/config/observability/usage/usage-statistics-enabled":
 		return true
 	default:
 		return strings.HasPrefix(trimmed, "/v0/management/api-key-aliases/")
 	}
 }
-
 // writeLegacyRefusal answers one legacy-bridge refusal locally. Nothing is
 // forwarded, so a refused code costs the user's CPA no request.
 func writeLegacyRefusal(w http.ResponseWriter, code string) {
@@ -103,14 +110,14 @@ func externalLegacyReplacedWrite(path, method string) bool {
 	}
 	trimmed := strings.TrimRight(path, "/")
 	switch trimmed {
-	case "/v0/management/api-keys", "/v0/management/api-key-aliases", "/v0/management/config.yaml":
+	case "/v0/management/api-keys",
+		"/v0/management/api-key-aliases",
+		"/v0/management/config.yaml",
+		"/v8/management/config/access/api-keys",
+		"/v8/management/config.yaml",
+		"/v8/management/config/observability/usage/usage-statistics-enabled":
 		return true
 	case "/usage-service/config":
-		// Whole-document PUT rewrites the CPA connection and collector settings
-		// owned by the committed connection, the rebind and `external/usage`,
-		// so editing it here would desync the two. The narrow `PATCH`
-		// (`{"enabled": bool}`) owns only Manager's local request-monitoring
-		// switch and never touches the External CPA.
 		return method != http.MethodPatch
 	default:
 		return strings.HasPrefix(trimmed, "/v0/management/api-key-aliases/")
@@ -130,7 +137,12 @@ func externalLegacyLogConfigWrite(path, method string) bool {
 		"/v0/management/debug",
 		"/v0/management/request-log",
 		"/v0/management/logs-max-total-size-mb",
-		"/v0/management/error-logs-max-files":
+		"/v0/management/error-logs-max-files",
+		"/v8/management/config/observability/logs/logging-to-file",
+		"/v8/management/config/observability/logs/debug",
+		"/v8/management/config/observability/logs/request-log",
+		"/v8/management/config/observability/logs/logs-max-total-size-mb",
+		"/v8/management/config/observability/logs/error-logs-max-files":
 		return true
 	default:
 		return false
@@ -156,30 +168,23 @@ var managerLocalManagementFamilySlugs = []string{
 // can still read the blocker. The model list is deliberately absent: it forwards
 // the caller's own header, so it is not a presentation of the saved key.
 func legacyBridgePresentsSavedKey(r *http.Request) bool {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		return false
+	}
 	path := r.URL.Path
 	// The CPA v8 provider API-key endpoints Manager forwards present the saved
 	// management key on canonical GETs (root and whitelisted families) and
 	// canonical PUTs (whitelisted families only). Every other method or path
 	// shape is answered locally with 405/404, so gating it would report a
 	// credential failure for a request that never presents the key.
-	if proxysvc.IsCPAV8APIKeysConfigPath(path) {
-		if !proxysvc.IsCanonicalV8APIKeysConfigRequest(r) {
-			return false
-		}
-		if r.Method == http.MethodGet {
-			return true
-		}
-		_, isFamily := proxysvc.IsCPAV8APIKeysFamilyPath(path)
-		return isFamily && r.Method == http.MethodPut
+	if isCPAMPBridgeExternalConfigWrite(r) {
+		return true
 	}
-	if proxysvc.IsCPAV8ModelsRefreshPath(path) {
-		return r.Method == http.MethodPost && proxysvc.IsCanonicalV8ModelsRefreshRequest(r)
+	if proxysvc.IsCPAV8ManagementPath(path) {
+		return proxysvc.CPAV8ManagementMethodAllowed(path, r.Method) && proxysvc.IsCanonicalV8ManagementRequest(r)
 	}
-	if proxysvc.IsCPAV8CredentialsPath(path) {
-		return r.Method == http.MethodGet && proxysvc.IsCanonicalV8CredentialsRequest(r)
-	}
-	if proxysvc.IsCPAV8OAuthPath(path) {
-		return r.Method == proxysvc.CPAV8OAuthAllowedMethod(path) && proxysvc.IsCanonicalV8OAuthRequest(r)
+	if strings.HasPrefix(path, "/v8/management/") || path == "/v8/management" {
+		return false
 	}
 	cleaned := strings.TrimRight(path, "/")
 	if cleaned == "/v0/resource/plugins" || strings.HasPrefix(cleaned, "/v0/resource/plugins/") {
@@ -207,6 +212,9 @@ func legacyBridgePresentsSavedKey(r *http.Request) bool {
 // boundary without holding legacyCredentialGate across non-CPA catalog fetches,
 // retry backoffs, run leases, or local SQLite transactions.
 func legacyBridgeServicePresentsSavedKey(r *http.Request) bool {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		return false
+	}
 	if r == nil || r.URL == nil {
 		return false
 	}
@@ -258,7 +266,7 @@ const (
 // and returns the record it decided from, so the gated path does not read the same
 // row twice.
 func (a *freshApplication) externalLegacyDecision(r *http.Request) (externalLegacyDecision, freshstore.Record) {
-	if a == nil || a.store == nil || r == nil || r.URL == nil {
+	if a == nil || a.store == nil || r == nil || r.URL == nil || !proxysvc.IsCanonicalProxyRequest(r) {
 		return legacyDecisionPassthrough, freshstore.Record{}
 	}
 	presents := legacyBridgePresentsSavedKey(r)
@@ -319,6 +327,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		decision, _ := app.externalLegacyDecision(r)
 		switch decision {
 		case legacyDecisionReplacedWrite:
@@ -433,8 +446,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 			grant   externalReadGrant
 			install freshkeyapply.ExternalInstall
 		)
+		isPluginRoute := proxysvc.IsCPAV8PluginRoutePath(r.URL.Path)
 		snapshotCtx := withFreshRecordSnapshot(ctx, record)
-		snapshotCtx = app.withExternalSavedCredentialGate(snapshotCtx)
+		if !isPluginRoute {
+			snapshotCtx = app.withExternalSavedCredentialGate(snapshotCtx)
+		}
 		if app.externalSource != nil {
 			resolvedGrant, resolvedInstall, targetErr := app.externalReadTargetFor(snapshotCtx, record)
 			if targetErr != nil {
@@ -478,6 +494,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 		if isCPAMPBridgeExternalConfigWrite(r) {
 			gate.release()
 			writeLegacyRefusal(w, externalLegacyWriteReplaced)
+			return
+		}
+		if isPluginRoute {
+			gate.release()
+			next.ServeHTTP(w, r.WithContext(snapshotCtx))
 			return
 		}
 		markContext, mark := proxysvc.WithSavedKeyMark(snapshotCtx)
@@ -617,10 +638,12 @@ func (a *freshApplication) externalCredentialHoldBudget(path string) time.Durati
 //
 // `api-call` forwards an arbitrary provider request. `oauth-callback` and CPA
 // v8 `/v8/management/oauth/callback` exchange an authorization code for tokens
-// at the provider, and that exchange is the provider's latency too.
 func externalLegacyWaitsOnProvider(path string) bool {
 	switch strings.TrimRight(path, "/") {
-	case "/v0/management/api-call", "/v0/management/oauth-callback", "/v8/management/oauth/callback":
+	case "/v0/management/api-call",
+		"/v0/management/oauth-callback",
+		"/v8/management/oauth/callback",
+		"/v8/management/requests/api-call":
 		return true
 	default:
 		return false
@@ -919,6 +942,11 @@ func writeExternalAuthorityUnavailable(w http.ResponseWriter) {
 // verification at the Fresh boundary while reusing the original business
 // services and response shapes.
 func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation, resource string) {
+	if !proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if a.legacy == nil {
 		http.Error(w, "resource unavailable", http.StatusServiceUnavailable)
 		return
@@ -952,9 +980,15 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 		clone := r.Clone(r.Context())
 		clone.URL = parsed
 		clone.RequestURI = parsed.RequestURI()
+		if !proxysvc.IsCanonicalProxyRequest(clone) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		if isCommittedExternalStrategy(op.Strategy) &&
-			strings.TrimRight(parsed.Path, "/") == "/v0/management/config" &&
-			r.Method != http.MethodGet && r.Method != http.MethodHead {
+			(strings.TrimRight(parsed.Path, "/") == "/v0/management/config" || strings.TrimRight(parsed.Path, "/") == "/v8/management/config") &&
+			r.Method != http.MethodGet &&
+			r.Method != http.MethodHead {
 			clone = clone.WithContext(withCPAMPBridgeExternalConfigWrite(clone.Context()))
 		}
 		if sanitizer := bridgedReadSanitizer(parsed.Path, r.Method); sanitizer != nil {
@@ -998,6 +1032,11 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 	clone := r.Clone(r.Context())
 	clone.URL = parsed
 	clone.RequestURI = parsed.RequestURI()
+	if !proxysvc.IsCanonicalProxyRequest(clone) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	a.serveLegacyResource(w, r, clone, op, strings.TrimPrefix(parsed.Path, "/"))
 }
 
@@ -1019,14 +1058,17 @@ func (a *freshApplication) serveLegacyResource(
 	}
 	hasCollectorPatch := false
 	hasEnabledPatch := false
-	if r.Method == http.MethodPatch && clone.Body != nil {
-		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, 4096+1))
-		if readErr != nil || int64(len(rawBody)) > 4096 {
-			w.Header().Set("Connection", "close")
-			_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	if r.Method == http.MethodPatch && clone.Body != nil && clone.Body != http.NoBody &&
+		!managerconfig.HasUnsupportedContentEncoding(clone.Header) &&
+		clone.ContentLength <= managerconfig.MaxPatchBodyBytes {
+		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, managerconfig.MaxPatchBodyBytes+1))
+		if readErr != nil || int64(len(rawBody)) > managerconfig.MaxPatchBodyBytes {
+			managerconfig.CloseUnreadBody(w, clone)
 			_ = clone.Body.Close()
-			if readErr == nil {
-				clone.Body = io.NopCloser(io.MultiReader(bytes.NewReader(rawBody), clone.Body))
+			if readErr != nil {
+				clone.Body = preReadErrorBody{err: readErr}
+			} else {
+				clone.Body = io.NopCloser(bytes.NewReader(rawBody))
 			}
 		} else {
 			_ = clone.Body.Close()
@@ -1095,6 +1137,14 @@ func (r *legacyStatusRecorder) Flush() {
 	}
 }
 
+type preReadErrorBody struct {
+	err error
+}
+
+func (b preReadErrorBody) Read([]byte) (int, error) { return 0, b.err }
+
+func (b preReadErrorBody) Close() error { return nil }
+
 const maxBridgedSanitizedBodyBytes = 16 << 20
 
 type bridgePayloadSanitizer func([]byte) (sanitized []byte, contentType string, err error)
@@ -1106,9 +1156,11 @@ func bridgedReadSanitizer(path, method string) bridgePayloadSanitizer {
 	switch strings.TrimRight(path, "/") {
 	case "/v0/management/api-keys":
 		return sanitizeBridgedAPIKeysJSON
-	case "/v0/management/config":
+	case "/v8/management/config/access/api-keys":
+		return sanitizeBridgedV8AccessAPIKeysJSON
+	case "/v0/management/config", "/v8/management/config":
 		return sanitizeBridgedConfigJSON
-	case "/v0/management/config.yaml":
+	case "/v0/management/config.yaml", "/v8/management/config.yaml":
 		return sanitizeBridgedConfigYAML
 	default:
 		return nil
@@ -1128,16 +1180,35 @@ func decodeStrictJSONObject(raw []byte) (map[string]json.RawMessage, error) {
 		return nil, errors.New("expected JSON object")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	var doc map[string]json.RawMessage
-	if err := dec.Decode(&doc); err != nil {
-		return nil, err
+	openTok, err := dec.Token()
+	if err != nil || openTok != json.Delim('{') {
+		return nil, errors.New("expected JSON object")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
+	doc := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("expected JSON object key")
+		}
+		if _, duplicate := doc[key]; duplicate {
+			return nil, errors.New("duplicate JSON object key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		doc[key] = val
+	}
+	closeTok, err := dec.Token()
+	if err != nil || closeTok != json.Delim('}') {
+		return nil, errors.New("expected JSON object closer")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("unexpected trailing JSON data")
-	}
-	if doc == nil {
-		return nil, errors.New("expected non-null JSON object")
 	}
 	return doc, nil
 }
@@ -1183,13 +1254,61 @@ func sanitizeBridgedAPIKeysJSON(raw []byte) ([]byte, string, error) {
 	return encoded, "application/json", nil
 }
 
-func validateBridgedClientKeyArrayOrNull(raw json.RawMessage) error {
+func sanitizeBridgedV8AccessAPIKeysJSON(raw []byte) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, "", errors.New("empty access api-keys JSON payload")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return []byte("[]"), "application/json", nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var keys []string
+	if err := dec.Decode(&keys); err != nil {
+		return nil, "", err
+	}
+	if keys == nil {
+		return nil, "", errors.New("access api-keys payload must be a JSON array")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, "", errors.New("unexpected trailing tokens in access api-keys JSON")
+	}
+	return []byte("[]"), "application/json", nil
+}
+
+func extractBridgedJSONClientKeys(raw json.RawMessage, dst map[string]struct{}) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	var keys []string
-	return json.Unmarshal(trimmed, &keys)
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('[') {
+		return errors.New("expected JSON string array for client api-keys")
+	}
+	for dec.More() {
+		elem, err := dec.Token()
+		if err != nil {
+			return errors.New("expected JSON string array for client api-keys")
+		}
+		s, ok := elem.(string)
+		if !ok {
+			return errors.New("expected string item in client api-keys JSON array")
+		}
+		if trimmedKey := strings.TrimSpace(s); trimmedKey != "" {
+			dst[s] = struct{}{}
+			dst[trimmedKey] = struct{}{}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim(']') {
+		return errors.New("expected JSON string array for client api-keys")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing tokens in client api-keys JSON array")
+	}
+	return nil
 }
 
 func sanitizeBridgedConfigJSON(raw []byte) ([]byte, string, error) {
@@ -1197,6 +1316,7 @@ func sanitizeBridgedConfigJSON(raw []byte) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	secrets := map[string]struct{}{}
 	hasAccessObject := false
 	for key, accessRaw := range doc {
 		if !strings.EqualFold(key, "access") {
@@ -1213,7 +1333,7 @@ func sanitizeBridgedConfigJSON(raw []byte) ([]byte, string, error) {
 		hasAccessObject = true
 		for subKey, subRaw := range accessMap {
 			if strings.EqualFold(subKey, "api-keys") || strings.EqualFold(subKey, "apikeys") {
-				if err := validateBridgedClientKeyArrayOrNull(subRaw); err != nil {
+				if err := extractBridgedJSONClientKeys(subRaw, secrets); err != nil {
 					return nil, "", err
 				}
 				accessMap[subKey] = json.RawMessage("[]")
@@ -1239,7 +1359,7 @@ func sanitizeBridgedConfigJSON(raw []byte) ([]byte, string, error) {
 				}
 				continue
 			}
-			if err := validateBridgedClientKeyArrayOrNull(valRaw); err != nil {
+			if err := extractBridgedJSONClientKeys(valRaw, secrets); err != nil {
 				return nil, "", err
 			}
 			doc[key] = json.RawMessage("[]")
@@ -1250,6 +1370,22 @@ func sanitizeBridgedConfigJSON(raw []byte) ([]byte, string, error) {
 	}
 	if !matched && !hasAccessObject {
 		doc["api-keys"] = json.RawMessage("[]")
+	}
+	if len(secrets) > 0 {
+		for key, valRaw := range doc {
+			var decoded any
+			dec := json.NewDecoder(bytes.NewReader(valRaw))
+			dec.UseNumber()
+			if err := dec.Decode(&decoded); err != nil {
+				return nil, "", err
+			}
+			scrubbed := scrubResolvedYAMLSecrets(decoded, secrets)
+			encodedVal, err := json.Marshal(scrubbed)
+			if err != nil {
+				return nil, "", err
+			}
+			doc[key] = encodedVal
+		}
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
@@ -1289,20 +1425,6 @@ func countYAMLNodesBounded(node *yaml.Node, budget int) (int, bool) {
 	return total, true
 }
 
-func yamlTreeHasAnchorsOrAliases(node *yaml.Node) bool {
-	if node == nil {
-		return false
-	}
-	if node.Kind == yaml.AliasNode || node.Anchor != "" {
-		return true
-	}
-	for _, child := range node.Content {
-		if yamlTreeHasAnchorsOrAliases(child) {
-			return true
-		}
-	}
-	return false
-}
 
 func collectStringSliceElements(val any, dst map[string]struct{}) bool {
 	if val == nil {
@@ -1377,7 +1499,7 @@ func scrubResolvedYAMLSecrets(val any, secrets map[string]struct{}) any {
 func sanitizeBridgedConfigYAML(raw []byte) ([]byte, string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return []byte("{}\n"), "application/yaml; charset=utf-8", nil
+		return nil, "", errors.New("empty config.yaml payload")
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(trimmed))
 	var doc yaml.Node
@@ -1395,9 +1517,6 @@ func sanitizeBridgedConfigYAML(raw []byte) ([]byte, string, error) {
 		return nil, "", errors.New("config.yaml exceeds maximum YAML node budget")
 	}
 	root := doc.Content[0]
-	if root.Kind == yaml.ScalarNode && (root.Tag == "!!null" || root.Value == "") {
-		return []byte("{}\n"), "application/yaml; charset=utf-8", nil
-	}
 	if root.Kind != yaml.MappingNode {
 		return nil, "", errors.New("expected mapping root in config.yaml")
 	}
@@ -1410,7 +1529,7 @@ func sanitizeBridgedConfigYAML(raw []byte) ([]byte, string, error) {
 		return nil, "", err
 	}
 	if resolved == nil {
-		return []byte("{}\n"), "application/yaml; charset=utf-8", nil
+		return nil, "", errors.New("expected non-null mapping root in config.yaml")
 	}
 
 	secrets := map[string]struct{}{}
@@ -1447,7 +1566,7 @@ func sanitizeBridgedConfigYAML(raw []byte) ([]byte, string, error) {
 			}
 		}
 	}
-	if len(secrets) > 0 && yamlTreeHasAnchorsOrAliases(&doc) {
+	if len(secrets) > 0 {
 		scrubResolvedYAMLSecrets(resolved, secrets)
 	}
 
@@ -1524,6 +1643,7 @@ func isAllowedBridgedErrorMessage(msg string) bool {
 	case "unauthorized",
 		"forbidden",
 		"not found",
+		"not_found",
 		"method not allowed",
 		"bad request",
 		"conflict",
@@ -1547,6 +1667,7 @@ func safeBridgedErrorPayload(raw []byte) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
+	rebuilt := make(map[string]string, len(doc))
 	for k, v := range doc {
 		var str string
 		if json.Unmarshal(v, &str) != nil || len(str) > 256 {
@@ -1568,8 +1689,13 @@ func safeBridgedErrorPayload(raw []byte) ([]byte, bool) {
 		default:
 			return nil, false
 		}
+		rebuilt[k] = str
 	}
-	return trimmed, true
+	encoded, err := json.Marshal(rebuilt)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
 }
 
 func (w *bridgeSanitizingResponseWriter) Header() http.Header {
@@ -1622,6 +1748,40 @@ func (w *bridgeSanitizingResponseWriter) finish(method string) {
 	if status != http.StatusOK {
 		if status < http.StatusBadRequest {
 			response.Error(w.dst, http.StatusBadGateway, errors.New("unexpected upstream management response status"))
+			return
+		}
+		if status == http.StatusNotFound {
+			if w.overflow {
+				response.Error(w.dst, http.StatusBadGateway, errors.New("upstream management response too large"))
+				return
+			}
+			rawBody := w.buf.Bytes()
+			safeBody, ok := safeBridgedErrorPayload(rawBody)
+			if !ok {
+				if bytes.Equal(bytes.TrimSpace(rawBody), []byte("404 page not found")) {
+					copyHeadersPreservingNoStore(w.dst.Header(), w.header)
+					w.dst.Header().Del("Content-Length")
+					w.dst.Header().Del("Content-Encoding")
+					w.dst.Header().Set("Content-Type", "application/json")
+					w.dst.WriteHeader(status)
+					if method != http.MethodHead {
+						_, _ = w.dst.Write([]byte(`{"error":"upstream management error"}`))
+					}
+					return
+				}
+				response.Error(w.dst, http.StatusBadGateway, errors.New("unexpected upstream management 404 response"))
+				return
+			}
+			copyHeadersPreservingNoStore(w.dst.Header(), w.header)
+			w.dst.Header().Del("Content-Length")
+			w.dst.Header().Del("Content-Encoding")
+			if len(safeBody) > 0 && w.dst.Header().Get("Content-Type") == "" {
+				w.dst.Header().Set("Content-Type", "application/json")
+			}
+			w.dst.WriteHeader(status)
+			if method != http.MethodHead && len(safeBody) > 0 {
+				_, _ = w.dst.Write(safeBody)
+			}
 			return
 		}
 		copyHeadersPreservingNoStore(w.dst.Header(), w.header)
@@ -1685,6 +1845,15 @@ func legacyBridgePathAllowed(resource, method string) bool {
 	}
 	allowed := func(methods ...string) bool {
 		return slices.Contains(methods, method)
+	}
+	if resource == "v8/management/config" {
+		return allowed(http.MethodGet, http.MethodPut)
+	}
+	if resource == "v8/management/config/access/api-keys" {
+		return allowed(http.MethodGet, http.MethodPut, http.MethodPatch, http.MethodDelete)
+	}
+	if resource == "v8/management" || strings.HasPrefix(resource, "v8/management/") {
+		return proxysvc.CPAV8ManagementMethodAllowed("/"+resource, method)
 	}
 	switch resource {
 	case "usage-service/info":
@@ -1753,6 +1922,8 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodPost)
 	case "v0/management/dashboard/summary", "v0/management/usage", "v0/management/usage/export", "v0/management/usage/maintenance", "v0/management/model-prices/usage-summary", "v0/management/model-prices/runtime-models":
 		return allowed(http.MethodGet)
+	case "v0/management/usage/maintenance/repair-hourly-identity":
+		return allowed(http.MethodPost)
 	case "v0/management/usage/archives":
 		return allowed(http.MethodGet, http.MethodPost)
 	case "v0/management/usage/archives/preview":
@@ -1791,20 +1962,6 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodPost)
 	case "v0/management/plugins", "v0/management/plugin-store":
 		return allowed(http.MethodGet)
-	case "v8/management/config/api-keys":
-		return allowed(http.MethodGet)
-	case "v8/management/models/refresh":
-		return allowed(http.MethodPost)
-	case "v8/management/credentials":
-		return allowed(http.MethodGet)
-	case "v8/management/oauth/siwc/bind":
-		return allowed(http.MethodPost)
-	case "v8/management/oauth/callback":
-		return allowed(http.MethodPost)
-	case "v8/management/oauth/status":
-		return allowed(http.MethodGet)
-	case "v8/management/oauth/session":
-		return allowed(http.MethodDelete)
 	case "status", "health", "v1/models", "models":
 		return allowed(http.MethodGet)
 	default:
@@ -1813,12 +1970,15 @@ func legacyBridgePathAllowed(resource, method string) bool {
 }
 
 func legacyBridgeDynamicPathAllowed(resource, method string, allowed func(...string) bool) bool {
-	if _, ok := proxysvc.IsCPAV8APIKeysFamilyPath("/" + resource); ok {
-		return allowed(http.MethodGet, http.MethodPut)
-	}
 	const management = "v0/management/"
 	if !strings.HasPrefix(resource, management) {
 		return false
+	}
+	if proxysvc.IsCPAPluginManagementPath("/" + resource) {
+		if cpampLegacyClientKeyWriteReplaced("/"+resource, method) {
+			return false
+		}
+		return allowed(http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead)
 	}
 	path := strings.TrimPrefix(resource, management)
 	parts := strings.Split(path, "/")

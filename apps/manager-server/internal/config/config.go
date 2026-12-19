@@ -33,6 +33,8 @@ const (
 	DefaultUsageArchiveRetentionDays          = 30
 	maxUsageArchiveRetentionDays        int64 = math.MaxInt64 / int64(24*time.Hour)
 )
+const EdgeAuthSameOriginCookiesEnvKey = "CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES"
+
 
 type Config struct {
 	HTTPAddr       string
@@ -45,11 +47,13 @@ type Config struct {
 	// explicitly configured but unreadable/empty secret for Fresh admission.
 	AdminAuthorityConfigured           bool
 	DataKey                            string
+	DataKeySourceFile                  string
 	DataKeyPath                        string
 	RuntimeURL                         string
 	RuntimeTokenFile                   string
 	RuntimeDataDir                     string
 	RuntimeJournalPath                 string
+	PublicOrigin                       string
 	CollectorMode                      string
 	Queue                              string
 	PopSide                            string
@@ -60,6 +64,7 @@ type Config struct {
 	PanelPath                          string
 	CORSOrigins                        []string
 	TLSSkipVerify                      bool
+	EdgeAuthSameOriginCookies          bool
 	QuotaCooldownEnabled               bool
 	AccountActionsEnabled              bool
 	AccountActionsAutoDisable          bool
@@ -103,6 +108,7 @@ type fileConfig struct {
 	PanelPath                    string   `json:"panelPath,omitempty"`
 	CORSOrigins                  []string `json:"corsOrigins,omitempty"`
 	TLSSkipVerify                bool     `json:"tlsSkipVerify,omitempty"`
+	EdgeAuthSameOriginCookies    bool     `json:"edgeAuthSameOriginCookies,omitempty"`
 	QuotaCooldownEnabled         bool     `json:"quotaCooldownEnabled,omitempty"`
 	AccountActionsEnabled        bool     `json:"accountActionsEnabled,omitempty"`
 	AccountActionsAutoDisable    bool     `json:"accountActionsAutoDisable,omitempty"`
@@ -155,11 +161,12 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	} else if cfgDir != "" {
 		dataDirFallback = resolveConfigPath("./data", cfgDir)
 	}
-	dataDir := env("USAGE_DATA_DIR", dataDirFallback)
-	dataDirExplicit := hasEnv("USAGE_DATA_DIR") || strings.TrimSpace(cfgFile.DataDir) != ""
+	hasDataDirEnv := hasEnv("USAGE_DATA_DIR") || hasEnv("CPAMP_DATA_DIR")
+	dataDir := envWithFallback("USAGE_DATA_DIR", "CPAMP_DATA_DIR", dataDirFallback)
+	dataDirExplicit := hasDataDirEnv || strings.TrimSpace(cfgFile.DataDir) != ""
 
 	dbPathFallback := filepath.Join(dataDir, "usage.sqlite")
-	if !hasEnv("USAGE_DATA_DIR") && cfgFile.DBPath != "" {
+	if !hasDataDirEnv && cfgFile.DBPath != "" {
 		dbPathFallback = resolveConfigPath(cfgFile.DBPath, cfgDir)
 	}
 	dbPath := env("USAGE_DB_PATH", dbPathFallback)
@@ -198,6 +205,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	if dataKeyPath == "" {
 		dataKeyPath = filepath.Join(dataDir, "data.key")
 	}
+	dataKeyValue, dataKeySourceFile := readSecretWithFallbackSource("CPAMP_DATA_KEY", "CPA_MANAGER_DATA_KEY", "CPAMP_DATA_KEY_FILE", "CPA_MANAGER_DATA_KEY_FILE", dataKeyFile)
 
 	return Config{
 		HTTPAddr:                     env("HTTP_ADDR", stringFallback(cfgFile.HTTPAddr, "0.0.0.0:18317")),
@@ -207,12 +215,14 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		ManagementKey:                readSecret("CPA_MANAGEMENT_KEY", "CPA_MANAGEMENT_KEY_FILE", managementKeyFile),
 		AdminKey:                     readSecretWithFallback("CPAMP_ADMIN_KEY", "CPA_MANAGER_ADMIN_KEY", "CPAMP_ADMIN_KEY_FILE", "CPA_MANAGER_ADMIN_KEY_FILE", adminKeyFile),
 		AdminAuthorityConfigured:     adminAuthorityConfigured,
-		DataKey:                      readSecretWithFallback("CPAMP_DATA_KEY", "CPA_MANAGER_DATA_KEY", "CPAMP_DATA_KEY_FILE", "CPA_MANAGER_DATA_KEY_FILE", dataKeyFile),
+		DataKey:                      dataKeyValue,
+		DataKeySourceFile:            dataKeySourceFile,
 		DataKeyPath:                  envWithFallback("CPAMP_DATA_KEY_PATH", "CPA_MANAGER_DATA_KEY_PATH", dataKeyPath),
 		RuntimeURL:                   strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_URL")),
 		RuntimeTokenFile:             strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_TOKEN_FILE")),
 		RuntimeDataDir:               resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_DATA_DIR")),
 		RuntimeJournalPath:           resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_JOURNAL_PATH")),
+		PublicOrigin:                 strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN")),
 		CollectorMode:                normalizeCollectorMode(env("USAGE_COLLECTOR_MODE", stringFallback(cfgFile.CollectorMode, "auto"))),
 		Queue:                        env("USAGE_RESP_QUEUE", stringFallback(cfgFile.Queue, "usage")),
 		PopSide:                      env("USAGE_RESP_POP_SIDE", stringFallback(cfgFile.PopSide, "right")),
@@ -248,6 +258,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 			"USAGE_ARCHIVE_RETENTION_ENABLED",
 			cfgFile.UsageArchiveRetentionEnabled,
 		),
+		EdgeAuthSameOriginCookies:          envBool(EdgeAuthSameOriginCookiesEnvKey, cfgFile.EdgeAuthSameOriginCookies),
 		UsageArchiveRetentionDays:          usageArchiveRetentionDays,
 		UsageArchiveRetentionEnvSet:        hasEnv("USAGE_ARCHIVE_RETENTION_ENABLED") && hasEnv("USAGE_ARCHIVE_RETENTION_DAYS"),
 		UsageArchiveRetentionEnabledEnvSet: hasEnv("USAGE_ARCHIVE_RETENTION_ENABLED"),
@@ -367,7 +378,7 @@ func loadFileConfig(options LoadOptions) (fileConfig, string, error) {
 	if err != nil || ok {
 		return cfg, cfgDir, err
 	}
-	if hasEnv("USAGE_DATA_DIR") || hasEnv("USAGE_DB_PATH") {
+	if hasEnv("USAGE_DATA_DIR") || hasEnv("CPAMP_DATA_DIR") || hasEnv("USAGE_DB_PATH") {
 		return fileConfig{}, "", nil
 	}
 	if !options.CreateDefaultConfig {
@@ -553,6 +564,12 @@ func envBool(key string, fallback bool) bool {
 	return value == "1" || value == "true" || value == "yes" || value == "on"
 }
 
+// EdgeAuthSameOriginCookiesFromEnv reports whether the operator explicitly
+// enabled same-origin edge-auth cookie forwarding via environment variable.
+func EdgeAuthSameOriginCookiesFromEnv() bool {
+	return envBool(EdgeAuthSameOriginCookiesEnvKey, false)
+}
+
 func stringFallback(value string, fallback string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -619,15 +636,42 @@ func readSecret(envKey string, fileEnvKey string, defaultFile string) string {
 }
 
 func readSecretWithFallback(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultFile string) string {
+	value, _ := readSecretWithFallbackSource(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultFile)
+	return value
+}
+
+func readSecretWithFallbackSource(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultPath string) (string, string) {
 	if value := strings.TrimSpace(os.Getenv(primaryEnvKey)); value != "" {
-		return value
+		return value, ""
 	}
 	if path := strings.TrimSpace(os.Getenv(primaryFileEnvKey)); path != "" {
-		data, err := os.ReadFile(path)
+		content, err := os.ReadFile(path)
 		if err != nil {
-			return ""
+			return "", ""
 		}
-		return strings.TrimSpace(string(data))
+		trimmed := strings.TrimSpace(string(content))
+		if trimmed == "" {
+			return "", ""
+		}
+		return trimmed, path
 	}
-	return readSecret(legacyEnvKey, legacyFileEnvKey, defaultFile)
+	if value := strings.TrimSpace(os.Getenv(legacyEnvKey)); value != "" {
+		return value, ""
+	}
+	path := strings.TrimSpace(os.Getenv(legacyFileEnvKey))
+	if path == "" {
+		path = strings.TrimSpace(defaultPath)
+	}
+	if path == "" {
+		return "", ""
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	trimmed := strings.TrimSpace(string(content))
+	if trimmed == "" {
+		return "", ""
+	}
+	return trimmed, path
 }

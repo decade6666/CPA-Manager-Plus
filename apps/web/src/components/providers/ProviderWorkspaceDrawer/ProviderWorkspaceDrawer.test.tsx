@@ -10,6 +10,7 @@ import {
   isPersistedOpenAIKeyEntry,
   markPersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
+import { attachDiscoveryCompleteness } from '@/services/api/models';
 
 const mocks = vi.hoisted(() => ({
   getGeminiKeys: vi.fn(),
@@ -4117,5 +4118,874 @@ describe('ProviderWorkspaceDrawer', () => {
     });
     expect(extractText(renderer.root)).not.toContain('#1');
     expect(extractText(renderer.root)).toContain('#2');
+  });
+  it.each([
+    'gpt-6.1-terra',
+    'gpt-6.1-sol',
+    'openai:gpt-5.4',
+    'ft:gpt-5-mini:org:custom:id',
+    'o3-mini@latest',
+  ])('tests OpenAI model %s directly with max_completion_tokens in connectivity tab', async (model) => {
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'official-test',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKeyEntries: [markPersistedOpenAIKeyEntry({ apiKey: 'test-key' }, 0)],
+          models: [{ name: model }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    const singleLabel = i18n.t('ai_providers.test_single_key_btn', { defaultValue: '测试' });
+    const singleButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => extractText(btn).trim() === singleLabel);
+    expect(singleButton).toBeDefined();
+    await act(async () => {
+      await singleButton!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({ timeout: 30_000 });
+    const body = JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data);
+    expect(body).toMatchObject({ model, max_completion_tokens: 128 });
+    expect(body).not.toHaveProperty('max_tokens');
+    expect(extractText(renderer.root)).toContain('HTTP 200');
+  });
+
+  it.each(['gpt-4o', 'gpt-4.1'])(
+    'preserves max_tokens: 5 for legacy OpenAI model %s in connectivity tab',
+    async (model) => {
+      const rows = buildProviderRows({
+        gemini: [],
+        codex: [],
+        claude: [],
+        xai: [],
+        vertex: [],
+        openai: [
+          {
+            name: 'legacy-test',
+            baseUrl: 'https://api.openai.com/v1',
+            apiKeyEntries: [markPersistedOpenAIKeyEntry({ apiKey: 'test-key' }, 0)],
+            models: [{ name: model }],
+          },
+        ],
+        usageByProvider: emptyUsageByProvider,
+      });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={rows[0]}
+            initialTab="connectivity"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        );
+      });
+      renderers.push(renderer);
+      await flush();
+
+      const singleLabel = i18n.t('ai_providers.test_single_key_btn', { defaultValue: '测试' });
+      const singleButton = renderer.root
+        .findAllByType('button')
+        .find((btn) => extractText(btn).trim() === singleLabel);
+      expect(singleButton).toBeDefined();
+      await act(async () => {
+        await singleButton!.props.onClick();
+      });
+      await flush();
+
+      expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+      expect(mocks.apiCallRequest.mock.calls[0][1]).toEqual({ timeout: 30_000 });
+      const body = JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data);
+      expect(body).toMatchObject({ model, max_tokens: 5 });
+      expect(body).not.toHaveProperty('max_completion_tokens');
+      expect(extractText(renderer.root)).toContain('HTTP 200');
+    }
+  );
+
+  it('retries modern OpenAI model with max_tokens: 5 in connectivity tab when provider rejects max_completion_tokens', async () => {
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'compat-fallback',
+          baseUrl: 'https://compat.example/v1',
+          apiKeyEntries: [markPersistedOpenAIKeyEntry({ apiKey: 'test-key' }, 0)],
+          models: [{ name: 'gpt-6.1-sol' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: { error: { message: "Unknown parameter 'max_completion_tokens'" } },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    const singleLabel = i18n.t('ai_providers.test_single_key_btn', { defaultValue: '测试' });
+    const singleButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => extractText(btn).trim() === singleLabel);
+    await act(async () => {
+      await singleButton!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
+      model: 'gpt-6.1-sol',
+      max_completion_tokens: 128,
+    });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).toMatchObject({
+      model: 'gpt-6.1-sol',
+      max_tokens: 5,
+    });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[1][0].data)).not.toHaveProperty(
+      'max_completion_tokens'
+    );
+    expect(extractText(renderer.root)).toContain('HTTP 200');
+  });
+
+  it('tests all OpenAI keys including keyless and retries aliased models with max_completion_tokens: 128', async () => {
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'official-batch',
+          prefix: 'prod',
+          baseUrl: 'https://api.openai.com/v1',
+          headers: { 'X-Org': 'org-1' },
+          apiKeyEntries: [
+            markPersistedOpenAIKeyEntry({ apiKey: 'k1', proxyUrl: 'http://p1:8080' }, 0),
+            markPersistedOpenAIKeyEntry({ apiKey: '', proxyUrl: 'socks5://p2:1080' }, 1),
+          ],
+          models: [{ name: 'my-terra', alias: 'fast-terra' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_tokens',
+            code: 'unsupported_parameter',
+            message: 'Use max_completion_tokens instead.',
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_tokens',
+            code: 'unsupported_parameter',
+            message: 'Use max_completion_tokens instead.',
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValue({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    const testAllButton = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.openai_test_all_action', { defaultValue: '一键测试全部密钥' })
+    );
+    expect(testAllButton).toBeDefined();
+    expect(testAllButton!.props.disabled).not.toBe(true);
+    await act(async () => {
+      await testAllButton!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[0][0].data)).toMatchObject({
+      model: 'my-terra',
+      max_tokens: 5,
+    });
+    expect(JSON.parse(mocks.apiCallRequest.mock.calls[2][0].data)).toMatchObject({
+      model: 'my-terra',
+      max_completion_tokens: 128,
+    });
+    expect(mocks.apiCallRequest.mock.calls[2][0]).toMatchObject({
+      proxyUrl: 'http://p1:8080',
+      header: { 'Content-Type': 'application/json', 'X-Org': 'org-1', Authorization: 'Bearer k1' },
+    });
+    expect(mocks.apiCallRequest.mock.calls[2][1]).toEqual({ timeout: 30_000 });
+    expect(mocks.apiCallRequest.mock.calls[3][0]).toMatchObject({
+      authIndex: undefined,
+      proxyUrl: 'socks5://p2:1080',
+      header: { 'Content-Type': 'application/json', 'X-Org': 'org-1' },
+    });
+    expect(mocks.apiCallRequest.mock.calls[3][1]).toEqual({ timeout: 30_000 });
+    expect(extractText(renderer.root)).toContain(
+      i18n.t('ai_providers.openai_test_all_success', { count: 2 })
+    );
+  });
+
+  it('does not retry OpenAI HTTP 401, unsupported_value, timeout, or stale switched-row probes', async () => {
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'error-cases',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKeyEntries: [markPersistedOpenAIKeyEntry({ apiKey: 'test-key' }, 0)],
+          models: [{ name: 'gpt-5.4' }],
+        },
+        {
+          name: 'other-provider',
+          baseUrl: 'https://other.example/v1',
+          apiKeyEntries: [markPersistedOpenAIKeyEntry({ apiKey: 'other-key' }, 0)],
+          models: [{ name: 'gpt-5.4' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    const singleLabel = i18n.t('ai_providers.test_single_key_btn', { defaultValue: '测试' });
+    const getButton = () =>
+      renderer.root
+        .findAllByType('button')
+        .find((btn) => extractText(btn).trim() === singleLabel);
+
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 401,
+      hasStatusCode: true,
+      header: {},
+      body: { error: { message: 'max_completion_tokens not supported' } },
+      bodyText: '',
+    });
+    await act(async () => {
+      await getButton()?.props.onClick();
+    });
+    await flush();
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(extractText(renderer.root)).toContain('HTTP 401');
+
+    mocks.apiCallRequest.mockClear();
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 400,
+      hasStatusCode: true,
+      header: {},
+      body: {
+        error: {
+          param: 'max_completion_tokens',
+          code: 'unsupported_value',
+          message: 'Unsupported value',
+        },
+      },
+      bodyText: '',
+    });
+    await act(async () => {
+      await getButton()?.props.onClick();
+    });
+    await flush();
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(extractText(renderer.root)).toContain('HTTP 400');
+
+    mocks.apiCallRequest.mockClear();
+    mocks.apiCallRequest.mockRejectedValueOnce(new Error('timeout'));
+    await act(async () => {
+      await getButton()?.props.onClick();
+    });
+    await flush();
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    expect(extractText(renderer.root)).toContain(
+      i18n.t('ai_providers.openai_test_timeout', { seconds: 30 })
+    );
+
+    // Switching rows while the initial probe is in flight must suppress any retry attempt.
+    mocks.apiCallRequest.mockClear();
+    const deferredFirst = createDeferred<{
+      statusCode: number;
+      hasStatusCode: boolean;
+      header: Record<string, string[]>;
+      body: unknown;
+      bodyText: string;
+    }>();
+    mocks.apiCallRequest.mockImplementationOnce(() => deferredFirst.promise);
+    act(() => {
+      void getButton()?.props.onClick();
+    });
+    await flush();
+
+    await act(async () => {
+      renderer.update(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[1]}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      deferredFirst.resolve({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: { error: { message: "Unknown parameter 'max_completion_tokens'" } },
+        bodyText: '',
+      });
+    });
+    await flush();
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles entry-level missing-model removal with unknown completeness caution, draft footer semantics, and preserves remaining metadata', async () => {
+    const upstreamList = [{ name: 'gpt-4.1' }, { name: 'gpt-4o-mini' }];
+    mocks.fetchModelsViaApiCall.mockResolvedValueOnce(
+      attachDiscoveryCompleteness(upstreamList, 'unknown')
+    );
+
+    const initialProvider = {
+      name: 'demo-openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKeyEntries: [{ apiKey: 'sk-single-key', proxyUrl: '' }],
+      models: [
+        {
+          name: 'gpt-4.1',
+          alias: 'prod-4.1',
+          forceMapping: true,
+          inputModalities: ['text', 'image'],
+          outputModalities: ['text'],
+        },
+        { name: 'gpt-3.5-turbo', alias: 'production' },
+        { name: 'gpt-3.5-turbo', alias: 'development', inputModalities: ['text'] },
+      ],
+    };
+    mocks.getOpenAIProviders.mockResolvedValue([initialProvider]);
+
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [initialProvider],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="models"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    const fetchBtn = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.fetch_upstream_models_btn', { defaultValue: '从上游 /models 获取' })
+    );
+    await act(async () => {
+      fetchBtn!.props.onClick();
+    });
+    await flush();
+
+    const missingPanel = renderer.root.findByProps({
+      'data-testid': 'drawer-missing-models-panel',
+    });
+    // Unknown completeness renders explicit caution
+    expect(
+      missingPanel.findByProps({ 'data-testid': 'drawer-missing-models-unknown-notice' })
+    ).toBeDefined();
+
+    // Duplicate model names with distinct aliases appear as two separate selectable entries, default unselected
+    const checkboxes = missingPanel
+      .findAllByType('input')
+      .filter((input) => input.props.type === 'checkbox');
+    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes[0].props.checked).toBe(false);
+    expect(checkboxes[1].props.checked).toBe(false);
+
+    // Select only the `production` alias entry and remove it
+    await act(async () => {
+      checkboxes[0].props.onChange({ target: { checked: true } });
+    });
+    const removeBtn = missingPanel.findAllByType('button')[1];
+    expect(removeBtn.props.disabled).toBe(false);
+    await act(async () => {
+      removeBtn.props.onClick();
+    });
+    await flush();
+
+    // Footer clarifies draft mutation and uses "返回映射列表" instead of misleading "取消"
+    const fullDrawerText = extractText(renderer.root);
+    expect(fullDrawerText).toContain(
+      i18n.t('ai_providers.model_discovery_footer_removed_draft_hint', { count: 1 })
+    );
+    expect(findButtonByText(renderer.root, i18n.t('common.cancel'))).toBeUndefined();
+
+    const backButtons = renderer.root
+      .findAllByType('button')
+      .filter((btn) =>
+        extractText(btn).includes(
+          i18n.t('ai_providers.model_discovery_back_btn', { defaultValue: '返回映射列表' })
+        )
+      );
+    expect(backButtons.length).toBeGreaterThanOrEqual(2);
+
+    // Return to mappings and save; verify only the selected entry was removed and remaining metadata preserved
+    await act(async () => {
+      backButtons[backButtons.length - 1].props.onClick();
+    });
+    await flush();
+
+    const updatedProvider = {
+      ...initialProvider,
+      models: [initialProvider.models[0], initialProvider.models[2]],
+    };
+    mocks.getOpenAIProviders
+      .mockResolvedValueOnce([initialProvider])
+      .mockResolvedValueOnce([updatedProvider]);
+
+    const saveBtn = findButtonByText(renderer.root, i18n.t('common.save'));
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      await saveBtn!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.updateOpenAIProvider).toHaveBeenCalledTimes(1);
+    const savedPayload = mocks.updateOpenAIProvider.mock.calls[0][2];
+    expect(savedPayload.models).toEqual([
+      expect.objectContaining({
+        name: 'gpt-4.1',
+        alias: 'prod-4.1',
+        forceMapping: true,
+        inputModalities: ['text', 'image'],
+        outputModalities: ['text'],
+      }),
+      expect.objectContaining({
+        name: 'gpt-3.5-turbo',
+        alias: 'development',
+        inputModalities: ['text'],
+      }),
+    ]);
+  });
+
+  it('removes the last configured model, saves empty model list, and reads back cleanly for OpenAI and Claude', async () => {
+    // 1. OpenAI: removing last model omits `models` on save and reads back with 0 configured models
+    mocks.fetchModelsViaApiCall.mockResolvedValueOnce(
+      attachDiscoveryCompleteness([{ name: 'gpt-4.1' }], 'complete')
+    );
+    const openaiInitial = {
+      name: 'openai-last-model',
+      baseUrl: 'https://api.example.com/v1',
+      apiKeyEntries: [{ apiKey: 'sk-last', proxyUrl: '' }],
+      models: [{ name: 'legacy-only-model', alias: 'legacy' }],
+    };
+    const openaiSaved = {
+      name: 'openai-last-model',
+      baseUrl: 'https://api.example.com/v1',
+      apiKeyEntries: [{ apiKey: 'sk-last', proxyUrl: '' }],
+    };
+    mocks.getOpenAIProviders
+      .mockResolvedValueOnce([openaiInitial])
+      .mockResolvedValueOnce([openaiSaved]);
+
+    const openaiRows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [openaiInitial],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let openaiRenderer!: ReactTestRenderer;
+    await act(async () => {
+      openaiRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={openaiRows[0]}
+          initialTab="models"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(openaiRenderer);
+    await flush();
+
+    await act(async () => {
+      findButtonByText(
+        openaiRenderer.root,
+        i18n.t('ai_providers.fetch_upstream_models_btn', { defaultValue: '从上游 /models 获取' })
+      )!.props.onClick();
+    });
+    await flush();
+
+    const openaiPanel = openaiRenderer.root.findByProps({
+      'data-testid': 'drawer-missing-models-panel',
+    });
+    // Complete list hides unknown-completeness notice
+    expect(
+      openaiPanel.findAllByProps({ 'data-testid': 'drawer-missing-models-unknown-notice' })
+    ).toHaveLength(0);
+
+    await act(async () => {
+      openaiPanel.findAllByType('button')[0].props.onClick(); // Select all
+    });
+    await act(async () => {
+      openaiPanel.findAllByType('button')[1].props.onClick(); // Remove selected
+    });
+    await flush();
+
+    const openaiBackBtns = openaiRenderer.root
+      .findAllByType('button')
+      .filter((btn) =>
+        extractText(btn).includes(
+          i18n.t('ai_providers.model_discovery_back_btn', { defaultValue: '返回映射列表' })
+        )
+      );
+    await act(async () => {
+      openaiBackBtns[openaiBackBtns.length - 1].props.onClick();
+    });
+    await flush();
+
+    await act(async () => {
+      await findButtonByText(openaiRenderer.root, i18n.t('common.save'))!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.updateOpenAIProvider).toHaveBeenCalledTimes(1);
+    expect(mocks.updateOpenAIProvider.mock.calls[0][2].models).toBeUndefined();
+
+    // 2. Claude: removing last model sends `models: []` on save and reads back cleanly
+    mocks.fetchClaudeModelsViaApiCall.mockResolvedValueOnce(
+      attachDiscoveryCompleteness([{ name: 'claude-sonnet-4-5' }], 'complete')
+    );
+    const claudeInitial = {
+      name: 'claude-last-model',
+      apiKey: 'sk-ant-last',
+      baseUrl: 'https://api.anthropic.com',
+      models: [{ name: 'claude-2.1', alias: 'old-claude' }],
+    };
+    const claudeSaved = {
+      name: 'claude-last-model',
+      apiKey: 'sk-ant-last',
+      baseUrl: 'https://api.anthropic.com',
+      models: [],
+    };
+    mocks.getClaudeConfigs
+      .mockResolvedValueOnce([claudeInitial])
+      .mockResolvedValueOnce([claudeSaved]);
+
+    const claudeRows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [claudeInitial],
+      xai: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let claudeRenderer!: ReactTestRenderer;
+    await act(async () => {
+      claudeRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={claudeRows[0]}
+          initialTab="models"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(claudeRenderer);
+    await flush();
+
+    await act(async () => {
+      findButtonByText(
+        claudeRenderer.root,
+        i18n.t('ai_providers.fetch_upstream_models_btn', { defaultValue: '从上游 /models 获取' })
+      )!.props.onClick();
+    });
+    await flush();
+
+    const claudePanel = claudeRenderer.root.findByProps({
+      'data-testid': 'drawer-missing-models-panel',
+    });
+    await act(async () => {
+      claudePanel.findAllByType('button')[0].props.onClick();
+    });
+    await act(async () => {
+      claudePanel.findAllByType('button')[1].props.onClick();
+    });
+    await flush();
+
+    const claudeBackBtns = claudeRenderer.root
+      .findAllByType('button')
+      .filter((btn) =>
+        extractText(btn).includes(
+          i18n.t('ai_providers.model_discovery_back_btn', { defaultValue: '返回映射列表' })
+        )
+      );
+    await act(async () => {
+      claudeBackBtns[claudeBackBtns.length - 1].props.onClick();
+    });
+    await flush();
+
+    await act(async () => {
+      await findButtonByText(claudeRenderer.root, i18n.t('common.save'))!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.updateClaudeConfig).toHaveBeenCalledTimes(1);
+    expect(mocks.updateClaudeConfig.mock.calls[0][1].models).toEqual([]);
+  });
+
+  it('blocks missing-model cleanup panel for partial/truncated discovery results and multi-key OpenAI providers', async () => {
+    // 1. Partial/truncated Claude result blocks cleanup
+    mocks.fetchClaudeModelsViaApiCall.mockResolvedValueOnce(
+      attachDiscoveryCompleteness([{ name: 'claude-sonnet-4-5' }], 'partial')
+    );
+    const claudeRows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'claude-partial',
+          apiKey: 'sk-ant-p',
+          baseUrl: 'https://api.anthropic.com',
+          models: [{ name: 'claude-2.1', alias: 'legacy' }],
+        },
+      ],
+      xai: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let partialRenderer!: ReactTestRenderer;
+    await act(async () => {
+      partialRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={claudeRows[0]}
+          initialTab="models"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(partialRenderer);
+    await flush();
+
+    await act(async () => {
+      findButtonByText(
+        partialRenderer.root,
+        i18n.t('ai_providers.fetch_upstream_models_btn', { defaultValue: '从上游 /models 获取' })
+      )!.props.onClick();
+    });
+    await flush();
+    expect(
+      partialRenderer.root.findAllByProps({ 'data-testid': 'drawer-missing-models-panel' })
+    ).toHaveLength(0);
+
+    // 2. Multi-key OpenAI provider blocks single-key global cleanup even on complete list
+    mocks.fetchModelsViaApiCall.mockResolvedValueOnce(
+      attachDiscoveryCompleteness([{ name: 'gpt-4.1' }], 'complete')
+    );
+    const multiKeyRows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'openai-multi-key',
+          baseUrl: 'https://api.example.com/v1',
+          apiKeyEntries: [
+            { apiKey: 'sk-key-a', proxyUrl: '' },
+            { apiKey: 'sk-key-b', proxyUrl: '' },
+          ],
+          models: [{ name: 'model-from-key-b', alias: 'key-b-model' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let multiRenderer!: ReactTestRenderer;
+    await act(async () => {
+      multiRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={multiKeyRows[0]}
+          initialTab="models"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(multiRenderer);
+    await flush();
+
+    await act(async () => {
+      findButtonByText(
+        multiRenderer.root,
+        i18n.t('ai_providers.fetch_upstream_models_btn', { defaultValue: '从上游 /models 获取' })
+      )!.props.onClick();
+    });
+    await flush();
+    expect(
+      multiRenderer.root.findAllByProps({ 'data-testid': 'drawer-missing-models-panel' })
+    ).toHaveLength(0);
   });
 });

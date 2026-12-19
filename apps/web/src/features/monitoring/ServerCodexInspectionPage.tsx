@@ -65,6 +65,11 @@ import {
   validateInspectionConfigFields,
 } from '@/features/monitoring/model/codexInspectionPresentation';
 import {
+  normalizeCodexInspectionResultPageSize,
+  readCodexInspectionUiState,
+  writeCodexInspectionUiState,
+} from '@/features/monitoring/model/codexInspectionUiState';
+import {
   createServerCredentialInspectionSnapshot,
   isCompletedCredentialInspectionRun,
   type CredentialInspectionSnapshot,
@@ -74,7 +79,9 @@ import {
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   codexInspectionTargetTypesToSelection,
   normalizeCodexInspectionTargetTypes,
+  normalizeQuotaWindowMode,
 } from '@/features/monitoring/model/codexInspectionSettings';
+import { normalizeXaiInferenceUserAgent } from '@/utils/quota/constants';
 import {
   findCancellableRun,
   getRunStatusLabel,
@@ -126,6 +133,7 @@ type ServerCodexInspectionDraft = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: string;
+  quotaWindowMode: string;
   sampleSize: string;
   autoActionMode: string;
   autoRecoverEnabled: boolean;
@@ -151,6 +159,7 @@ type NormalizedServerCodexInspectionConfig = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: string;
   sampleSize: number;
   autoActionMode: string;
   autoRecoverEnabled: boolean;
@@ -176,6 +185,7 @@ const DEFAULT_SERVER_CODEX_CONFIG: NormalizedServerCodexInspectionConfig = {
   xaiInferenceModel: DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferenceModel,
   xaiInferencePrompt: DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferencePrompt,
   usedPercentThreshold: 100,
+  quotaWindowMode: 'either',
   sampleSize: 0,
   autoActionMode: 'none',
   autoRecoverEnabled: false,
@@ -262,8 +272,10 @@ const resolveServerCodexConfig = (
         ? config.retries
         : DEFAULT_SERVER_CODEX_CONFIG.retries,
     userAgent: config?.userAgent || DEFAULT_SERVER_CODEX_CONFIG.userAgent,
-    xaiInferenceUserAgent:
-      config?.xaiInferenceUserAgent || DEFAULT_SERVER_CODEX_CONFIG.xaiInferenceUserAgent,
+    xaiInferenceUserAgent: normalizeXaiInferenceUserAgent(
+      config?.xaiInferenceUserAgent,
+      DEFAULT_SERVER_CODEX_CONFIG.xaiInferenceUserAgent
+    ),
     xaiInferenceEnabled:
       config?.xaiInferenceEnabled ?? DEFAULT_SERVER_CODEX_CONFIG.xaiInferenceEnabled,
     xaiInferenceModel: config?.xaiInferenceModel || DEFAULT_SERVER_CODEX_CONFIG.xaiInferenceModel,
@@ -273,6 +285,10 @@ const resolveServerCodexConfig = (
       config?.usedPercentThreshold !== undefined
         ? config.usedPercentThreshold
         : DEFAULT_SERVER_CODEX_CONFIG.usedPercentThreshold,
+    quotaWindowMode: normalizeQuotaWindowMode(
+      config?.quotaWindowMode,
+      DEFAULT_SERVER_CODEX_CONFIG.quotaWindowMode as 'either'
+    ),
     sampleSize:
       config?.sampleSize !== undefined && config.sampleSize >= 0
         ? config.sampleSize
@@ -302,6 +318,7 @@ const toDraft = (config?: ManagerCodexInspectionConfig | null): ServerCodexInspe
     xaiInferenceModel: resolved.xaiInferenceModel,
     xaiInferencePrompt: resolved.xaiInferencePrompt,
     usedPercentThreshold: String(resolved.usedPercentThreshold),
+    quotaWindowMode: resolved.quotaWindowMode,
     sampleSize: String(resolved.sampleSize),
     autoActionMode: resolved.autoActionMode,
     autoRecoverEnabled: resolved.autoRecoverEnabled,
@@ -397,6 +414,7 @@ const createConfigFromDraft = (
     xaiInferenceModel: validation.values.xaiInferenceModel,
     xaiInferencePrompt: validation.values.xaiInferencePrompt,
     usedPercentThreshold: validation.values.usedPercentThreshold,
+    quotaWindowMode: validation.values.quotaWindowMode,
     sampleSize: validation.values.sampleSize,
     autoActionMode: validation.values.autoActionMode,
     autoRecoverEnabled: validation.values.autoRecoverEnabled,
@@ -481,6 +499,7 @@ function getComparableConfig(config: NormalizedServerCodexInspectionConfig) {
     xaiInferenceModel: config.xaiInferenceModel.trim(),
     xaiInferencePrompt: config.xaiInferencePrompt.trim(),
     usedPercentThreshold: config.usedPercentThreshold,
+    quotaWindowMode: config.quotaWindowMode,
     sampleSize: config.sampleSize,
     autoActionMode: config.autoActionMode,
     autoRecoverEnabled: config.autoRecoverEnabled,
@@ -741,14 +760,24 @@ export function ServerCodexInspectionPage({
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
-  const [logsCollapsed, setLogsCollapsed] = useState(false);
-  const [actionFilter, setActionFilter] = useState<ActionFilter>('all');
-  const [handlingFilter, setHandlingFilter] = useState<HandlingFilter>('all');
+  const initialUiStateRef = useRef(readCodexInspectionUiState('server'));
+  const hasUserMutatedUiStateRef = useRef(false);
+  const [logsCollapsed, setLogsCollapsed] = useState(
+    () => initialUiStateRef.current.logsCollapsed
+  );
+  const [actionFilter, setActionFilter] = useState<ActionFilter>(
+    () => initialUiStateRef.current.actionFilter
+  );
+  const [handlingFilter, setHandlingFilter] = useState<HandlingFilter>(
+    () => initialUiStateRef.current.handlingFilter
+  );
   const [resultPage, setResultPage] = useState(1);
   const [resultPageSize, setResultPageSize] = useState<number>(
-    CODEX_INSPECTION_RESULT_PAGE_SIZE_OPTIONS[0]
+    () => initialUiStateRef.current.resultPageSize
   );
-  const [logLevelFilter, setLogLevelFilter] = useState<InspectionLogLevelFilter>('all');
+  const [logLevelFilter, setLogLevelFilter] = useState<InspectionLogLevelFilter>(
+    () => initialUiStateRef.current.logLevelFilter
+  );
   const [executingResultIds, setExecutingResultIds] = useState<Set<number>>(() => new Set());
   const [executingAllActions, setExecutingAllActions] = useState(false);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
@@ -837,6 +866,17 @@ export function ServerCodexInspectionPage({
     const snapshot = createServerCredentialInspectionSnapshot(detail, runs);
     if (snapshot) onSnapshotChange(snapshot);
   }, [detail, managerConnectionIdentity, onSnapshotChange, runs]);
+
+  useEffect(() => {
+    if (!hasUserMutatedUiStateRef.current) return;
+    writeCodexInspectionUiState('server', {
+      resultPageSize,
+      handlingFilter,
+      logLevelFilter,
+      logsCollapsed,
+      actionFilter,
+    });
+  }, [actionFilter, handlingFilter, logLevelFilter, logsCollapsed, resultPageSize]);
 
   const loadRunDetail = useCallback(
     async (base: string, id: number) => {
@@ -985,9 +1025,6 @@ export function ServerCodexInspectionPage({
       ),
     [currentDetail, t]
   );
-  useEffect(() => {
-    setLogLevelFilter('all');
-  }, [currentDetail?.run.id]);
   const hasRunningRun = hasActiveRun(currentRuns, currentDetail?.run);
   const latestRun = currentRuns[0] ?? null;
   const activeRun = currentDetail?.run ?? latestRun;
@@ -1047,8 +1084,29 @@ export function ServerCodexInspectionPage({
   }, [resultPage, resultPagination.currentPage]);
 
   const handleResultPageSizeChange = useCallback((pageSize: number) => {
-    setResultPageSize(pageSize);
+    hasUserMutatedUiStateRef.current = true;
+    setResultPageSize(normalizeCodexInspectionResultPageSize(pageSize));
     setResultPage(1);
+  }, []);
+
+  const handleActionFilterChange = useCallback((nextFilter: ActionFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setActionFilter(nextFilter);
+  }, []);
+
+  const handleHandlingFilterChange = useCallback((nextFilter: HandlingFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setHandlingFilter(nextFilter);
+  }, []);
+
+  const handleLogLevelFilterChange = useCallback((nextFilter: InspectionLogLevelFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setLogLevelFilter(nextFilter);
+  }, []);
+
+  const handleToggleLogsCollapsed = useCallback(() => {
+    hasUserMutatedUiStateRef.current = true;
+    setLogsCollapsed((previous) => !previous);
   }, []);
 
   const scheduleOptions = useMemo(
@@ -2169,6 +2227,7 @@ export function ServerCodexInspectionPage({
             xaiInferenceModel: resultsConfig.xaiInferenceModel,
             xaiInferencePrompt: resultsConfig.xaiInferencePrompt,
             usedPercentThreshold: resultsConfig.usedPercentThreshold,
+            quotaWindowMode: normalizeQuotaWindowMode(resultsConfig.quotaWindowMode),
             sampleSize: resultsConfig.sampleSize,
           },
           files: [],
@@ -2325,8 +2384,8 @@ export function ServerCodexInspectionPage({
         t={t}
         title={t('monitoring.codex_inspection_results_title')}
         xaiInferenceEnabled={resultsConfig.xaiInferenceEnabled}
-        onActionFilterChange={setActionFilter}
-        onHandlingFilterChange={setHandlingFilter}
+        onActionFilterChange={handleActionFilterChange}
+        onHandlingFilterChange={handleHandlingFilterChange}
         onPageChange={setResultPage}
         onPageSizeChange={handleResultPageSizeChange}
         onExecutePlanned={() => handleExecuteServerActions(executableResults, 'bulk')}
@@ -2379,6 +2438,7 @@ export function ServerCodexInspectionPage({
 
   const handleJumpToLatestLog = useCallback(() => {
     if (logsCollapsed) {
+      hasUserMutatedUiStateRef.current = true;
       setLogsCollapsed(false);
       requestAnimationFrame(scrollLogsToBottom);
       return;
@@ -2430,10 +2490,10 @@ export function ServerCodexInspectionPage({
             logListRef={logListRef}
             locale={i18n.language}
             t={t}
-            onLevelFilterChange={setLogLevelFilter}
+            onLevelFilterChange={handleLogLevelFilterChange}
             onCopyLogs={() => void handleCopyLogs()}
             onJumpToLatest={handleJumpToLatestLog}
-            onToggleCollapsed={() => setLogsCollapsed((previous) => !previous)}
+            onToggleCollapsed={handleToggleLogsCollapsed}
           />
         </div>
       </div>

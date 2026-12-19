@@ -1,10 +1,14 @@
-import type { ApiKeyAlias } from '@/services/api/usageService';
-import type { ResponseHeaderMetadata } from '@/services/api/usageService';
+import type {
+  ApiKeyAlias,
+  MonitoringAnalyticsCoverage,
+  ResponseHeaderMetadata,
+} from '@/services/api/usageService';
 import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
 import type { ApiKeyDisplayInfo } from './apiKeys';
+import type { UsageVisibleTimeRange } from '@/components/usage/timeRangePresets';
 
 export type MonitoringChannelMeta = {
   key: string;
@@ -29,14 +33,7 @@ export type MonitoringAuthMeta = {
   updatedAt: string;
 };
 
-export type MonitoringTimeRange =
-  | 'today'
-  | 'yesterday'
-  | '7d'
-  | '14d'
-  | '30d'
-  | 'all'
-  | 'custom';
+export type MonitoringTimeRange = UsageVisibleTimeRange;
 
 export type MonitoringCustomTimeRange = {
   startMs: number;
@@ -158,6 +155,7 @@ export type MonitoringEventRow = {
   model: string;
   requestedModel?: string;
   resolvedModel?: string;
+  responseModel?: string;
   endpoint: string;
   endpointMethod: string;
   endpointPath: string;
@@ -439,6 +437,7 @@ export interface UseMonitoringDataReturn {
   eventsRetentionLimited: boolean;
   eventsTotalCount: number;
   eventsLoadedCount: number;
+  coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
   hasPresentationSnapshot: boolean;

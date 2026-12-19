@@ -40,6 +40,11 @@ import {
 import { FullWebIcon } from './FullWebIcon';
 import { copyToClipboard } from '../utils/clipboard';
 import { isValidExactHeaderCredentialValue, PublicApiError, type PublicApiClient } from './publicApi';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 import { readRoutingContext } from './routingContext';
 // Recorded operations and worker observations are authoritative; accepted jobs
 // never advance a local stage or imply that the unique verification gate passed.
@@ -151,7 +156,8 @@ export class UpgradeWizardError extends Error {
   constructor(
     readonly failure: UpgradeWizardFailure,
     readonly code = '',
-    readonly status = 0
+    readonly status = 0,
+    readonly proxyRedirect = false
   ) {
     super(failure);
     this.name = 'UpgradeWizardError';
@@ -181,6 +187,7 @@ export interface UpgradePreflight {
   fingerprint: string;
   checks: PreflightCheck[];
   parityGaps: PreflightGaps;
+  unexpectedTables?: string[];
   blocked: string[];
   ready: boolean;
   // The declaration this read cannot make. Present on every document, so
@@ -191,6 +198,8 @@ export interface UpgradePreflight {
   expectedVersion: string;
   qualifiedCpaArtifactId?: string;
 }
+
+export type PreflightReport = UpgradePreflight;
 
 export interface UpgradeStatus {
   recorded: boolean;
@@ -218,7 +227,7 @@ export interface UpgradeStatus {
 }
 
 const PREFLIGHT_TIMEOUT_MS = 45_000;
-const STATUS_TIMEOUT_MS = 15_000;
+const STATUS_TIMEOUT_MS = 25_000;
 // The action outlives the reads on purpose: the server holds the source fence,
 // fingerprints the volume twice and commits a transaction inside its own bound,
 // and this client bound only exists so a hung connection does not leave the page
@@ -440,6 +449,36 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
     }
     qualifiedCpaArtifactId = document.qualifiedCpaArtifactId;
   }
+  let unexpectedTables: string[] | undefined;
+  if (document.unexpectedTables !== undefined) {
+    if (!Array.isArray(document.unexpectedTables)) return null;
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const item of document.unexpectedTables) {
+      if (typeof item !== 'string') continue;
+      const filtered = Array.from(item.trim())
+        .filter((ch) => {
+          const code = ch.codePointAt(0) ?? 0;
+          return (
+            code >= 0x20 &&
+            code !== 0x7f &&
+            code !== 0x2028 &&
+            code !== 0x2029 &&
+            (code < 0xd800 || code > 0xdfff)
+          );
+        })
+        .join('')
+        .trim();
+      const normalized = Array.from(filtered).slice(0, 128).join('').trim();
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      cleaned.push(normalized);
+      if (cleaned.length >= 50) break;
+    }
+    if (cleaned.length > 0) {
+      unexpectedTables = cleaned;
+    }
+  }
   return {
     sourceKind: text(document.sourceKind),
     sourceVersion: text(document.sourceVersion),
@@ -454,6 +493,7 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
       coverageDaysWithGaps: count(gaps.coverageDaysWithGaps),
       affectedDates: strings(gaps.affectedDates),
     },
+    ...(unexpectedTables ? { unexpectedTables } : {}),
     blocked,
     ready: document.ready,
     pendingDeclaration,
@@ -640,12 +680,20 @@ function createUpgradeWizardRequest(
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           signal: controller.signal,
           mode: 'same-origin',
-          credentials: 'omit',
+          credentials: resolveSameOriginEdgeAuthCredentials(target.href),
           redirect: 'error',
           cache: 'no-store',
         });
-      } catch {
-        throw new UpgradeWizardError(signal.aborted ? 'unavailable' : 'network');
+      } catch (err) {
+        throw new UpgradeWizardError(
+          signal.aborted ? 'unavailable' : 'network',
+          '',
+          0,
+          !signal.aborted && isProxyRedirectFailure(err)
+        );
+      }
+      if (isRedirectResponse(response)) {
+        throw new UpgradeWizardError('network', '', 0, true);
       }
       if (response.status === 401 || response.status === 403) {
         throw new UpgradeWizardError('authentication', '', response.status);
@@ -739,7 +787,7 @@ function errorText(error: UpgradeWizardError | undefined, language: string): str
     case 'authentication':
       return t('errorAuthentication', language);
     case 'network':
-      return t('errorNetwork', language);
+      return error.proxyRedirect ? t('errorProxyRedirect', language) : t('errorNetwork', language);
     case 'response':
       return t('errorResponse', language);
     case 'unavailable':
@@ -1912,6 +1960,11 @@ export function FreshUpgradeFlow({
             <div>
               <h3>{e('executionStatusFailedTitle', language)}</h3>
               <p>{blockedCodeText(record.execution.code, language)}</p>
+              {/* The worker records the stage summary (migrated/failed/reason)
+                  and every import/lock failure detail in its execution report,
+                  not in the operation row, so `errorCode` stays empty there. The
+                  scrubbed detail is the operator's only evidence of what failed. */}
+              {record.errorDetail && <p>{record.errorDetail}</p>}
               <code>{record.execution.code}</code>
             </div>
           </div>
@@ -2129,6 +2182,22 @@ export function FreshUpgradeFlow({
                         <li key={code} data-testid={`upgrade-blocked-${code}`}>
                           <span>{blockedCodeText(code, language)}</span>
                           <code>{code}</code>
+                          {code === 'upgrade_source_version_unsupported' &&
+                            preflightReport.unexpectedTables &&
+                            preflightReport.unexpectedTables.length > 0 && (
+                              <div data-testid="upgrade-preflight-unexpected-tables">
+                                <p>
+                                  {t('preflightUnexpectedTablesLabel', language)}{' '}
+                                  {preflightReport.unexpectedTables.map((tableName, idx) => (
+                                    <span key={tableName}>
+                                      {idx > 0 ? ', ' : ''}
+                                      <code>{tableName}</code>
+                                    </span>
+                                  ))}
+                                </p>
+                                <p>{t('preflightUnexpectedTablesHint', language)}</p>
+                              </div>
+                            )}
                         </li>
                       ))}
                     </ul>
@@ -2422,7 +2491,7 @@ export function FreshUpgradeFlow({
                   )}
                   <Reconciliation status={record} language={language} />
                   <ManualItems status={record} language={language} />
-                  {record.errorCode && (
+                  {(record.errorCode || record.errorDetail) && (
                     <div
                       className="upgrade-notice"
                       role="status"
@@ -2431,8 +2500,12 @@ export function FreshUpgradeFlow({
                       <FullWebIcon name="info" size={20} />
                       <div>
                         <h3>{t('verifyReasonLabel', language)}</h3>
-                        <p>{record.errorDetail}</p>
-                        <code>{record.errorCode}</code>
+                        {/* With a code the detail belongs to that code and is
+                            already shown by upgrade-execution-status-error; a
+                            detail without a code (worker import/lock failures)
+                            has no other place on this step, so it is shown here. */}
+                        {!record.errorCode && <p>{record.errorDetail}</p>}
+                        {record.errorCode && <code>{record.errorCode}</code>}
                       </div>
                     </div>
                   )}

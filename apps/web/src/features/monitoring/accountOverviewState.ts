@@ -42,6 +42,7 @@ export const ACCOUNT_OVERVIEW_CARD_METRIC_KEYS = [
   'output-tokens',
   'cached-tokens',
 ] as const;
+const DEFAULT_ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE = ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE_OPTIONS[0];
 const DEFAULT_ACCOUNT_OVERVIEW_CARD_PAGINATION = {
   page: 1,
   pageSize: ACCOUNT_OVERVIEW_CARD_PAGE_SIZE_OPTIONS[0],
@@ -74,6 +75,7 @@ export type MonitoringAccountOverviewUiState = {
   mode: MonitoringAccountOverviewMode;
   accountDisplayMode: AccountDisplayMode;
   sort: AccountSortState;
+  tablePageSize: number;
   cardPagination: MonitoringAccountOverviewCardPaginationState;
 };
 
@@ -178,6 +180,13 @@ const normalizeStoredPage = (value: unknown) => {
   return DEFAULT_ACCOUNT_OVERVIEW_CARD_PAGINATION.page;
 };
 
+const normalizeStoredTablePageSize = (value: unknown): number => {
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value;
+  return typeof parsed === 'number' && Number.isFinite(parsed)
+    ? normalizeAccountOverviewPageSize(parsed, 'table')
+    : DEFAULT_ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE;
+};
+
 export const normalizeAccountOverviewCardPaginationState = (
   value: unknown
 ): MonitoringAccountOverviewCardPaginationState => {
@@ -200,6 +209,7 @@ export const normalizeAccountOverviewUiState = (
       mode: 'table',
       accountDisplayMode: 'masked',
       sort: DEFAULT_ACCOUNT_SORT,
+      tablePageSize: DEFAULT_ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE,
       cardPagination: { ...DEFAULT_ACCOUNT_OVERVIEW_CARD_PAGINATION },
     };
   }
@@ -209,6 +219,7 @@ export const normalizeAccountOverviewUiState = (
     mode: normalizeAccountOverviewMode(record.mode),
     accountDisplayMode: normalizeAccountDisplayMode(record.accountDisplayMode),
     sort: normalizeAccountSortState(record.sort),
+    tablePageSize: normalizeStoredTablePageSize(record.tablePageSize),
     cardPagination: normalizeAccountOverviewCardPaginationState(record.cardPagination),
   };
 };
@@ -345,43 +356,61 @@ const getAccountSortValue = (row: MonitoringAccountRow, key: AccountSortKey) => 
 
 export const compareAccountRowsByDefault = (
   left: MonitoringAccountRow,
-  right: MonitoringAccountRow
+  right: MonitoringAccountRow,
+  pricingUnavailable = false
 ) =>
   right.lastSeenAt - left.lastSeenAt ||
   right.totalCalls - left.totalCalls ||
-  right.totalCost - left.totalCost ||
+  (pricingUnavailable ? 0 : right.totalCost - left.totalCost) ||
   left.account.localeCompare(right.account);
 
 export const sortAccountRows = (
   rows: MonitoringAccountRow[],
-  sortState: AccountSortState = DEFAULT_ACCOUNT_SORT
+  sortState: AccountSortState = DEFAULT_ACCOUNT_SORT,
+  options?: { pricingUnavailable?: boolean }
 ) => {
-  const directionFactor = sortState.direction === 'desc' ? -1 : 1;
+  const pricingUnavailable = Boolean(options?.pricingUnavailable);
+  const effectiveSortState =
+    pricingUnavailable && sortState.key === 'totalCost' ? DEFAULT_ACCOUNT_SORT : sortState;
+  const directionFactor = effectiveSortState.direction === 'desc' ? -1 : 1;
 
   return [...rows].sort((left, right) => {
     const valueDiff =
-      getAccountSortValue(left, sortState.key) - getAccountSortValue(right, sortState.key);
+      getAccountSortValue(left, effectiveSortState.key) -
+      getAccountSortValue(right, effectiveSortState.key);
     if (valueDiff !== 0) {
       return valueDiff * directionFactor;
     }
 
-    return compareAccountRowsByDefault(left, right);
+    return compareAccountRowsByDefault(left, right, pricingUnavailable);
   });
 };
 
+const getAccountOverviewStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+      return null;
+    }
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
 const readStoredModeValue = () => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getAccountOverviewStorage();
+  if (!storage) {
     return null;
   }
 
   try {
-    const raw = window.localStorage.getItem(ACCOUNT_OVERVIEW_MODE_STORAGE_KEY);
+    const raw = storage.getItem(ACCOUNT_OVERVIEW_MODE_STORAGE_KEY);
     if (!raw) return null;
 
     return JSON.parse(raw);
   } catch {
     try {
-      return window.localStorage.getItem(ACCOUNT_OVERVIEW_MODE_STORAGE_KEY);
+      return storage.getItem(ACCOUNT_OVERVIEW_MODE_STORAGE_KEY);
     } catch {
       return null;
     }
@@ -392,17 +421,19 @@ export const readAccountOverviewMode = (): MonitoringAccountOverviewMode =>
   normalizeAccountOverviewMode(readStoredModeValue());
 
 export const readAccountOverviewUiState = (): MonitoringAccountOverviewUiState => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getAccountOverviewStorage();
+  if (!storage) {
     return {
       mode: 'table',
       accountDisplayMode: 'masked',
       sort: DEFAULT_ACCOUNT_SORT,
+      tablePageSize: DEFAULT_ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE,
       cardPagination: { ...DEFAULT_ACCOUNT_OVERVIEW_CARD_PAGINATION },
     };
   }
 
   try {
-    const raw = window.localStorage.getItem(ACCOUNT_OVERVIEW_UI_STATE_STORAGE_KEY);
+    const raw = storage.getItem(ACCOUNT_OVERVIEW_UI_STATE_STORAGE_KEY);
     if (raw) {
       return normalizeAccountOverviewUiState(JSON.parse(raw));
     }
@@ -414,17 +445,19 @@ export const readAccountOverviewUiState = (): MonitoringAccountOverviewUiState =
     mode: readAccountOverviewMode(),
     accountDisplayMode: 'masked',
     sort: DEFAULT_ACCOUNT_SORT,
+    tablePageSize: DEFAULT_ACCOUNT_OVERVIEW_TABLE_PAGE_SIZE,
     cardPagination: { ...DEFAULT_ACCOUNT_OVERVIEW_CARD_PAGINATION },
   };
 };
 
 export const writeAccountOverviewMode = (mode: MonitoringAccountOverviewMode) => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getAccountOverviewStorage();
+  if (!storage) {
     return;
   }
 
   try {
-    window.localStorage.setItem(
+    storage.setItem(
       ACCOUNT_OVERVIEW_MODE_STORAGE_KEY,
       JSON.stringify(normalizeAccountOverviewMode(mode))
     );
@@ -434,14 +467,15 @@ export const writeAccountOverviewMode = (mode: MonitoringAccountOverviewMode) =>
 };
 
 export const writeAccountOverviewUiState = (state: MonitoringAccountOverviewUiState) => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getAccountOverviewStorage();
+  if (!storage) {
     return;
   }
 
   const normalizedState = normalizeAccountOverviewUiState(state);
 
   try {
-    window.localStorage.setItem(
+    storage.setItem(
       ACCOUNT_OVERVIEW_UI_STATE_STORAGE_KEY,
       JSON.stringify(normalizedState)
     );

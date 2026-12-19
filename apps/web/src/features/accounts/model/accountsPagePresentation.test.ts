@@ -1,7 +1,11 @@
 import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { MonitoringAccountHistoryItem } from '@/services/api';
+import type { PluginListEntry } from '@/types';
 import {
+  ACCOUNT_SORT_DEFAULT_DIRECTIONS,
+  ACCOUNT_SORT_FIELD_OPTIONS,
+  getAccountSortFieldOption,
   buildAntigravityQuotaMatrix,
   formatHistorySuccessRate,
   formatMoney,
@@ -16,6 +20,7 @@ import {
   formatTimestamp,
   formatTimestampTitle,
   getAccountQuotaLifecycleBarOverride,
+  getMainListQuotaWindowLimit,
   getAccountQuotaFallbackVisibleScopeLabel,
   getAccountHistoryTitle,
   parsePriorityValue,
@@ -23,6 +28,9 @@ import {
   selectAccountQuotaListWindows,
   selectAccountQuotaMainListWindows,
   getQuotaWindowReadableLabel,
+  getProviderLabel,
+  registerActivePluginProviderLabelResolver,
+  setActivePluginProviderLabelResolver,
 } from './accountsPagePresentation';
 import type { AccountRow } from './accountRows';
 import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
@@ -57,6 +65,15 @@ describe('accountsPagePresentation', () => {
     expect(formatMoney(null)).toBe('-');
     expect(formatMoney(0)).toBe('$0.00');
     expect(quotaStatusLabelKey('exhausted')).toBe('accounts.quota_status_exhausted');
+    expect(ACCOUNT_SORT_DEFAULT_DIRECTIONS.remaining).toBe('asc');
+    expect(ACCOUNT_SORT_FIELD_OPTIONS).toContainEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
+    expect(getAccountSortFieldOption('remaining')).toEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
   });
 
   it.each([
@@ -439,6 +456,22 @@ describe('accountsPagePresentation', () => {
     expect(matrix?.windowKeys).toEqual(
       new Set(['five-claude', 'five-gemini', 'weekly-claude', 'weekly-gemini'])
     );
+  });
+
+  describe('getMainListQuotaWindowLimit', () => {
+    it('keeps three windows for plugin-served credentials in card layout', () => {
+      const row = {
+        provider: 'commandcode-usage',
+        supportsQuota: true,
+        quotaPluginId: 'commandcode-usage',
+      } as AccountRow;
+      expect(getMainListQuotaWindowLimit('grid', row)).toBe(3);
+    });
+
+    it('keeps two windows for native credentials in card layout', () => {
+      const row = makeAccountRow('claude');
+      expect(getMainListQuotaWindowLimit('grid', row)).toBe(2);
+    });
   });
 
   describe('selectAccountQuotaMainListWindows', () => {
@@ -845,6 +878,86 @@ describe('accountsPagePresentation', () => {
       expect(formatQuotaRemainingPercentDisplay('-', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('80%')).toBe('剩余 80%');
+    });
+  });
+
+  describe('getProviderLabel plugin branding', () => {
+    const mockT = ((key: string) =>
+      key === 'auth_files.filter_codex' ? 'Codex' : key) as unknown as TFunction;
+
+    it('prefers explicit pluginBrand and active resolver for non-built-ins while protecting built-ins', () => {
+      expect(
+        getProviderLabel('wb', mockT, {
+          pluginBrand: {
+            pluginId: 'wb-plugin',
+            provider: 'wb',
+            displayName: 'Workbuddy AI',
+            logoUrl: '',
+            plugin: { id: 'wb-plugin' } as PluginListEntry,
+          },
+        })
+      ).toBe('Workbuddy AI');
+
+      // Built-in providers cannot be overridden even if a pluginBrand is passed
+      expect(
+        getProviderLabel('codex', mockT, {
+          pluginBrand: {
+            pluginId: 'spoof',
+            provider: 'codex',
+            displayName: 'Spoofed Codex',
+            logoUrl: '',
+            plugin: { id: 'spoof' } as PluginListEntry,
+          },
+        })
+      ).toBe('Codex');
+
+      setActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'Resolved Workbuddy' : 'Spoofed'
+      );
+      try {
+        expect(getProviderLabel('wb', mockT)).toBe('Resolved Workbuddy');
+        expect(getProviderLabel('xai', mockT)).toBe('xAI');
+        expect(getProviderLabel('gemini-cli', mockT)).toBe('Gemini-cli');
+      } finally {
+        setActivePluginProviderLabelResolver(null);
+      }
+    });
+
+    it('keeps overlapping registered branding resolvers isolated across out-of-order unmounts', () => {
+      const unregisterFirst = registerActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'First Workbuddy' : null
+      );
+      const unregisterSecond = registerActivePluginProviderLabelResolver((provider) =>
+        provider === 'wb' ? 'Second Workbuddy' : null
+      );
+
+      try {
+        expect(getProviderLabel('wb', mockT)).toBe('Second Workbuddy');
+
+        // Unmounting first instance must NOT clobber second instance
+        unregisterFirst();
+        expect(getProviderLabel('wb', mockT)).toBe('Second Workbuddy');
+
+        // Unmounting second instance clears cleanly back to fallback
+        unregisterSecond();
+        expect(getProviderLabel('wb', mockT)).toBe('Wb');
+
+        // Re-registering two instances and unmounting newer restores older
+        const unregisterA = registerActivePluginProviderLabelResolver((provider) =>
+          provider === 'wb' ? 'Instance A' : null
+        );
+        const unregisterB = registerActivePluginProviderLabelResolver((provider) =>
+          provider === 'wb' ? 'Instance B' : null
+        );
+        expect(getProviderLabel('wb', mockT)).toBe('Instance B');
+        unregisterB();
+        expect(getProviderLabel('wb', mockT)).toBe('Instance A');
+        unregisterA();
+        expect(getProviderLabel('wb', mockT)).toBe('Wb');
+      } finally {
+        unregisterFirst();
+        unregisterSecond();
+      }
     });
   });
 });

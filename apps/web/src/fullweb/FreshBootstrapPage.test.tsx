@@ -1492,4 +1492,253 @@ describe('FreshBootstrapPage product preview workflow', () => {
     expect(toggle).toHaveBeenCalledWith('light', false);
     await act(async () => renderer.unmount());
   });
+
+  it.each(['zh-CN', 'zh-TW', 'en', 'ru'] as const)(
+    'surfaces Linux Native guidance alongside Docker instructions in %s across fresh, fresh_resume, host, and ownership flows',
+    async (locale) => {
+      setFullWebLanguage(locale);
+      const flows = [
+        {
+          payload: {
+            contract_version: 'cpamp.phase4-01.discovery.v1',
+            status: 'fresh_claim_required',
+            mode: 'fresh',
+            auth_entry: 'fresh_claim',
+            reason: 'fresh_claim_required',
+            authentication_required: true,
+          },
+          noteId: 'cli-handoff-native-note',
+          cmdId: 'cli-handoff-native-command',
+          expectedCmd: 'sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize',
+        },
+        {
+          payload: {
+            contract_version: 'cpamp.phase4-01.discovery.v1',
+            status: 'fresh_claim_required',
+            mode: 'fresh',
+            auth_entry: 'fresh_claim',
+            reason: 'fresh_resume_required',
+            authentication_required: true,
+          },
+          noteId: 'cli-handoff-native-note',
+          cmdId: 'cli-handoff-native-command',
+          expectedCmd:
+            'sudo systemctl stop cpamp.service\nsudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize\nsudo systemctl start cpamp.service',
+        },
+        {
+          payload: {
+            contract_version: 'cpamp.phase4-01.discovery.v1',
+            status: 'recovery_required',
+            mode: 'recovery',
+            auth_entry: 'host_intervention',
+            reason: 'recovery_host_intervention',
+            authentication_required: false,
+          },
+          noteId: 'host-native-preflight-note',
+          cmdId: 'host-native-preflight-command',
+          expectedCmd:
+            'sudo /opt/cpamp/cpampctl migrate-from-v1\nsudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp legacy-preflight --db /opt/cpa-manager-plus/data/usage.sqlite --summary',
+        },
+        {
+          payload: {
+            contract_version: 'cpamp.phase4-01.discovery.v1',
+            status: 'recovery_required',
+            mode: 'recovery',
+            auth_entry: 'host_intervention',
+            reason: 'source_ownership_unavailable',
+            authentication_required: false,
+          },
+          noteId: 'legacy-native-migrate-note',
+          cmdId: 'legacy-native-migrate-command',
+          expectedCmd: 'sudo /opt/cpamp/cpampctl migrate-from-v1 --confirm',
+        },
+      ] as const;
+
+      for (const item of flows) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue(Response.json(item.payload, { status: 200 }))
+        );
+        let renderer!: ReactTestRenderer;
+        await act(async () => {
+          renderer = create(
+            <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+          );
+        });
+        const noteText = textOf(findByTestId(renderer.root, item.noteId));
+        assertCopyIn(locale, noteText);
+        expect(textOf(findByTestId(renderer.root, item.cmdId))).toContain(item.expectedCmd);
+        await act(async () => renderer.unmount());
+      }
+    }
+  );
+
+  it.each(['zh-CN', 'zh-TW', 'en', 'ru'] as const)(
+    'surfaces localized edge-proxy diagnostics across discovery, recheck, proxy hint, and bootstrap start in %s',
+    async (locale) => {
+      setFullWebLanguage(locale);
+      const discoveryFetch = vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'))
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      vi.stubGlobal('fetch', discoveryFetch);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+      expect(discoveryFetch).toHaveBeenNthCalledWith(
+        1,
+        '/.well-known/cpamp-bootstrap',
+        expect.objectContaining({ credentials: 'omit', redirect: 'error' })
+      );
+      const proxyBanner = findByTestId(renderer.root, 'bootstrap-discovery-proxy-redirect');
+      assertCopyIn(locale, textOf(proxyBanner));
+      expect(textOf(proxyBanner)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'bootstrap-discovery-proxy-hint' })
+      ).toHaveLength(0);
+
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      expect(discoveryFetch).toHaveBeenCalledTimes(2);
+      const proxyHint = findByTestId(renderer.root, 'bootstrap-discovery-proxy-hint');
+      assertCopyIn(locale, textOf(proxyHint));
+      expect(textOf(proxyHint)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      await act(async () => renderer.unmount());
+
+      // When opt-in is enabled, discovery uses credentials: same-origin and omits the opt-in hint.
+      vi.stubGlobal('document', {
+        documentElement: {
+          setAttribute: vi.fn(),
+          classList: { toggle: vi.fn() },
+        },
+        querySelector: (selector: string) =>
+          selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+            ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+            : null,
+      });
+      const optInFetch = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      vi.stubGlobal('fetch', optInFetch);
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+      expect(optInFetch).toHaveBeenCalledWith(
+        '/.well-known/cpamp-bootstrap',
+        expect.objectContaining({ credentials: 'same-origin', redirect: 'error' })
+      );
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'bootstrap-discovery-proxy-hint' })
+      ).toHaveLength(0);
+      await act(async () => renderer.unmount());
+
+      // Bootstrap start transport error flagged as proxyRedirect shows dedicated guidance.
+      const startFetch = vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={handoff} transport={createBootstrapTransport(startFetch)} />
+        );
+      });
+      const alertBox = findByTestId(renderer.root, 'bootstrap-authority-error');
+      assertCopyIn(locale, textOf(findByTestId(alertBox, 'init-error-title')));
+      assertCopyIn(locale, textOf(findByTestId(alertBox, 'init-error-detail')));
+      expect(textOf(findByTestId(alertBox, 'init-error-detail'))).toContain(
+        'CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES'
+      );
+      await act(async () => renderer.unmount());
+    }
+  );
+
+  it.each(['zh-CN', 'zh-TW', 'en', 'ru'] as const)(
+    'surfaces bounded client-observable discovery diagnostics (%s) without echoing response body/headers and resets on recheck',
+    async (locale) => {
+      setFullWebLanguage(locale);
+      const secretBody = 'SENSITIVE-UPSTREAM-HTML-STACK-TRACE-DO-NOT-ECHO';
+      const secretHeader = 'text/html; charset=utf-8; X-Secret-Header=leaked-token';
+      const discoveryFetch = vi
+        .fn<typeof fetch>()
+        // 1. HTTP 502 from reverse proxy
+        .mockResolvedValueOnce(
+          new Response(secretBody, { status: 502, headers: { 'content-type': secretHeader } })
+        )
+        // 2. HTTP 200 returning non-JSON HTML page
+        .mockResolvedValueOnce(
+          new Response(`<html>${secretBody}</html>`, {
+            status: 200,
+            headers: { 'content-type': secretHeader },
+          })
+        )
+        // 3. HTTP 200 with mismatched discovery contract JSON
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ status: 'unavailable', extra: secretBody }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+        // 4. Network failure
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        // 5. HTTP 401 access blocked
+        .mockResolvedValueOnce(new Response(secretBody, { status: 401 }));
+      vi.stubGlobal('fetch', discoveryFetch);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+
+      const assertDiagnostic = (expectedSubstring: string) => {
+        const unconfirmed = findByTestId(renderer.root, 'bootstrap-discovery-unconfirmed');
+        const diag = findByTestId(unconfirmed, 'bootstrap-discovery-diagnostic');
+        const rendered = textOf(diag);
+        assertCopyIn(locale, rendered);
+        expect(rendered).toContain(expectedSubstring);
+        // Never echo raw response bodies or header parameters.
+        expect(rendered).not.toContain(secretBody);
+        expect(rendered).not.toContain('leaked-token');
+        expect(rendered).not.toContain('charset=');
+        // Fail-closed: Fresh setup action must remain unavailable.
+        expect(renderer.root.findAllByProps({ 'data-testid': 'choose-fresh-setup' })).toHaveLength(
+          0
+        );
+      };
+
+      // Case 1: HTTP 502
+      assertDiagnostic('HTTP 502');
+
+      // Case 2: Invalid JSON with sanitized MIME type token only (text/html)
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('text/html');
+
+      // Case 3: Contract mismatch (HTTP 200 with status === unavailable)
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('HTTP 200');
+
+      // Case 4: Network error
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('/.well-known/cpamp-bootstrap');
+
+      // Case 5: HTTP 401
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('HTTP 401');
+
+      await act(async () => renderer.unmount());
+    }
+  );
 });

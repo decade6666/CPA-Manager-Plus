@@ -1,16 +1,12 @@
 import type { AuthFileItem } from '@/types';
 import {
-  isAntigravityFile,
-  isClaudeFile,
-  isCodexFile,
   isDisabledAuthFile,
-  isKimiFile,
-  isXaiFile,
   normalizeAuthIndex,
+  normalizeQuotaProviderKey,
   resolveCodexChatgptAccountId,
   resolveCodexPlanType,
+  resolveCredentialQuotaCapability,
 } from '@/utils/quota';
-import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import type { MonitoringAccountAuthState } from './accountOverviewState';
 import type { MonitoringAccountRow } from './hooks/useMonitoringData';
 
@@ -20,17 +16,46 @@ export type MonitoringAccountQuotaProvider =
   | 'codex'
   | 'kimi'
   | 'xai'
-  | 'plugin';
+  | 'generic';
 
 export type MonitoringAccountQuotaTarget = {
   key: string;
   provider: MonitoringAccountQuotaProvider;
+  credentialProvider?: string;
+  pluginId?: string;
+  quotaProvider?: string;
   authIndex: string;
   authLabel: string;
   fileName: string;
   file: AuthFileItem;
   accountId: string | null;
   planType: string | null;
+};
+
+export const matchesMonitoringQuotaProviderMutation = (
+  item: {
+    provider: MonitoringAccountQuotaProvider;
+    credentialProvider?: string;
+    quotaProvider?: string;
+  },
+  providers: ReadonlySet<string>
+): boolean => {
+  const normalizedProviders = new Set<string>();
+  providers.forEach((value) => {
+    const normalized = normalizeQuotaProviderKey(value);
+    if (normalized) normalizedProviders.add(normalized);
+  });
+  if (normalizedProviders.has(item.provider)) return true;
+  if (item.provider !== 'generic') return false;
+  const normalizedCredentialProvider = normalizeQuotaProviderKey(item.credentialProvider);
+  if (normalizedCredentialProvider && normalizedProviders.has(normalizedCredentialProvider)) {
+    return true;
+  }
+  const normalizedQuotaProvider = normalizeQuotaProviderKey(item.quotaProvider);
+  if (normalizedQuotaProvider && normalizedProviders.has(normalizedQuotaProvider)) {
+    return true;
+  }
+  return false;
 };
 
 const readAuthFileQuotaLabel = (file: AuthFileItem, authIndex: string) => {
@@ -50,46 +75,42 @@ const readAuthFileQuotaLabel = (file: AuthFileItem, authIndex: string) => {
 export const resolveMonitoringAccountQuotaProvider = (
   file: AuthFileItem
 ): MonitoringAccountQuotaProvider | null => {
-  if (isCodexFile(file)) return 'codex';
-  if (isClaudeFile(file)) return 'claude';
-  if (isAntigravityFile(file)) return 'antigravity';
-  if (isKimiFile(file)) return 'kimi';
-  if (isXaiFile(file)) return 'xai';
-  // Credentials served by a CPA plugin quota provider carry `supports_quota`
-  // (annotated by CPA for plugin-backed auth entries). Builtin providers keep
-  // priority; anything else falls back to the owning plugin's quota probe.
-  if (isPluginQuotaCandidateFile(file)) return 'plugin';
-  return null;
+  const capability = resolveCredentialQuotaCapability(file);
+  if (!capability.supported) return null;
+  return capability.mode === 'native' ? capability.provider : 'generic';
 };
 
-const isQuotaTargetable = (file: AuthFileItem) => {
-  if (isDisabledAuthFile(file)) return false;
-  return true;
+const resolveQuotaTargetScopeKey = (file: AuthFileItem): string | null => {
+  const capability = resolveCredentialQuotaCapability(file);
+  if (!capability.supported) return null;
+  return capability.mode === 'native'
+    ? `native:${capability.provider}`
+    : `plugin:${capability.pluginId}:${capability.quotaProvider}`;
 };
 
-const resolveActiveQuotaProvidersForRow = (
+const resolveActiveQuotaScopesForRow = (
   row: MonitoringAccountRow,
   authState: MonitoringAccountAuthState | undefined
-): Set<MonitoringAccountQuotaProvider> => {
-  const activeProviders = new Set<MonitoringAccountQuotaProvider>();
-  if (!authState) return activeProviders;
+): Set<string> => {
+  const activeScopes = new Set<string>();
+  if (!authState) return activeScopes;
 
   const rowAuthIndices = new Set(
     row.authIndices
       .map((value) => normalizeAuthIndex(value))
       .filter((value): value is string => Boolean(value))
   );
-  if (rowAuthIndices.size === 0) return activeProviders;
+  if (rowAuthIndices.size === 0) return activeScopes;
 
   authState.files.forEach((file) => {
     const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
     if (!authIndex || !rowAuthIndices.has(authIndex)) return;
 
-    const provider = resolveMonitoringAccountQuotaProvider(file);
-    if (provider) activeProviders.add(provider);
+    const scopeKey = resolveQuotaTargetScopeKey(file);
+    if (scopeKey) activeScopes.add(scopeKey);
   });
 
-  return activeProviders;
+  return activeScopes;
 };
 
 export const buildMonitoringAccountQuotaTargetsByRowId = (
@@ -100,20 +121,33 @@ export const buildMonitoringAccountQuotaTargetsByRowId = (
     rows.map((row) => {
       const bucket = new Map<string, MonitoringAccountQuotaTarget>();
       const authState = authStateByRowId.get(row.id);
-      const activeProviders = resolveActiveQuotaProvidersForRow(row, authState);
+      const activeScopes = resolveActiveQuotaScopesForRow(row, authState);
 
       authState?.files.forEach((file) => {
         const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
-        const provider = resolveMonitoringAccountQuotaProvider(file);
-        if (!authIndex || !provider || !activeProviders.has(provider)) return;
-        if (!isQuotaTargetable(file)) return;
+        const capability = resolveCredentialQuotaCapability(file);
+        const scopeKey = resolveQuotaTargetScopeKey(file);
+        if (!authIndex || !capability.supported || !scopeKey || !activeScopes.has(scopeKey)) return;
+        if (isDisabledAuthFile(file)) return;
 
-        const dedupeKey = `${provider}::${authIndex}::${file.name}`;
+        const provider: MonitoringAccountQuotaProvider =
+          capability.mode === 'native' ? capability.provider : 'generic';
+        const dedupeKey =
+          capability.mode === 'plugin'
+            ? `generic::${capability.pluginId}::${authIndex}::${file.name}`
+            : `${provider}::${authIndex}::${file.name}`;
         if (bucket.has(dedupeKey)) return;
 
         bucket.set(dedupeKey, {
           key: dedupeKey,
           provider,
+          ...(capability.mode === 'plugin'
+            ? {
+                credentialProvider: capability.provider,
+                pluginId: capability.pluginId,
+                quotaProvider: capability.quotaProvider,
+              }
+            : {}),
           authIndex,
           authLabel: readAuthFileQuotaLabel(file, authIndex),
           fileName: file.name,
@@ -122,7 +156,6 @@ export const buildMonitoringAccountQuotaTargetsByRowId = (
           planType: provider === 'codex' ? resolveCodexPlanType(file) : null,
         });
       });
-
       return [
         row.id,
         Array.from(bucket.values()).sort(

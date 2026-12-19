@@ -14,22 +14,26 @@ import type {
   AccountRowSortDirection,
   AccountRowSortKey,
 } from '@/features/accounts/model/accountRows';
-import type { AccountsLayoutMode } from '@/features/accounts/model/accountsWorkspaceUiState';
-import { isPluginQuotaCandidateFile } from '@/utils/quota/pluginQuota';
 import {
   getAuthFilePatchTarget,
   type AuthFileCodexInspectionSnapshot,
 } from '@/features/authFiles/model/credentialStatus';
 import type { MonitoringAccountHistoryItem, MonitoringAnalyticsEventRow } from '@/services/api';
 import { parseQuotaResetLabelMs } from '@/utils/quota/formatters';
+import { resolveCredentialQuotaCapability } from '@/utils/quota/capability';
 import { formatUsd } from '@/utils/usage';
 import { getEffectiveAccountInspectionAction } from './accountCredentialEvidence';
+import type { PluginProviderBrand } from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
+import type { AccountsLayoutMode } from './accountsWorkspaceUiState';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
 export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
+export type PluginDetailTabId = `plugin:${string}:${string}`;
+export type AccountDetailActiveTab = DetailTab | PluginDetailTabId;
 export type SortableAccountColumn = Extract<
   AccountRowSortKey,
-  'name' | 'plan' | 'note' | 'reset' | 'priority' | 'recent' | 'quota' | 'created'
+  'name' | 'plan' | 'note' | 'reset' | 'remaining' | 'priority' | 'recent' | 'quota' | 'created'
 >;
 export type AccountSortFieldValue = 'default' | SortableAccountColumn;
 type AntigravityQuotaMatrixWindowKind = Extract<AccountQuotaWindowKind, 'five_hour' | 'weekly'>;
@@ -68,6 +72,7 @@ export const ACCOUNT_SORT_DEFAULT_DIRECTIONS: Record<
   plan: 'asc',
   note: 'asc',
   reset: 'asc',
+  remaining: 'asc',
   priority: 'desc',
   recent: 'desc',
   quota: 'desc',
@@ -86,6 +91,7 @@ export const ACCOUNT_SORT_FIELD_OPTIONS: Array<{
   DEFAULT_ACCOUNT_SORT_FIELD_OPTION,
   { value: 'name', labelKey: 'accounts.sort_name' },
   { value: 'plan', labelKey: 'accounts.col_plan' },
+  { value: 'remaining', labelKey: 'accounts.sort_remaining' },
   { value: 'note', labelKey: 'auth_files.note_label' },
   { value: 'reset', labelKey: 'accounts.col_reset' },
   { value: 'quota', labelKey: 'accounts.col_quota' },
@@ -98,13 +104,63 @@ export const getAccountSortFieldOption = (value: AccountSortFieldValue) =>
   ACCOUNT_SORT_FIELD_OPTIONS.find((option) => option.value === value) ??
   DEFAULT_ACCOUNT_SORT_FIELD_OPTION;
 
-export const getProviderLabel = (provider: string, t: TFunction) => {
+export interface GetProviderLabelOptions {
+  pluginBrand?: PluginProviderBrand | null;
+}
+
+export type PluginProviderLabelResolver = (provider: string) => string | null;
+
+const activePluginProviderLabelResolvers = new Map<symbol, PluginProviderLabelResolver>();
+const LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN = Symbol(
+  'legacy-plugin-provider-label-resolver'
+);
+
+export const registerActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver
+): (() => void) => {
+  const token = Symbol('plugin-provider-label-resolver');
+  activePluginProviderLabelResolvers.set(token, resolver);
+  return () => {
+    activePluginProviderLabelResolvers.delete(token);
+  };
+};
+
+export const setActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver | null
+): void => {
+  activePluginProviderLabelResolvers.delete(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN);
+  if (resolver) {
+    activePluginProviderLabelResolvers.set(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN, resolver);
+  }
+};
+
+const resolveFromActivePluginProviderLabelResolvers = (provider: string): string => {
+  const entries = Array.from(activePluginProviderLabelResolvers.values());
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const resolvedName = entries[index]?.(provider)?.trim();
+    if (resolvedName) return resolvedName;
+  }
+  return '';
+};
+
+export const getProviderLabel = (
+  provider: string,
+  t: TFunction,
+  options?: GetProviderLabelOptions | PluginProviderBrand | null
+) => {
   const key = `auth_files.filter_${provider}`;
   const translated = t(key);
   if (translated !== key) return translated;
   if (provider === 'all') return t('accounts.filter_all');
   if (provider === 'iflow') return 'iFlow';
   if (provider === 'xai') return 'xAI';
+  if (!isReservedBuiltInProvider(provider)) {
+    const explicitBrand = options && 'displayName' in options ? options : options?.pluginBrand;
+    const explicitName = explicitBrand?.displayName?.trim();
+    if (explicitName) return explicitName;
+    const resolvedName = resolveFromActivePluginProviderLabelResolvers(provider);
+    if (resolvedName) return resolvedName;
+  }
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 };
 
@@ -526,7 +582,12 @@ const selectXaiQuotaListFallbackWindows = (
 
 const isCodexQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
   !isModelScopedAccountQuotaWindow(window) &&
-  (window.kind === 'five_hour' || window.kind === 'weekly' || window.kind === 'monthly');
+  (window.kind === 'five_hour' ||
+    window.kind === 'weekly' ||
+    window.kind === 'monthly' ||
+    // Workspace / purchased credits have no window; surface them after the
+    // timed limits so the paid balance stays visible on the list card.
+    (window.kind === 'billing' && window.source === 'codex' && Boolean(window.amountLabel)));
 
 const selectCodexQuotaListWindows = (
   quotaWindows: AccountQuotaDisplayWindow[]
@@ -672,7 +733,12 @@ export const getQuotaWindowReadableLabel = (
       baseLabel = window.label?.trim() || 'Product';
       break;
     case 'summary':
-      baseLabel = t ? t('accounts.col_quota') : (window.label?.trim() || 'Summary');
+      baseLabel =
+        window.source === 'generic' && window.label?.trim()
+          ? window.label.trim()
+          : t
+            ? t('accounts.col_quota')
+            : (window.label?.trim() || 'Summary');
       break;
     default: {
       const label = window.label?.trim() ?? '';
@@ -718,14 +784,34 @@ export const getQuotaWindowReadableLabel = (
     }
   }
 
+  if (window.source === 'generic' && window.groupLabel?.trim()) {
+    const scopeLabel = window.groupLabel.trim();
+    if (scopeLabel && !baseLabel.toLowerCase().includes(scopeLabel.toLowerCase())) {
+      return `${scopeLabel} ${baseLabel}`;
+    }
+  }
+
   return baseLabel;
 };
 
-const PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT = 3;
+const isListablePluginQuotaRow = (row: AccountRow): boolean => {
+  if (row.runtimeOnly) return false;
+  return resolveCredentialQuotaCapability(row).mode === 'plugin';
+};
+
 const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
 const ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT = 5;
+// Plugin-served credentials report up to three interval windows (5h, weekly,
+// monthly). The card layout must keep all of them so the monthly window is not
+// cut off by the two-window default; the duration sort places it last.
+const PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT = 3;
 
-export const resolveMainListQuotaWindowLimit = (
+/**
+ * How many quota windows the account card/table shows for a row. Native
+ * providers keep their historical limits, while plugin-served credentials keep
+ * the full three-window set in the card layout.
+ */
+export const getMainListQuotaWindowLimit = (
   layoutMode: AccountsLayoutMode,
   row: AccountRow
 ): number => {
@@ -735,8 +821,17 @@ export const resolveMainListQuotaWindowLimit = (
       ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
       : 2;
   }
-  if (isPluginQuotaCandidateFile(row.raw)) return PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT;
-  return layoutMode === 'table' ? 4 : 2;
+  if (!isListablePluginQuotaRow(row)) {
+    // Codex spends one extra slot on the workspace/purchased credit balance so
+    // the card keeps showing the timed windows alongside the paid balance.
+    if (row.provider === 'codex' && row.quota.creditsBalance) {
+      return layoutMode === 'table' ? 5 : 3;
+    }
+    return layoutMode === 'table' ? 4 : 2;
+  }
+  return layoutMode === 'table'
+    ? Math.max(4, PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT)
+    : PLUGIN_MAIN_LIST_QUOTA_WINDOW_LIMIT;
 };
 
 export const selectAccountQuotaMainListWindows = (
@@ -775,9 +870,21 @@ export const selectAccountQuotaMainListWindows = (
       }
       break;
     case 'claude':
-    default:
       candidates = standardQuotaWindows;
       break;
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        candidates = [...bucketWindows, ...summaryWindows];
+      } else {
+        candidates = standardQuotaWindows;
+      }
+      break;
+    }
   }
 
   const indexed = candidates.map((w, index) => ({
@@ -827,8 +934,17 @@ export const selectAccountQuotaListWindows = (
         : quotaWindows.slice(0, 2);
     case 'claude':
       return standardQuotaWindows;
-    default:
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        return [...bucketWindows, ...summaryWindows];
+      }
       return standardQuotaWindows;
+    }
   }
 };
 

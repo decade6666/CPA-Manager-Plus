@@ -88,10 +88,15 @@ const tempDir = (t) => {
 
 // ---------------------------------------------------------------- pin
 
-test('the pin is read from the cpa-v8-download stage of Dockerfile.runtime, amd64 only', () => {
-  const pin = loadCpaV8Pin();
-  assert.match(pin.version, /^\d+\.\d+\.\d+$/);
-  assert.match(pin.executableSha256, /^[0-9a-f]{64}$/);
+test('the pin is read from the cpa-v8-download stage of Dockerfile for amd64 and arm64', () => {
+  const amd64Pin = loadCpaV8Pin(ROOT, 'amd64');
+  assert.equal(amd64Pin.version, '8.1.29');
+  assert.equal(amd64Pin.executableSha256, '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c');
+  assert.deepEqual(loadCpaV8Pin(), amd64Pin);
+
+  const arm64Pin = loadCpaV8Pin(ROOT, 'arm64');
+  assert.equal(arm64Pin.version, '8.1.29');
+  assert.equal(arm64Pin.executableSha256, '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f');
 
   const dockerfile = [
     'FROM alpine AS cpa-download',
@@ -104,12 +109,13 @@ test('the pin is read from the cpa-v8-download stage of Dockerfile.runtime, amd6
     '      arm64) asset_arch="aarch64"; \\',
     '        executable_sha256="' + 'c'.repeat(64) + '" ;; \\',
     '    esac; \\',
-    '    asset_name="CLIProxyAPI_8.0.55_linux_${asset_arch}.tar.gz"; \\',
+    '    asset_name="CLIProxyAPI_8.1.29_linux_${asset_arch}.tar.gz"; \\',
     'FROM alpine AS next',
     '  amd64) executable_sha256="' + 'd'.repeat(64) + '" ;;',
   ].join('\n');
-  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.0.55', executableSha256: 'b'.repeat(64) });
-  assert.equal(defaultImageTag(pin), `cpampd-lite-cpa-v8:${pin.version}-${pin.executableSha256.slice(0, 12)}`);
+  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.1.29', executableSha256: 'b'.repeat(64) });
+  assert.deepEqual(readCpaV8Pin(dockerfile, 'arm64'), { version: '8.1.29', executableSha256: 'c'.repeat(64) });
+  assert.equal(defaultImageTag(amd64Pin), `cpampd-lite-cpa-v8:${amd64Pin.version}-${amd64Pin.executableSha256.slice(0, 12)}`);
 });
 
 test('a Dockerfile without a usable v8 pin is refused', () => {
@@ -122,6 +128,17 @@ test('a Dockerfile without a usable v8 pin is refused', () => {
     () => readCpaV8Pin('FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.0.1_linux_x\n'),
     /no amd64 executable_sha256/
   );
+  assert.throws(
+    () =>
+      readCpaV8Pin(
+        'FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.1.29_linux_amd64 && amd64) executable_sha256="' +
+          'b'.repeat(64) +
+          '" ;;\n',
+        'arm64'
+      ),
+    /no arm64 executable_sha256/
+  );
+  assert.throws(() => readCpaV8Pin('FROM alpine AS cpa-v8-download\n', 'riscv64'), /unsupported CPA v8 architecture/);
 });
 
 // ---------------------------------------------------------------- bundle
@@ -235,15 +252,21 @@ test('request-retry is found at any depth and must be unambiguous', () => {
 
 // ---------------------------------------------------------------- Lite contract
 
-test('the Lite panel still talks to /v0/management and updates request-retry with { value }', () => {
+test('the Lite panel prefers /v8/management with /v0/management fallback and updates request-retry v8-first', () => {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
-  // The harness drives exactly this call; a panel that moved to /v8/management or
-  // changed the payload must change the harness (and the compatibility ledger) too.
+  const configSource = read('apps/web/src/services/api/config.ts');
+  const targetSource = read('apps/web/src/panel/managementTarget.ts');
+  // The harness drives the v8 config + request-retry contract while config.ts
+  // preserves bounded 404/405 fallback to /v0/management/request-retry ({ value }).
   assert.match(
-    read('apps/web/src/services/api/config.ts'),
-    /updateRequestRetry:[^\n]*apiClient\.put\('\/request-retry', \{ value: retryCount \}\)/
+    configSource,
+    /updateRequestRetry:\s*\(retryCount:\s*number\)\s*=>\s*putScalarV8First\(\s*'\/config\/routing\/retry\/request-retry',\s*'\/request-retry',\s*retryCount\s*\)/
   );
-  assert.match(read('apps/web/src/panel/managementTarget.ts'), /endsWith\('\/v0\/management'\)/);
+  assert.match(configSource, /v8:\s*\(\)\s*=>\s*callV8Put\(v8Path,\s*value\)/);
+  assert.match(configSource, /v0:\s*\(\)\s*=>\s*apiClient\.put\(v0Path,\s*\{\s*value\s*\}\)/);
+  assert.match(targetSource, /endsWith\('\/v8\/management'\)/);
+  assert.match(targetSource, /endsWith\('\/v0\/management'\)/);
+  assert.match(targetSource, /'\/config\/routing\/retry\/request-retry'/);
 });
 
 // ---------------------------------------------------------------- release server
@@ -488,6 +511,40 @@ test('the identity probe is a throw-away container carrying the run label', () =
   );
   assert.throws(() => identityProbeArgs({ name: 'cpamp-probe', runToken: TOKEN, image: 'img' }), /refusing container name/);
   assert.throws(() => identityProbeArgs({ name: `${CONTAINER_PREFIX}${RUN}-image-probe`, runToken: 'short', image: 'img' }), /CSPRNG/);
+});
+
+test('docker run, release server, and identity probe honor linux/arm64 when requested', () => {
+  const name = `cpampd-lite-${RUN}-v8-explicit-enabled`;
+  const runArgs = dockerRunArgs({
+    name,
+    runId: RUN,
+    runToken: TOKEN,
+    image: 'img:arm64',
+    network: NETWORK,
+    configDir: '/tmp/cpampd-lite-x/v8',
+    releaseAddress: '172.19.0.2',
+    caPath: '/tmp/cpampd-lite-x/ca.pem',
+    platform: 'linux/arm64',
+  });
+  assert.equal(runArgs[runArgs.indexOf('--platform') + 1], 'linux/arm64');
+  const srvArgs = releaseServerArgs({
+    name: `cpampd-lite-${RUN}-release-server`,
+    runToken: TOKEN,
+    image: 'img:arm64',
+    network: NETWORK,
+    docRoot: '/tmp/cpampd-lite-x/release',
+    certDir: '/tmp/cpampd-lite-x/certs',
+    platform: 'linux/arm64',
+  });
+  assert.equal(srvArgs[srvArgs.indexOf('--platform') + 1], 'linux/arm64');
+  const probeArgs = identityProbeArgs({
+    name: `${CONTAINER_PREFIX}${RUN}-image-probe`,
+    runToken: TOKEN,
+    image: 'img:arm64',
+    platform: 'linux/arm64',
+  });
+  assert.equal(probeArgs[probeArgs.indexOf('--platform') + 1], 'linux/arm64');
+  assert.throws(() => dockerRunArgs({ name, runId: RUN, runToken: TOKEN, image: 'img', network: NETWORK, configDir: '/tmp/x', releaseAddress: '172.19.0.2', caPath: '/tmp/ca.pem', platform: 'linux/riscv64' }), /unsupported platform/);
 });
 
 test('a run token is a per-run CSPRNG value, not the name prefix', () => {
@@ -816,9 +873,9 @@ test('the in-container transport passes method, path, headers and body as separa
 
   const response = await request({
     method: 'PUT',
-    path: '/v0/management/request-retry',
+    path: '/v8/management/config/routing/retry/request-retry',
     headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ value: 11 }),
+    body: JSON.stringify(11),
   });
   assert.equal(response.status, 200);
   assert.equal(response.body.toString(), '{"ok":true}');
@@ -827,12 +884,12 @@ test('the in-container transport passes method, path, headers and body as separa
   const [, name, shell, dashC, script, argv0, method, target, headers, body] = calls[0];
   assert.deepEqual([name, shell, dashC, argv0], [container, 'bash', '-c', 'cpampd-lite-http']);
   assert.equal(method, 'PUT');
-  assert.equal(target, '/v0/management/request-retry');
+  assert.equal(target, '/v8/management/config/routing/retry/request-retry');
   assert.equal(
     Buffer.from(headers, 'base64').toString(),
     `authorization: Bearer ${KEY}\r\ncontent-type: application/json\r\n`
   );
-  assert.deepEqual(JSON.parse(Buffer.from(body, 'base64').toString()), { value: 11 });
+  assert.equal(JSON.parse(Buffer.from(body, 'base64').toString()), 11);
   assert(!script.includes(KEY), 'the probe script is fixed; values never travel inside it');
   assert.throws(() => createExecRequest({ docker, container: 'cpamp-runtime' }), /refusing container name/);
 });
@@ -899,15 +956,24 @@ async function standInCpa(t, { panel, configPath, faults = {} }) {
       }
       const authorized = req.headers.authorization === `Bearer ${KEY}`;
       if (!authorized && !faults.openApi) return send(401, '{"error":"invalid management key"}');
-      if (req.url === '/v0/management/config') return send(faults.configStatus ?? 200, faults.configBody ?? '{"debug":false}');
-      if (req.url === '/v0/management/request-retry') {
+      if (req.url === '/v8/management/config') {
+        return send(faults.configStatus ?? 200, faults.configBody ?? '{"routing":{"retry":{"request-retry":3}}}');
+      }
+      if (req.url === '/v8/management/config/routing/retry/request-retry') {
         if (req.method === 'PUT') {
           if (faults.putStatus) return send(faults.putStatus, '{}');
-          retry = JSON.parse(Buffer.concat(chunks).toString()).value;
+          const parsed = JSON.parse(Buffer.concat(chunks).toString());
+          if (typeof parsed !== 'number' || !Number.isInteger(parsed)) {
+            return send(400, '{"error":"invalid_config"}');
+          }
+          retry = parsed;
           if (!faults.noPersist) fs.writeFileSync(configPath, `host: "0.0.0.0"\nrequest-retry: ${retry}\n`);
-          return send(200, '{"status":"ok"}');
+          return send(200, '{"status":"ok","config-version":8}');
         }
-        return send(200, JSON.stringify({ 'request-retry': faults.staleRead ? 3 : retry }));
+        return send(
+          200,
+          faults.retryBody ?? JSON.stringify(faults.staleRead ? 3 : retry)
+        );
       }
       return send(404, 'not found', 'text/plain');
     });
@@ -1009,9 +1075,10 @@ test('the management contract rejects an open API, a refused key and a missing o
     await assert.rejects(checkManagementContract({ port, key: KEY, configPath, persistTimeoutMs: 400, ...extra }), expected);
   };
   await run({ openApi: true }, /without a key/);
-  await run({ configStatus: 403 }, /refused by \/v0\/management\/config \(403\)/);
+  await run({ configStatus: 403 }, /refused by \/v8\/management\/config \(403\)/);
   await run({ configBody: '[]' }, /not a JSON object/);
-  await run({ putStatus: 500 }, /PUT \/v0\/management\/request-retry answered 500/);
+  await run({ retryBody: '{"request-retry":3}' }, /returned non-numeric JSON/);
+  await run({ putStatus: 500 }, /PUT \/v8\/management\/config\/routing\/retry\/request-retry answered 500/);
   await run({ staleRead: true }, /does not report the updated request-retry/);
   await run({ noPersist: true }, /timed out waiting for request-retry to be written to config\.yaml/);
 });
@@ -1119,15 +1186,15 @@ test('arguments: defaults, every flag, and usage errors', () => {
   const parsed = parseArgs([
     '--bundle-only', '--skip-build', '--build-cpa-image', '--cpa-image', 'img:1', '--panel', 'x/management.html',
     '--panel-source', 'mounted', '--layouts', 'v8', '--static-path-modes', 'explicit-management-static-path',
-    '--repository', 'o/r', '--report', 'out.json',
+    '--arch', 'arm64', '--repository', 'o/r', '--report', 'out.json',
   ]);
   assert.equal(parsed.cpaImage, 'img:1');
   assert.deepEqual(parsed.layouts, ['v8']);
   assert.deepEqual(parsed.staticPathModes, ['explicit-management-static-path']);
   assert.equal(parsed.panelSource, 'mounted');
+  assert.equal(parsed.arch, 'arm64');
   assert.equal(parsed.repository, 'o/r');
   assert(path.isAbsolute(parsed.panel) && path.isAbsolute(parsed.report));
-
   for (const bad of [
     ['--nope'],
     ['--cpa-image'],
@@ -1138,6 +1205,7 @@ test('arguments: defaults, every flag, and usage errors', () => {
     ['--static-path-modes', 'config-sibling-static,other'],
     ['--static-path-modes', ','],
     ['--repository', 'not-a-repo'],
+    ['--arch', 'riscv64'],
   ]) {
     assert.throws(() => parseArgs(bad), UsageError, bad.join(' '));
   }
@@ -1251,6 +1319,38 @@ test('an image passes identity only when it matches the Dockerfile.runtime pin, 
   );
 });
 
+test('verifyImageIdentity accepts linux/arm64 pin and rejects mismatched arch', () => {
+  const arm64Pin = loadCpaV8Pin(ROOT, 'arm64');
+  const arm64Docker = identityDocker({
+    info: { id: 'sha256:armgood', os: 'linux', architecture: 'arm64' },
+    output: identityProbeOutput({ sha: arm64Pin.executableSha256, version: arm64Pin.version }),
+  });
+  const result = verifyImageIdentity({
+    docker: arm64Docker,
+    image: 'cpampd-lite-cpa-v8:arm64',
+    pin: arm64Pin,
+    runId: RUN,
+    arch: 'arm64',
+  });
+  assert.deepEqual(result, {
+    image: 'cpampd-lite-cpa-v8:arm64',
+    imageId: 'sha256:armgood',
+    version: arm64Pin.version,
+    executableSha256: arm64Pin.executableSha256,
+  });
+  assert.deepEqual(arm64Docker.probeCalls, [
+    { name: `${CONTAINER_PREFIX}${RUN}-image-probe`, image: 'sha256:armgood', platform: 'linux/arm64' },
+  ]);
+  const amd64Docker = identityDocker({
+    info: { id: 'sha256:amd', os: 'linux', architecture: 'amd64' },
+    output: identityProbeOutput({ sha: arm64Pin.executableSha256, version: arm64Pin.version }),
+  });
+  assert.throws(
+    () => verifyImageIdentity({ docker: amd64Docker, image: 'img', pin: arm64Pin, runId: RUN, arch: 'arm64' }),
+    /is linux\/amd64, want linux\/arm64/
+  );
+});
+
 test('an image that differs from the pin in any probed field is refused', () => {
   const verify = (docker) => () => verifyImageIdentity({ docker, image: 'cpampd-lite-cpa-v8:tag', pin: PIN, runId: RUN });
   const sha = 'f'.repeat(64);
@@ -1312,14 +1412,17 @@ async function startContainerStandIn(t, { configDir, disabled = false }) {
       if (!key || req.headers.authorization !== `Bearer ${key}`) {
         return send(401, '{"error":"invalid management key"}');
       }
-      if (req.url === '/v0/management/config') return send(200, '{}');
-      if (req.url === '/v0/management/request-retry') {
+      if (req.url === '/v8/management/config') return send(200, '{}');
+      if (req.url === '/v8/management/config/routing/retry/request-retry') {
         if (req.method === 'PUT') {
-          const value = JSON.parse(Buffer.concat(chunks).toString('utf8')).value;
+          const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (typeof value !== 'number' || !Number.isInteger(value)) {
+            return send(400, '{"error":"invalid_config"}');
+          }
           fs.writeFileSync(configPath, text.replace(/^([ \t]*request-retry:)[ \t]*-?\d+/m, `$1 ${value}`));
-          return send(200, '{"status":"ok"}');
+          return send(200, '{"status":"ok","config-version":8}');
         }
-        return send(200, JSON.stringify({ 'request-retry': persistedRequestRetry(text) }));
+        return send(200, JSON.stringify(persistedRequestRetry(text)));
       }
       return send(404, 'not found', 'text/plain');
     });
@@ -1336,7 +1439,7 @@ const configDirOf = (args) => {
 const roleOf = (name) => name.split('-').at(-1);
 
 /** A Docker double that records what a real container would have been asked to run. */
-function fakeAcceptanceDocker({ releaseAddress = '172.19.0.2', onStart = () => {}, releaseFailures = [], logsOf = () => '' } = {}) {
+function fakeAcceptanceDocker({ releaseAddress = '172.19.0.2', arch = 'amd64', onStart = () => {}, releaseFailures = [], logsOf = () => '' } = {}) {
   const starts = [];
   const probeCalls = [];
   const rm = [];
@@ -1353,11 +1456,12 @@ function fakeAcceptanceDocker({ releaseAddress = '172.19.0.2', onStart = () => {
     get releaseAllCalls() {
       return releaseAllCalls;
     },
-    available: () => 'linux/amd64',
-    imageInfo: () => ({ id: 'sha256:good', os: 'linux', architecture: 'amd64' }),
+    available: () => `linux/${arch}`,
+    imageInfo: () => ({ id: `sha256:good-${arch}`, os: 'linux', architecture: arch }),
     probeImage: (spec) => {
       probeCalls.push(spec);
-      return identityProbeOutput();
+      const pin = loadCpaV8Pin(ROOT, arch);
+      return identityProbeOutput({ sha: pin.executableSha256, version: pin.version });
     },
     createNetwork(name) {
       networks.push(name);
@@ -1582,6 +1686,44 @@ test('stub mode accepts the served download and records the two release-server r
   assert.equal(entry.disabled.status, 404);
   assert.equal(entry.disabled.releaseServerRequests, 0);
   assert.equal(report.cleanup.ok, true);
+});
+
+test('runAcceptance auto-detects linux/arm64 images and propagates --platform linux/arm64 to all containers', async (t) => {
+  const panelPath = path.join(tempDir(t), 'management.html');
+  fs.writeFileSync(panelPath, GOOD_HTML);
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'cpampd-lite-test-base-'));
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const servers = new Map();
+  const docker = fakeAcceptanceDocker({
+    arch: 'arm64',
+    onStart: (spec) => {
+      if (roleOf(spec.name) === 'server') return;
+      const dir = configDirOf(spec.args);
+      servers.set(spec.name, startContainerStandIn(t, { configDir: dir, disabled: roleOf(spec.name) !== 'enabled' }));
+    },
+  });
+  const run = capture();
+  const code = await runAcceptance(
+    mountedArgs(panelPath, 'config-sibling-static', 'v8'),
+    {
+      dockerFactory: () => docker,
+      requestFactory: requestFactoryFor(servers),
+      certificateFactory: () => ({ key: 'k', cert: 'c' }),
+      stdout: run.stdout,
+      stderr: run.stderr,
+      tmpBase,
+      signals: new EventEmitter(),
+    }
+  );
+  assert.equal(code, 0, `${run.streams.err}\n${run.streams.out}`);
+  const report = JSON.parse(run.streams.out);
+  assert.equal(report.verdict, 'pass');
+  assert.deepEqual(report.cpaPin, loadCpaV8Pin(ROOT, 'arm64'));
+  assert.equal(docker.probeCalls[0].platform, 'linux/arm64');
+  for (const spec of docker.starts) {
+    assert.equal(spec.args[spec.args.indexOf('--platform') + 1], 'linux/arm64', spec.name);
+  }
 });
 
 // ---------------------------------------------------------------- failure and signal cleanup

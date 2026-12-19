@@ -79,7 +79,7 @@ func fixture(t *testing.T) (*Service, *fakeWire, *observedRuntime, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := &observedRuntime{status: model.RuntimeObservedStatus{Identity: cpa.PrivateKeyRuntime, Generation: 7, State: model.RuntimeStateReady, ActiveGatewayArtifact: &model.ActiveGatewayArtifact{ArtifactID: cpa.PrivateKeyArtifact, Version: "8.0.55"}}}
+	rt := &observedRuntime{status: model.RuntimeObservedStatus{Identity: cpa.PrivateKeyRuntime, Generation: 7, State: model.RuntimeStateReady, ActiveGatewayArtifact: &model.ActiveGatewayArtifact{ArtifactID: model.RuntimeArtifactID(cpa.PrivateKeyArtifact), Version: "8.1.29"}}}
 	w := &fakeWire{configured: true, auth: true}
 	s := New(r, keys, rt)
 	s.wire = w
@@ -231,5 +231,30 @@ func TestHostPermitIsNotAnEnvironmentFlag(t *testing.T) {
 	p.ExpiresAtMS = now.Add(11 * time.Minute).UnixMilli()
 	if p.valid(now) {
 		t.Fatal("unbounded permit accepted")
+	}
+}
+
+func TestApplyRefusesIneligibleSecretWithoutClaimingInitialInstall(t *testing.T) {
+	s, w, _, canonicalID := fixture(t)
+	custom, created, err := s.keys.CreateWithSecret(t.Context(), strings.Repeat("d", 32), "Custom Initial", "sk-custom-initial-2026")
+	if err != nil || !created {
+		t.Fatalf("CreateWithSecret(custom): %v", err)
+	}
+
+	state, err := s.Apply(t.Context(), string(custom.Key.ID), 7)
+	if !errors.Is(err, cpa.ErrProofUnavailable) || state.Attempted || w.calls != 0 {
+		t.Fatalf("Apply(custom on private fixture) = %#v err=%v calls=%d; want ErrProofUnavailable without consuming attempt", state, err, w.calls)
+	}
+
+	attempt, err := s.repo.InitialInstall(t.Context())
+	if err != nil || attempt != nil {
+		t.Fatalf("InitialInstall claimed on ineligible secret: attempt=%+v err=%v", attempt, err)
+	}
+
+	// Because the one-shot journal remained unclaimed, installing a valid canonical
+	// key immediately afterwards still succeeds.
+	validState, err := s.Apply(t.Context(), canonicalID, 7)
+	if err != nil || !validState.Attempted || !validState.CPAConfigured || validState.RuntimeState != "effective_observed" {
+		t.Fatalf("subsequent canonical Apply failed: %#v err=%v", validState, err)
 	}
 }

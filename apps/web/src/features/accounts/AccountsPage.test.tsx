@@ -10,7 +10,9 @@ import { Drawer } from '@/components/ui/Drawer';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { SiwcStatusBadge } from '@/components/ui/SiwcStatusBadge';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { ProviderStatusBar } from '@/components/providers/ProviderStatusBar';
 import {
   ANTIGRAVITY_CONFIG,
@@ -19,7 +21,11 @@ import {
   CODEX_SUMMARY_CONFIG,
   XAI_CONFIG,
 } from '@/components/quota';
-import { accountQuotaSnapshotApi, type ApiCallResult } from '@/services/api';
+import {
+  accountQuotaSnapshotApi,
+  type ApiCallResult,
+  type ConsumeCodexResetCreditResult,
+} from '@/services/api';
 import type {
   AuthFileItem,
   CodexQuotaState,
@@ -44,7 +50,21 @@ import {
   getAuthFileSelectionKey,
 } from '@/features/authFiles/model/credentialStatus';
 import type { AuthFilesCredentialMutation } from '@/features/authFiles/hooks/useAuthFilesData';
-import { clearAccountCredentialEvidenceBoundaryStateCache } from './model/accountCredentialEvidenceStorage';
+import {
+  buildCodexResetCreditLockKey,
+  clearCodexResetCreditAuditLogForTests,
+  getCodexResetCreditAuditLog,
+  getCodexResetPendingIntent,
+  recordCodexResetPendingIntent,
+  resetCodexResetCreditLocksForTests,
+} from '@/utils/quota';
+import {
+  clearAccountCredentialEvidenceBoundaryStateCache,
+  saveAccountCredentialEvidenceBoundaryState,
+} from './model/accountCredentialEvidenceStorage';
+import { createCredentialInspectionSnapshotScopeKey } from './hooks/useCredentialInspectionSnapshot';
+import { createCodexInspectionConnectionFingerprint } from '@/features/monitoring/codexInspection';
+import type { AccountCredentialEvidenceBoundary } from './model/accountCredentialEvidence';
 import {
   clearAccountCredentialMutationMarkersForTests,
   createAccountCredentialMutationBaseline,
@@ -64,6 +84,7 @@ import type { CodexReauthTarget } from '@/features/oauth/codexReauthModel';
 import { AccountDiagnosticsTab } from './components/accountDetail/AccountDiagnosticsTab';
 import { AccountModelsTab } from './components/accountDetail/AccountModelsTab';
 import { AccountOverviewTab } from './components/accountDetail/AccountOverviewTab';
+import { AccountPluginTab } from './components/accountDetail/AccountPluginTab';
 import { AccountQuotaTab } from './components/accountDetail/AccountQuotaTab';
 import { QuotaWindowCard } from './components/QuotaWindowCard';
 import { IconChartLine, IconRefreshCw, IconTrendingUp } from '@/components/ui/icons';
@@ -364,6 +385,19 @@ const { mocks } = vi.hoisted(() => {
   return {
     mocks: {
       files: [codexFile] as AuthFileItem[],
+      useRealAuthFilesData: false,
+      authFilesList: vi.fn<() => Promise<{ files: AuthFileItem[] }>>(),
+      authFilesLookup: vi.fn<() => Promise<AuthFileItem[]>>(),
+      authFilesSetStatus: vi.fn<
+        (
+          ...args: unknown[]
+        ) => Promise<{ status: string; disabled: boolean; mutationScope?: 'credential' | 'source-file' }>
+      >(async () => {
+        throw new Error('Unexpected status mutation in read-only test');
+      }),
+      authFilesPatchFields: vi.fn(async () => {
+        throw new Error('Unexpected field patch in read-only test');
+      }),
       authFilesLoading: false,
       selectedFiles: new Set<string>(),
       selectionCount: 0,
@@ -384,12 +418,40 @@ const { mocks } = vi.hoisted(() => {
       },
       location: { pathname: '/accounts', search: '' },
       apiBase: 'http://cpa-a.local:8317',
+      connectionStatus: 'connected' as 'connected' | 'disconnected' | 'connecting' | 'error',
+      supportsPlugin: false as boolean | undefined,
+      pluginCatalogState: {
+        pluginsEnabled: false,
+        plugins: [] as Array<Record<string, unknown>>,
+        manifestsByPluginId: {} as Record<string, Record<string, unknown>>,
+        status: 'loaded' as 'idle' | 'loading' | 'loaded' | 'error' | 'revoked',
+        loading: false,
+        loaded: true,
+        error: null as string | null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      } as {
+        pluginsEnabled: boolean;
+        plugins: Array<Record<string, unknown>>;
+        manifestsByPluginId: Record<string, Record<string, unknown>>;
+        status?: 'idle' | 'loading' | 'loaded' | 'error' | 'revoked';
+        loading?: boolean;
+        loaded: boolean;
+        error?: string | null;
+        manifestsSettled: boolean;
+        ensureLoaded: () => Promise<void>;
+      },
+      visualEffectsMode: 'full' as 'full' | 'reduced' | 'none',
       managementKey: 'manager-key',
       navigate: vi.fn(),
       showNotification: vi.fn(),
       showConfirmation: vi.fn(),
+      hideConfirmation: vi.fn(),
       loadFiles: vi.fn<
-        (options?: { throwOnError?: boolean }) => Promise<AuthFileItem[] | undefined>
+        (options?: {
+          throwOnError?: boolean;
+          silent?: boolean;
+        }) => Promise<AuthFileItem[] | undefined>
       >(async () => undefined),
       lastAuthFilesDataOptions: null as null | {
         connectionFingerprint?: string | null;
@@ -402,15 +464,27 @@ const { mocks } = vi.hoisted(() => {
       batchPatchFields: vi.fn(async () => ({ success: 1, failed: 0, failedNames: [] })),
       batchSetStatus: vi.fn(async () => undefined),
       consumeResetCredit: vi.fn(
-        async (): Promise<ApiCallResult> => ({
+        async (params?: {
+          creditId?: string;
+          redeemRequestId?: string;
+        }): Promise<ConsumeCodexResetCreditResult> => ({
           statusCode: 200,
-          hasStatusCode: true,
-          header: {},
-          body: { code: 'reset' },
-          bodyText: '{"code":"reset"}',
+          outcome: 'reset',
+          code: 'reset',
+          redeemRequestId: params?.redeemRequestId ?? 'redeem-req-default',
+          requestedCreditId: params?.creditId ?? 'default-cred',
+          consumedCreditId: params?.creditId ?? 'default-cred',
+          consumedCreditMismatch: false,
+          windowsReset: 1,
         })
       ),
-      resetQuota: vi.fn(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
+      resetQuota: vi.fn<
+        (authIndex?: string, requestScope?: unknown) => Promise<{
+          status: string;
+          auth_index: string;
+          models: string[];
+        }>
+      >(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
       apiRequest: vi.fn(
         async (
           _call?: { url?: string; authIndex?: string; method?: string; header?: Record<string, string> },
@@ -425,6 +499,7 @@ const { mocks } = vi.hoisted(() => {
       ),
       batchDownload: vi.fn(async () => undefined),
       batchDelete: vi.fn(),
+      reconcileAuthFileSource: vi.fn(async (_name?: string) => undefined),
       handleDelete: vi.fn(),
       handleDownload: vi.fn(async () => undefined),
       handleCredentialRefresh: vi.fn(async () => undefined),
@@ -460,6 +535,7 @@ const { mocks } = vi.hoisted(() => {
           pendingCount: 0,
         })
       ),
+      fetchPluginQuota: vi.fn(),
       getAnalytics: vi.fn(
         async (_base: string, _key: string | undefined, _request: unknown): Promise<unknown> => ({
           generated_at_ms: 1,
@@ -550,11 +626,13 @@ const { mocks } = vi.hoisted(() => {
         codexQuota: {},
         kimiQuota: {},
         xaiQuota: {},
+        genericQuota: {} as Record<string, unknown>,
         setAntigravityQuota: vi.fn(),
         setClaudeQuota: vi.fn(),
         setCodexQuota: vi.fn(),
         setKimiQuota: vi.fn(),
         setXaiQuota: vi.fn(),
+        setGenericQuota: vi.fn(),
       },
       // `language` is the language of the hook call that produced this translator,
       // matching a `t` bound to i18next's current language.
@@ -576,6 +654,7 @@ const { mocks } = vi.hoisted(() => {
         if (typeof options.tokens === 'string') parts.push(options.tokens);
         if (typeof options.cost === 'string') parts.push(options.cost);
         if (typeof options.rate === 'string') parts.push(options.rate);
+        if (typeof options.days === 'number') parts.push(String(options.days));
         return parts.length > 0 ? `${key}:${parts.join(':')}` : key;
       },
       quotaDisplayWindowsOverride: null as AccountQuotaDisplayWindow[] | null,
@@ -670,12 +749,10 @@ vi.mock('@/hooks/useUnsavedChangesGuard', () => ({
     };
   },
 }));
-vi.mock('@/features/authFiles/hooks/useAuthFilesData', () => ({
-  useAuthFilesData: (
-    options: {
-      connectionFingerprint?: string | null;
-      onCredentialMutation?: (mutation: AuthFilesCredentialMutation) => void;
-    } = {}
+vi.mock('@/features/authFiles/hooks/useAuthFilesData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/authFiles/hooks/useAuthFilesData')>();
+  const useMockAuthFilesData = (
+    options: Parameters<typeof actual.useAuthFilesData>[0] = {}
   ) => {
     mocks.lastAuthFilesDataOptions = options;
     return {
@@ -707,9 +784,14 @@ vi.mock('@/features/authFiles/hooks/useAuthFilesData', () => ({
       batchSetStatus: mocks.batchSetStatus,
       batchPatchFields: mocks.batchPatchFields,
       batchDelete: mocks.batchDelete,
+      reconcileAuthFileSource: mocks.reconcileAuthFileSource,
     };
-  },
-}));
+  };
+  return {
+    useAuthFilesData: (options: Parameters<typeof actual.useAuthFilesData>[0]) =>
+      (mocks.useRealAuthFilesData ? actual.useAuthFilesData : useMockAuthFilesData)(options),
+  };
+});
 
 vi.mock('@/features/authFiles/hooks/useAuthFilesOauth', () => ({
   useAuthFilesOauth: () => ({
@@ -778,6 +860,7 @@ vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
       note: '',
       headersText: '',
       excludedModelsText: '',
+  modelAliases: [],
       disableCooling: 'inherit' as const,
       requestRetry: '',
       websockets: false,
@@ -880,6 +963,8 @@ vi.mock('@/features/authFiles/components/OAuthModelAliasCard', () => ({
     hasLoaded?: boolean;
     loadState: string;
     modelAlias: Record<string, unknown[]>;
+    viewMode?: 'list' | 'diagram';
+    onViewModeChange?: (mode: 'list' | 'diagram') => void;
   }) => {
     mocks.lastOAuthModelAliasCardProps = props as unknown as Record<string, unknown>;
     return (
@@ -943,6 +1028,9 @@ vi.mock('@/services/api', () => ({
   apiCallApi: {
     request: mocks.apiRequest,
   },
+  pluginsApi: {
+    fetchQuota: mocks.fetchPluginQuota,
+  },
   accountQuotaSnapshotApi: {
     write: vi.fn(async (_base, _managementKey, entries: unknown[]) => ({
       observed_at_ms: Date.now(),
@@ -974,11 +1062,21 @@ vi.mock('@/services/api', () => ({
     listAccountActionCandidates: mocks.listAccountActionCandidates,
   },
   authFilesApi: {
+    list: mocks.authFilesList,
+    listStrict: mocks.authFilesList,
+    lookup: mocks.authFilesLookup,
+    setStatus: mocks.authFilesSetStatus,
+    setStatusWithFallback: mocks.authFilesSetStatus,
+    setStatusWithPluginSourceFallback: mocks.authFilesSetStatus,
+    setVerifiedSourceFileStatus: mocks.authFilesSetStatus,
+    patchFields: mocks.authFilesPatchFields,
+    patchFieldsWithPluginSourceFallback: mocks.authFilesPatchFields,
+    patchFieldsForAuthIndexes: mocks.authFilesPatchFields,
     resetQuota: mocks.resetQuota,
   },
   consumeCodexRateLimitResetCredit: mocks.consumeResetCredit,
+  createCodexRedeemRequestId: () => `redeem-req-${++redeemReqSeq}`,
 }));
-
 vi.mock('@/services/api/usageService', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/api/usageService')>();
   return {
@@ -1001,25 +1099,29 @@ vi.mock('@/stores', () => ({
     selector?: (state: {
       showNotification: typeof mocks.showNotification;
       showConfirmation: typeof mocks.showConfirmation;
+      hideConfirmation: typeof mocks.hideConfirmation;
     }) => unknown
   ) => {
     const state = {
       showNotification: mocks.showNotification,
       showConfirmation: mocks.showConfirmation,
+      hideConfirmation: mocks.hideConfirmation,
     };
     return selector ? selector(state) : state;
   },
   useAuthStore: (
     selector: (state: {
       apiBase: string;
-      connectionStatus: 'connected';
+      connectionStatus: 'connected' | 'disconnected' | 'connecting' | 'error';
       managementKey: string;
+      supportsPlugin?: boolean;
     }) => unknown
   ) =>
     selector({
       apiBase: mocks.apiBase,
-      connectionStatus: 'connected',
+      connectionStatus: mocks.connectionStatus,
       managementKey: mocks.managementKey,
+      supportsPlugin: mocks.supportsPlugin,
     }),
   useQuotaStore: (
     selector: (state: {
@@ -1028,15 +1130,55 @@ vi.mock('@/stores', () => ({
       codexQuota: Record<string, never>;
       kimiQuota: Record<string, never>;
       xaiQuota: Record<string, never>;
+      genericQuota: Record<string, unknown>;
       setAntigravityQuota: () => void;
       setClaudeQuota: () => void;
       setCodexQuota: () => void;
       setKimiQuota: () => void;
       setXaiQuota: () => void;
+      setGenericQuota: () => void;
     }) => unknown
   ) => selector(mocks.quotaState),
   useThemeStore: (selector: (state: { resolvedTheme: 'light' | 'dark' }) => unknown) =>
     selector({ resolvedTheme: 'light' }),
+  useVisualEffectsStore: (
+    selector: (state: { mode: 'full' | 'reduced' | 'none' }) => unknown
+  ) => selector({ mode: mocks.visualEffectsMode }),
+  usePluginCatalogStore: Object.assign(
+    (selector: (state: typeof mocks.pluginCatalogState) => unknown) => {
+      const state = {
+        ...mocks.pluginCatalogState,
+        loading: Boolean(mocks.pluginCatalogState.loading),
+        error: mocks.pluginCatalogState.error ?? null,
+        status:
+          mocks.pluginCatalogState.status ??
+          (mocks.pluginCatalogState.error
+            ? ('error' as const)
+            : mocks.pluginCatalogState.loading
+              ? ('loading' as const)
+              : mocks.pluginCatalogState.loaded
+                ? ('loaded' as const)
+                : ('idle' as const)),
+      };
+      return selector(state);
+    },
+    {
+      getState: () => ({
+        ...mocks.pluginCatalogState,
+        loading: Boolean(mocks.pluginCatalogState.loading),
+        error: mocks.pluginCatalogState.error ?? null,
+        status:
+          mocks.pluginCatalogState.status ??
+          (mocks.pluginCatalogState.error
+            ? ('error' as const)
+            : mocks.pluginCatalogState.loading
+              ? ('loading' as const)
+              : mocks.pluginCatalogState.loaded
+                ? ('loaded' as const)
+                : ('idle' as const)),
+      }),
+    }
+  ),
   usePinnedAccountsStore: (
     selector: (state: {
       pinnedKeys: string[];
@@ -1260,13 +1402,70 @@ const createDeferred = <T,>() => {
   return { promise, reject, resolve };
 };
 
-const makeResetCredit = (id: string): CodexRateLimitResetCredit => ({
+let redeemReqSeq = 0;
+
+const makeResetCredit = (
+  id: string,
+  overrides: Partial<CodexRateLimitResetCredit> = {}
+): CodexRateLimitResetCredit => ({
   id,
+  resetType: 'codex_rate_limits',
   status: 'available',
   grantedAt: new Date(Date.now() - 60_000).toISOString(),
   expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+  ...overrides,
 });
 
+const makeRawResetCredit = (
+  id: string,
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> => ({
+  id,
+  reset_type: 'codex_rate_limits',
+  status: 'available',
+  granted_at: new Date(Date.now() - 60_000).toISOString(),
+  expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+  ...overrides,
+});
+
+const makeResetCreditsApiResponse = (
+  credits: Array<Record<string, unknown>>,
+  availableCount: number | null = credits.length,
+  extra: Record<string, unknown> = {}
+): ApiCallResult => {
+  const body: Record<string, unknown> = {
+    ...(availableCount !== null ? { available_count: availableCount } : {}),
+    credits,
+    ...extra,
+  };
+  return {
+    statusCode: 200,
+    hasStatusCode: true,
+    header: {},
+    body,
+    bodyText: JSON.stringify(body),
+  };
+};
+
+const isResetModalOpen = (renderer: ReactTestRenderer): boolean =>
+  renderer.root.findAllByProps({ 'data-codex-reset-modal-open': 'true' }).length > 0;
+const clickResetModalConfirm = async (renderer: ReactTestRenderer): Promise<void> => {
+  const confirmBtn = renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' });
+  await act(async () => {
+    confirmBtn.props.onClick();
+    await Promise.resolve();
+  });
+  await flushPromises();
+};
+
+const clickResetModalCancel = async (renderer: ReactTestRenderer): Promise<void> => {
+  const cancelBtn = renderer.root.findByProps({ 'data-codex-reset-cancel': 'true' });
+  await act(async () => {
+    cancelBtn.props.onClick();
+    await Promise.resolve();
+  });
+  await flushPromises();
+};
 const makeInspectionSnapshot = (
   files: AuthFileItem[],
   results: Array<Partial<CodexInspectionResult>>,
@@ -1319,6 +1518,30 @@ const flushPromises = async () => {
     await Promise.resolve();
     await Promise.resolve();
   });
+};
+
+const createMemoryStorage = (): Storage => {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? (store.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
 };
 
 // The app switches language through this store, which also drives `i18n`;
@@ -1385,6 +1608,19 @@ describe('AccountsPage replacement flows', () => {
       window.location.hash = '';
     }
     mocks.files = [makeCodexFile('codex.json', 'auth-1', 'codex@example.com')];
+    mocks.useRealAuthFilesData = false;
+    mocks.authFilesList.mockReset();
+    mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+    mocks.authFilesLookup.mockReset();
+    mocks.authFilesLookup.mockResolvedValue([]);
+    mocks.authFilesSetStatus.mockReset();
+    mocks.authFilesSetStatus.mockImplementation(async () => {
+      throw new Error('Unexpected status mutation in read-only test');
+    });
+    mocks.authFilesPatchFields.mockReset();
+    mocks.authFilesPatchFields.mockImplementation(async () => {
+      throw new Error('Unexpected field patch in read-only test');
+    });
     mocks.authFilesLoading = false;
     useUsageHeaderSnapshotStore.setState({
       scopeKey: '',
@@ -1409,7 +1645,21 @@ describe('AccountsPage replacement flows', () => {
     mocks.lastUnsavedGuardOptions = null;
     mocks.location = { pathname: '/accounts', search: '' };
     mocks.apiBase = 'http://cpa-a.local:8317';
+    mocks.connectionStatus = 'connected';
     mocks.managementKey = 'manager-key';
+    mocks.supportsPlugin = false;
+    mocks.pluginCatalogState = {
+      pluginsEnabled: false,
+      plugins: [],
+      manifestsByPluginId: {},
+      status: 'loaded',
+      loading: false,
+      loaded: true,
+      error: null,
+      manifestsSettled: true,
+      ensureLoaded: vi.fn(async () => undefined),
+    };
+    mocks.visualEffectsMode = 'full';
     mocks.panelFeatureAvailability = {
       checking: false,
       managerServiceBase: 'http://manager.local:18317',
@@ -1427,6 +1677,7 @@ describe('AccountsPage replacement flows', () => {
     });
     mocks.showNotification.mockClear();
     mocks.showConfirmation.mockClear();
+    mocks.hideConfirmation.mockClear();
     vi.mocked(publishAccountCredentialMutationRevision).mockClear();
     mocks.toggleSelect.mockClear();
     mocks.selectAllVisible.mockClear();
@@ -1434,33 +1685,29 @@ describe('AccountsPage replacement flows', () => {
     mocks.deselectAll.mockClear();
     mocks.batchSetStatus.mockClear();
     mocks.batchPatchFields.mockClear();
-    mocks.consumeResetCredit.mockClear();
-    mocks.consumeResetCredit.mockResolvedValue({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      body: { code: 'reset' },
-      bodyText: '{"code":"reset"}',
-    });
-    mocks.resetQuota.mockClear();
+    mocks.reconcileAuthFileSource.mockClear();
+    redeemReqSeq = 0;
+    resetCodexResetCreditLocksForTests();
+    clearCodexResetCreditAuditLogForTests();
+    mocks.consumeResetCredit.mockReset();
+    mocks.consumeResetCredit.mockImplementation(
+      async (params?: { creditId?: string; redeemRequestId?: string }) => ({
+        statusCode: 200,
+        outcome: 'reset',
+        code: 'reset',
+        redeemRequestId: params?.redeemRequestId ?? 'redeem-req-default',
+        requestedCreditId: params?.creditId ?? 'default-cred',
+        consumedCreditId: params?.creditId ?? 'default-cred',
+        consumedCreditMismatch: false,
+        windowsReset: 1,
+      })
+    );
+    mocks.resetQuota.mockReset();
+    mocks.resetQuota.mockResolvedValue({ status: 'ok', auth_index: 'auth-1', models: [] });
     mocks.apiRequest.mockClear();
     mocks.apiRequest.mockImplementation(async (call?: { url?: string }): Promise<ApiCallResult> => {
       if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
-        return {
-          statusCode: 200,
-          hasStatusCode: true,
-          header: {},
-          body: {
-            available_count: 1,
-            credits: [
-              {
-                credit_id: 'default-cred',
-                redeemed_at: '2026-07-01T10:00:00Z',
-              },
-            ],
-          },
-          bodyText: '{"available_count":1,"credits":[]}',
-        };
+        return makeResetCreditsApiResponse([makeRawResetCredit('default-cred')], 1);
       }
       return {
         statusCode: 200,
@@ -1522,7 +1769,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getCodexInspectionRun.mockResolvedValue({ run: null, results: [] });
     mocks.getActiveQuotaCooldowns.mockReset();
     mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
-    mocks.recoverQuotaCooldown.mockClear();
+    mocks.recoverQuotaCooldown.mockReset();
     mocks.recoverQuotaCooldown.mockResolvedValue({ recovered: false });
     mocks.listAccountActionCandidates.mockReset();
     mocks.listAccountActionCandidates.mockResolvedValue({ items: [], pendingCount: 0 });
@@ -1531,12 +1778,15 @@ describe('AccountsPage replacement flows', () => {
     mocks.quotaState.codexQuota = {};
     mocks.quotaState.kimiQuota = {};
     mocks.quotaState.xaiQuota = {};
+    mocks.quotaState.genericQuota = {};
     mocks.quotaDisplayWindowsOverride = null;
     mocks.quotaState.setAntigravityQuota.mockReset();
     mocks.quotaState.setClaudeQuota.mockReset();
     mocks.quotaState.setCodexQuota.mockReset();
     mocks.quotaState.setKimiQuota.mockReset();
     mocks.quotaState.setXaiQuota.mockReset();
+    mocks.quotaState.setGenericQuota.mockReset();
+    mocks.fetchPluginQuota.mockReset();
     mocks.loadFiles.mockReset();
     mocks.loadFiles.mockImplementation(async () => mocks.files);
     mocks.lastAuthFilesDataOptions = null;
@@ -4843,7 +5093,7 @@ describe('AccountsPage replacement flows', () => {
 
     const renderer = await renderAccountsPage();
     const planSelect = renderer.root
-      .findAllByType(Select)
+      .findAllByType(MultiSelect)
       .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
     if (!planSelect) throw new Error('Accounts plan filter not found');
 
@@ -4852,10 +5102,9 @@ describe('AccountsPage replacement flows', () => {
       label: 'Unknown plan',
     });
     await act(async () => {
-      planSelect.props.onChange('unknown');
+      planSelect.props.onChange(['unknown']);
       await Promise.resolve();
     });
-
     expect(
       renderer.root.findAllByProps({
         'data-account-card': getAuthFileSelectionKey(mocks.files[0]),
@@ -4886,17 +5135,17 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
     };
 
     await act(async () => {
-      getPlanSelect().props.onChange('pro');
+      getPlanSelect().props.onChange(['pro']);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe('pro');
+    expect(getPlanSelect().props.values).toEqual(['pro']);
     expect(getPlanSelect().props.options).toContainEqual({ value: 'pro', label: 'Pro' });
     expect(getAccountListItemTexts(renderer)).toHaveLength(1);
     expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro.json');
@@ -4908,9 +5157,9 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe('pro');
+    expect(updatedSelect.props.values).toEqual(['pro']);
     expect(updatedSelect.props.options).toContainEqual({ value: 'pro', label: 'Pro' });
-    expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 20x' });
+    expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 200' });
     expect(
       renderer.root.findAll(
         (node) => node.type === 'article' && typeof node.props['data-account-card'] === 'string'
@@ -4933,7 +5182,7 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
@@ -4941,10 +5190,10 @@ describe('AccountsPage replacement flows', () => {
     const canonical = 'unknown:antigravity:antigravity future';
 
     await act(async () => {
-      getPlanSelect().props.onChange(canonical);
+      getPlanSelect().props.onChange([canonical]);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe(canonical);
+    expect(getPlanSelect().props.values).toEqual([canonical]);
     expect(getPlanSelect().props.options).toContainEqual({
       value: canonical,
       label: 'Antigravity Future',
@@ -4957,12 +5206,200 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe(canonical);
+    expect(updatedSelect.props.values).toEqual([canonical]);
     const selectedOption = updatedSelect.props.options.find(
       (option: { value: string }) => option.value === canonical
     );
     expect(selectedOption?.label).toBe('antigravity future');
     expect(selectedOption?.label).not.toContain('unknown:antigravity:');
+  });
+
+  it('supports multi-select plan OR filtering, single removal, and clearing back to all plans', async () => {
+    const claudePro = {
+      name: 'claude-pro.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus.json', 'codex-plus-auth', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free.json', 'codex-free-auth', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    const renderer = await renderAccountsPage();
+    const getPlanSelect = () => {
+      const select = renderer.root
+        .findAllByType(MultiSelect)
+        .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+      if (!select) throw new Error('Accounts plan filter not found');
+      return select;
+    };
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['pro', 'plus']);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual(['pro', 'plus']);
+    const orItems = getAccountListItemTexts(renderer);
+    expect(orItems).toHaveLength(2);
+    expect(orItems.some((text) => text.includes('claude-pro.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-plus.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-free.json'))).toBe(false);
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['plus']);
+      await Promise.resolve();
+    });
+    expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+    expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus.json');
+
+    await act(async () => {
+      getPlanSelect().props.onChange([]);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual([]);
+    expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+  });
+
+  it('hydrates legacy single-value plan storage, syncs multi-select URL/history, and updates mobile filter summary', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ planFilter: 'pro' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+
+    const claudePro = {
+      name: 'claude-pro-sync.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus-sync.json', 'codex-plus-sync', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free-sync.json', 'codex-free-sync', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    try {
+      const renderer = await renderAccountsPage();
+      const getPlanSelect = () => {
+        const select = renderer.root
+          .findAllByType(MultiSelect)
+          .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+        if (!select) throw new Error('Accounts plan filter not found');
+        return select;
+      };
+
+      // Legacy single-value localStorage string 'pro' migrates smoothly to ['pro']
+      expect(getPlanSelect().props.values).toEqual(['pro']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro-sync.json');
+
+      // Selecting a second plan persists array in localStorage, updates URL and mobile filter summary
+      mocks.navigate.mockClear();
+      await act(async () => {
+        getPlanSelect().props.onChange(['pro', 'plus']);
+        await Promise.resolve();
+      });
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').planFilter).toEqual([
+        'pro',
+        'plus',
+      ]);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        { pathname: '/accounts', search: '?plan=pro%2Cplus' },
+        { replace: true }
+      );
+      expect(treeText(renderer)).toContain('Pro, Plus');
+
+      // History navigation via hashchange applies legacy single-value URL and ?plan=all reset
+      mocks.location = { pathname: '/accounts', search: '?plan=plus' };
+      location.hash = '#/accounts?plan=plus';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual(['plus']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus-sync.json');
+
+      mocks.location = { pathname: '/accounts', search: '?plan=all' };
+      location.hash = '#/accounts?plan=all';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual([]);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('restores and persists the OAuth alias view mode through workspace storage', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts?view=oauth' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ oauthViewMode: 'diagram' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+    mocks.location = { pathname: '/accounts', search: '?view=oauth' };
+
+    try {
+      await renderAccountsPage();
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('diagram');
+
+      const changeViewMode = mocks.lastOAuthModelAliasCardProps?.onViewModeChange as
+        | ((mode: 'list' | 'diagram') => void)
+        | undefined;
+      expect(changeViewMode).toBeTypeOf('function');
+      await act(async () => {
+        changeViewMode?.('list');
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('list');
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').oauthViewMode).toBe(
+        'list'
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('updates the accounts view query when switching views', async () => {
@@ -5248,6 +5685,68 @@ describe('AccountsPage replacement flows', () => {
     );
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
+
+  it.each(['table', 'grid'])(
+    'keeps a single row status toggle scoped in %s layout',
+    async (layout) => {
+      mocks.location = { pathname: '/accounts', search: `?layout=${layout}` };
+      const pending = createDeferred<undefined>();
+      mocks.batchSetStatus.mockReturnValueOnce(pending.promise);
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+      const statusToggle = () =>
+        renderer.root
+          .findAllByType(ToggleSwitch)
+          .find((node) => node.props.ariaLabel === 'auth_files.status_toggle_label')!;
+
+      await act(async () => {
+        statusToggle().props.onChange(false);
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        [getAuthFilePatchTarget(mocks.files[0])],
+        false
+      );
+      expect(statusToggle().props.disabled).toBe(true);
+      await act(async () => {
+        pending.resolve(undefined);
+      });
+
+      expect(mocks.loadFiles).not.toHaveBeenCalled();
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+      expect(statusToggle().props.disabled).toBe(false);
+    }
+  );
+
+  it.each([true, false])(
+    'keeps the full reload for a multi-row status action with enabled=%s',
+    async (enabled) => {
+      mocks.files = [
+        makeCodexFile('first.json', 'auth-1', 'first@example.com'),
+        makeCodexFile('second.json', 'auth-2', 'second@example.com'),
+      ];
+      mocks.selectedFiles = new Set(mocks.files.map(getAuthFileSelectionKey));
+      mocks.selectionCount = 2;
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+
+      await act(async () => {
+        await findButtonByText(
+          renderer,
+          enabled ? 'accounts.enable' : 'accounts.disable'
+        ).props.onClick();
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        mocks.files.map(getAuthFilePatchTarget),
+        enabled
+      );
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('patches Codex websockets through auth-index aware batch fields', async () => {
     mocks.selectedFiles = new Set(['codex.json\u0000auth-1']);
@@ -8459,6 +8958,223 @@ describe('AccountsPage replacement flows', () => {
     expect(getAccountListItemTexts(renderer)[0]).toContain('high.json');
   });
 
+  it('sorts Codex account cards by paid subscription remaining time', async () => {
+    const now = Date.now();
+    mocks.files = [
+      makeCodexFile('later.json', 'auth-later', 'later@example.com'),
+      makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com'),
+      makeCodexFile('unknown.json', 'auth-unknown', 'unknown@example.com'),
+    ];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(mocks.files[0], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 20 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(mocks.files[1], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 3 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(mocks.files[2], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+      }),
+    };
+
+    const renderer = await renderAccountsPage();
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    expect(names[0]).toContain('sooner.json');
+    expect(names[1]).toContain('later.json');
+    expect(names[2]).toContain('unknown.json');
+  });
+
+  it('keeps pinned credentials ahead of remaining-time sort order', async () => {
+    const now = Date.now();
+    const laterFile = makeCodexFile('later.json', 'auth-later', 'later@example.com');
+    const soonerFile = makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com');
+    const unknownFile = makeCodexFile('unknown.json', 'auth-unknown', 'unknown@example.com');
+    mocks.files = [laterFile, soonerFile, unknownFile];
+    mocks.pinnedState.pinnedKeys = [getAuthFileSelectionKey(unknownFile)];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(laterFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 20 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(soonerFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 3 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(unknownFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+      }),
+    };
+
+    const renderer = await renderAccountsPage();
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    expect(names[0]).toContain('unknown.json');
+    expect(names[1]).toContain('sooner.json');
+    expect(names[2]).toContain('later.json');
+  });
+
+  it('keeps card remaining days homologous with sort=remaining when display quota is idle', async () => {
+    const now = Date.now();
+    const soonerDays = 3;
+    const splitDays = 5;
+    const laterDays = 20;
+    const soonerFile = {
+      ...makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const splitFile = {
+      ...makeCodexFile('split.json', 'auth-split', 'split@example.com'),
+      planType: 'plus',
+      last_refresh: 2_000,
+    } as AuthFileItem;
+    const laterFile = {
+      ...makeCodexFile('later.json', 'auth-later', 'later@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    mocks.files = [laterFile, splitFile, soonerFile];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(laterFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + laterDays * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(splitFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [],
+        subscriptionActiveUntil: now + splitDays * 86_400_000,
+        errorStatus: 401,
+        fetchedAtMs: 1_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(soonerFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + soonerDays * 86_400_000,
+      }),
+    };
+    const emptyBoundary = (): AccountCredentialEvidenceBoundary => ({
+      localAtMs: 0,
+      inspectionAtMs: 0,
+      inspectionBaselinePending: false,
+      headerAtMs: 0,
+      headerBaselinePending: false,
+      actionAtMs: 0,
+      actionBaselinePending: false,
+      authenticationActionAtMs: 0,
+      authenticationActionBaselinePending: false,
+      quotaActionAtMs: 0,
+      quotaActionBaselinePending: false,
+      cooldownAtMs: 0,
+      cooldownBaselinePending: false,
+      fallbackInspectionAtMs: 0,
+      fallbackInspectionBaselinePending: false,
+      fallbackHeaderAtMs: 0,
+      fallbackHeaderBaselinePending: false,
+      fallbackActionAtMs: 0,
+      fallbackActionBaselinePending: false,
+      fallbackCooldownAtMs: 0,
+      fallbackCooldownBaselinePending: false,
+      authenticationAtMs: 0,
+      rawStatusAtMs: 0,
+      rawStatusMessages: [],
+      rawStatusCodes: [],
+    });
+    const scopeKey = createCredentialInspectionSnapshotScopeKey(
+      createCodexInspectionConnectionFingerprint(mocks.apiBase, mocks.managementKey),
+      mocks.panelFeatureAvailability.managerServiceBase ?? '',
+      mocks.managementKey
+    );
+    saveAccountCredentialEvidenceBoundaryState(scopeKey, {
+      evidence: new Map([
+        [
+          getAuthFileSelectionKey(splitFile),
+          {
+            ...emptyBoundary(),
+            localAtMs: 2_000,
+          },
+        ],
+      ]),
+      status: new Map(),
+    });
+
+    const renderer = await renderAccountsPage();
+    const soonerText = getAccountCardText(renderer, getAuthFileSelectionKey(soonerFile));
+    const splitText = getAccountCardText(renderer, getAuthFileSelectionKey(splitFile));
+    const laterText = getAccountCardText(renderer, getAuthFileSelectionKey(laterFile));
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    const remainingOnCard = (text: string): number | null => {
+      const match = text.match(/accounts\.list_plan_remaining_days:(\d+)/);
+      return match ? Number(match[1]) : null;
+    };
+    const visibleDays = [
+      { name: 'sooner.json', days: remainingOnCard(soonerText) },
+      { name: 'split.json', days: remainingOnCard(splitText) },
+      { name: 'later.json', days: remainingOnCard(laterText) },
+    ];
+    const expectedOrder = [...visibleDays]
+      .sort((left, right) => {
+        if (left.days === null && right.days === null) return 0;
+        if (left.days === null) return 1;
+        if (right.days === null) return -1;
+        return left.days - right.days;
+      })
+      .map((item) => item.name);
+
+    expect(remainingOnCard(soonerText)).toBe(soonerDays);
+    expect(remainingOnCard(laterText)).toBe(laterDays);
+    expect(names[0]).toContain(expectedOrder[0]);
+    expect(names[1]).toContain(expectedOrder[1]);
+    expect(names[2]).toContain(expectedOrder[2]);
+  });
+
   it('renders xAI monthly billing and pay-as-you-go fallback on account cards', async () => {
     mocks.files = [
       {
@@ -8825,62 +9541,214 @@ describe('AccountsPage replacement flows', () => {
   describe('Claude reset quota presentation', () => {
     const arrangeClaudeResetQuota = (count: number | null = 2) => {
       const file = {
-        name: 'claude-reset.json', type: 'claude', provider: 'claude',
-        auth_index: 'claude-reset-1', disabled: false,
+        name: 'claude-reset.json',
+        type: 'claude',
+        provider: 'claude',
+        auth_index: 'claude-reset-1',
+        disabled: false,
       } as AuthFileItem;
       mocks.files = [file];
       mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(file, {
         status: 'success',
         windows: [
-          { id: 'five-hour', label: 'Five hours', usedPercent: 30, resetLabel: 'later',
-            resetAtMs: Date.now() + 5 * 60 * 60 * 1000, limitWindowSeconds: 5 * 60 * 60 },
-          { id: 'seven-day', label: 'Weekly', usedPercent: 45, resetLabel: 'later',
-            resetAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000, limitWindowSeconds: 7 * 24 * 60 * 60 },
+          {
+            id: 'five-hour',
+            label: 'Five hours',
+            usedPercent: 30,
+            resetLabel: 'later',
+            resetAtMs: Date.now() + 5 * 60 * 60 * 1000,
+            limitWindowSeconds: 5 * 60 * 60,
+          },
+          {
+            id: 'seven-day',
+            label: 'Weekly',
+            usedPercent: 45,
+            resetLabel: 'later',
+            resetAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000,
+            limitWindowSeconds: 7 * 24 * 60 * 60,
+          },
         ],
-        resetStatus: count === null ? null : {
-          eligible: count > 0, atLimit: true, nextGrantId: 'winter', cooldownUntil: null,
-          grants: [{ id: 'winter', label: 'Winter', resetsTotal: 3, resetsLeft: count,
-            startsAt: null, endsAt: '2030-01-01T00:00:00Z', usableNow: true, paused: false,
-            useRequiresLimit: true, givesBackWeekly: false, clears: ['seven_day'],
-            percentUsed: {}, resetType: 'weekly' }],
-        },
+        resetStatus:
+          count === null
+            ? null
+            : {
+                eligible: count > 0,
+                atLimit: true,
+                nextGrantId: 'winter',
+                cooldownUntil: null,
+                grants: [
+                  {
+                    id: 'winter',
+                    label: 'Winter',
+                    resetsTotal: 3,
+                    resetsLeft: count,
+                    startsAt: null,
+                    endsAt: '2030-01-01T00:00:00Z',
+                    usableNow: true,
+                    paused: false,
+                    useRequiresLimit: true,
+                    givesBackWeekly: false,
+                    clears: ['seven_day'],
+                    percentUsed: {},
+                    resetType: 'weekly',
+                  },
+                ],
+              },
       });
       return { file, selectionKey: getAuthFileSelectionKey(file) };
     };
 
-    it.each(['table', 'grid'] as const)(
-      'places Claude reset counts before remaining on the first %s quota header without a separate list action',
-      async (layout) => {
-        const { selectionKey } = arrangeClaudeResetQuota();
-        mocks.location = { pathname: '/accounts', search: `?layout=${layout}` };
-        const renderer = await renderAccountsPage();
-        const card = findAccountCardByKey(renderer, selectionKey);
-        const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
-        expect(badges).toHaveLength(1);
-        expect(readText(badges[0])).toBe('2');
-        const meta = badges[0].parent!;
-        const remaining = meta.children.findIndex((node) =>
-          typeof node !== 'string' && String(node.props.className).includes('quotaWindowPercent')
-        );
-        expect(remaining).toBeGreaterThan(meta.children.indexOf(badges[0]));
-        expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
-        expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
-      }
-    );
+    const openClaudeQuotaDetail = async (selectionKey: string) => {
+      const renderer = await renderAccountsPage();
+      await act(async () => {
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
+      });
+      await flushPromises();
+      return renderer;
+    };
 
-    it.each([0, null])('hides the list reset badge for zero or unknown rights (%s), like Codex', async (count) => {
-      const { selectionKey } = arrangeClaudeResetQuota(count);
+    it('places the Claude reset count before remaining on the first table quota header', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?layout=table' };
       const renderer = await renderAccountsPage();
       const card = findAccountCardByKey(renderer, selectionKey);
-      expect(card.findAllByProps({ 'data-account-reset-credits': selectionKey })).toHaveLength(0);
-      expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
+      const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
+      expect(badges).toHaveLength(1);
+      expect(readText(badges[0])).toBe('2');
+      const meta = badges[0].parent!;
+      const remaining = meta.children.findIndex(
+        (node) =>
+          typeof node !== 'string' && String(node.props.className).includes('quotaWindowPercent')
+      );
+      expect(remaining).toBeGreaterThan(meta.children.indexOf(badges[0]));
+      expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
     });
+
+    it('shows the Claude reset count in the grid card header button, like Codex', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      const renderer = await renderAccountsPage();
+      const card = findAccountCardByKey(renderer, selectionKey);
+      const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
+      expect(badges).toHaveLength(1);
+      expect(badges[0].props['data-detail-anchor']).toBe('reset-records');
+      expect(readText(badges[0])).toContain('2');
+      expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
+      await act(async () => {
+        badges[0].props.onClick({ stopPropagation: vi.fn(), preventDefault: vi.fn() });
+      });
+      await flushPromises();
+      expect(
+        renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+      ).toHaveLength(1);
+    });
+
+    it('disables the Claude reset action when no reset is available and nothing is pending', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota(0);
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(true);
+    });
+
+    it('does not start a Claude reset on a disabled credential without a pending recovery', async () => {
+      const { selectionKey, file } = arrangeClaudeResetQuota();
+      mocks.files = [{ ...file, disabled: true }];
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(true);
+    });
+
+    it('lets a disabled credential finish a pending Claude recovery', async () => {
+      const { selectionKey, file } = arrangeClaudeResetQuota(0);
+      mocks.files = [{ ...file, name: 'claude-pending-recovery.json', disabled: true }];
+      mocks.quotaState.claudeQuota = {};
+      const record = JSON.stringify({
+        authIndex: 'claude-pending-recovery',
+        organizationId: '11111111-2222-4333-8444-555555555555',
+        grantId: 'winter',
+        requestId: 'pending-request',
+        createdAt: Date.now(),
+        phase: 'sync',
+        outcome: 'reset',
+      });
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => (key.startsWith('cpamp:claude-reset:') ? record : null),
+        setItem: vi.fn(),
+        removeItem: vi.fn(),
+        clear: vi.fn(),
+        key: () => null,
+        length: 0,
+      });
+      const pendingKey = getAuthFileSelectionKey(mocks.files[0]);
+      const renderer = await openClaudeQuotaDetail(pendingKey);
+      const records = renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' });
+      expect(records).toHaveLength(1);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(false);
+      expect(selectionKey).not.toBe(pendingKey);
+      // The stored record can finish, but the disabled credential cannot spend a new grant.
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.allowNewReset !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      expect(reset[0].props.allowNewReset).toBe(false);
+    });
+
+    it('reports a failed credential reload after a Claude reset as a refresh failure', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.allowNewReset !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      mocks.loadFiles.mockClear();
+      mocks.loadFiles.mockRejectedValueOnce(new Error('auth files unavailable'));
+      let failure: unknown;
+      await act(async () => {
+        try {
+          await reset[0].props.onQuotaChanged();
+        } catch (error) {
+          failure = error;
+        }
+      });
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+      expect(failure).toEqual(new Error('refresh_failed'));
+    });
+
+    it('names the account in the Claude reset dialog with the privacy-masked label', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?display=masked' };
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.displayName !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      expect(reset[0].props.displayName).not.toBe('');
+      expect(reset[0].props.displayName).not.toBe(reset[0].props.file.name);
+      expect(reset[0].props.displayName).toContain('*');
+      expect(reset[0].props.allowNewReset).toBe(true);
+    });
+
+    it.each([0, null])(
+      'hides the list reset badge for zero or unknown rights (%s), like Codex',
+      async (count) => {
+        const { selectionKey } = arrangeClaudeResetQuota(count);
+        const renderer = await renderAccountsPage();
+        const card = findAccountCardByKey(renderer, selectionKey);
+        expect(card.findAllByProps({ 'data-account-reset-credits': selectionKey })).toHaveLength(0);
+        expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
+      }
+    );
 
     it('uses the shared reset-records header, count, expiry and action in Claude quota details', async () => {
       const { selectionKey } = arrangeClaudeResetQuota();
       const renderer = await renderAccountsPage();
       await act(async () => {
-        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({ stopPropagation: vi.fn() });
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
       });
       await flushPromises();
       const detail = renderer.root.findByProps({ 'data-account-quota-reset-records': 'true' });
@@ -8888,24 +9756,35 @@ describe('AccountsPage replacement flows', () => {
       expect(readText(detail.findByProps({ 'data-quota-reset-count': 'true' }))).toContain('2');
       expect(readText(detail)).toContain('Winter');
       expect(detail.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
-      expect(detail.findAllByProps({ 'data-quota-reset-action': 'true' }).length).toBeGreaterThan(0);
+      expect(detail.findAllByProps({ 'data-quota-reset-action': 'true' }).length).toBeGreaterThan(
+        0
+      );
     });
 
     it('refreshes Claude quota from the same detail footer action as Codex', async () => {
       const { selectionKey, file } = arrangeClaudeResetQuota();
       const quotaFetch = vi.spyOn(CLAUDE_CONFIG, 'fetchQuota').mockResolvedValue({
-        windows: [], quotaInventoryObserved: true, resetStatus: null,
+        windows: [],
+        quotaInventoryObserved: true,
+        resetStatus: null,
       });
       const renderer = await renderAccountsPage();
       await act(async () => {
-        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({ stopPropagation: vi.fn() });
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
       });
       await flushPromises();
       quotaFetch.mockClear();
-      await act(async () => { findButtonByText(renderer, 'accounts.refresh_quota').props.onClick(); });
+      await act(async () => {
+        findButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
+      });
       await flushPromises();
       expect(quotaFetch).toHaveBeenCalledTimes(1);
-      expect(quotaFetch.mock.calls[0][0]).toMatchObject({ name: file.name, auth_index: 'claude-reset-1' });
+      expect(quotaFetch.mock.calls[0][0]).toMatchObject({
+        name: file.name,
+        auth_index: 'claude-reset-1',
+      });
     });
   });
 
@@ -13620,7 +14499,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: Date.now(),
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -13698,7 +14577,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: nowMs,
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -15021,9 +15900,7 @@ describe('AccountsPage replacement flows', () => {
       resetAction.props.onClick();
     });
     await flushPromises();
-    expect(mocks.showConfirmation).toHaveBeenCalledWith(
-      expect.objectContaining({ title: 'codex_quota.reset_confirm_title' })
-    );
+    expect(isResetModalOpen(renderer)).toBe(true);
     expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
   });
 
@@ -15248,15 +16125,9 @@ describe('AccountsPage replacement flows', () => {
     expect(resetCalls).toHaveLength(1);
     expect(mocks.showConfirmation).not.toHaveBeenCalled();
     expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
-    verification.resolve({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      body: { available_count: 1, credits: [] },
-      bodyText: '{"available_count":1,"credits":[]}',
-    });
+    verification.resolve(makeResetCreditsApiResponse([makeRawResetCredit('verified-credit-1')], 1));
     await flushPromises();
-    expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+    expect(isResetModalOpen(renderer)).toBe(true);
   });
 
   it('skips consume and refreshes the quota when fresh verification reports zero credits', async () => {
@@ -15343,13 +16214,11 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      message: string;
-      confirmText: string;
-    };
-    expect(confirmation.message).toBe('codex_quota.reset_confirm_message:codex@example.com:1');
-    expect(confirmation.confirmText).toBe('codex_quota.reset_button:1');
+    expect(isResetModalOpen(renderer)).toBe(true);
+    expect(treeText(renderer)).toContain('codex_quota.reset_modal_available_summary');
+    expect(
+      renderer.root.findAllByProps({ 'data-codex-reset-credit-option': 'default-cred' })
+    ).toHaveLength(1);
   });
 
   it('consumes once and commits the refreshed quota after confirmation', async () => {
@@ -15370,13 +16239,8 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalConfirm(renderer);
 
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).toHaveBeenCalledWith('auth-1', expect.anything());
@@ -15418,15 +16282,9 @@ describe('AccountsPage replacement flows', () => {
       ([call]) => call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL
     );
     expect(resetCalls).toHaveLength(1);
-    verification.resolve({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      body: { available_count: 1, credits: [] },
-      bodyText: '{"available_count":1,"credits":[]}',
-    });
+    verification.resolve(makeResetCreditsApiResponse([makeRawResetCredit('single-flight-1')], 1));
     await flushPromises();
-    expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+    expect(isResetModalOpen(renderer)).toBe(true);
   });
 
   it('releases the reset lock when confirmation is cancelled so the credential can retry', async () => {
@@ -15444,12 +16302,10 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const firstConfirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onCancel: () => void;
-    };
-    await act(async () => {
-      firstConfirmation.onCancel();
-    });
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalCancel(renderer);
+    expect(isResetModalOpen(renderer)).toBe(false);
+
     await act(async () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
@@ -15459,7 +16315,7 @@ describe('AccountsPage replacement flows', () => {
       ([call]) => call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL
     );
     expect(resetCalls).toHaveLength(2);
-    expect(mocks.showConfirmation).toHaveBeenCalledTimes(2);
+    expect(isResetModalOpen(renderer)).toBe(true);
     expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
   });
 
@@ -15482,14 +16338,12 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
+    expect(isResetModalOpen(renderer)).toBe(true);
+    const confirmBtn = renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' });
     await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await act(async () => {
-      await confirmation.onConfirm();
+      confirmBtn.props.onClick();
+      confirmBtn.props.onClick();
+      await Promise.resolve();
     });
     await flushPromises();
 
@@ -15516,14 +16370,8 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalConfirm(renderer);
     expect(mocks.showNotification).toHaveBeenCalledWith(
       'codex_quota.reset_failed:codex@example.com:consume rejected',
       'error'
@@ -15549,14 +16397,8 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalConfirm(renderer);
     expect(mocks.showNotification).toHaveBeenCalledWith(
       'codex_quota.reset_partial_success:codex@example.com',
       'warning'
@@ -15601,14 +16443,8 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalConfirm(renderer);
     staleQuotaResult.resolve(makeCodexQuotaData(5));
     await flushPromises();
 
@@ -15641,18 +16477,12 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
+    expect(isResetModalOpen(renderer)).toBe(true);
     await act(async () => {
       void findHostButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
       await Promise.resolve();
     });
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    await clickResetModalConfirm(renderer);
     staleQuotaResult.resolve(makeCodexQuotaData(1, [makeResetCredit('stale-credit-1')]));
     await flushPromises();
 
@@ -15663,7 +16493,9 @@ describe('AccountsPage replacement flows', () => {
     );
     const committed = applyCodexQuotaCommits();
     expect(committed['codex.json::auth-1'].rateLimitResetCreditsAvailableCount).toBe(1);
-    expect(committed['codex.json::auth-1'].rateLimitResetCredits).toEqual([]);
+    expect(committed['codex.json::auth-1'].rateLimitResetCredits).toEqual([
+      expect.objectContaining({ id: 'default-cred' }),
+    ]);
   });
 
   it('keeps reset available for disabled credentials with a valid auth index', async () => {
@@ -15689,9 +16521,7 @@ describe('AccountsPage replacement flows', () => {
       resetAction.props.onClick();
     });
     await flushPromises();
-    expect(mocks.showConfirmation).toHaveBeenCalledWith(
-      expect.objectContaining({ title: 'codex_quota.reset_confirm_title' })
-    );
+    expect(isResetModalOpen(renderer)).toBe(true);
   });
 
   it('recovers a CPAMP-owned disabled credential only after healthy post-reset verification', async () => {
@@ -15739,14 +16569,8 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    expect(isResetModalOpen(renderer)).toBe(true);
+    await clickResetModalConfirm(renderer);
     expect(mocks.recoverQuotaCooldown).toHaveBeenCalledWith(
       'http://manager.local:18317',
       'manager-key',
@@ -15825,14 +16649,8 @@ describe('AccountsPage replacement flows', () => {
         renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
       });
       await flushPromises();
-      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        onConfirm: () => Promise<void>;
-      };
-      await act(async () => {
-        await confirmation.onConfirm();
-      });
-      await flushPromises();
-
+      expect(isResetModalOpen(renderer)).toBe(true);
+      await clickResetModalConfirm(renderer);
       expect(mocks.recoverQuotaCooldown).toHaveBeenCalledTimes(
         scenario === 'changed generation' ? 1 : 0
       );
@@ -15896,10 +16714,13 @@ describe('AccountsPage replacement flows', () => {
     );
     mocks.consumeResetCredit.mockResolvedValueOnce({
       statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: JSON.stringify({ code: 'nothing_to_reset' }),
-      body: { code: 'nothing_to_reset' },
+      outcome: 'nothing_to_reset',
+      code: 'nothing_to_reset',
+      redeemRequestId: 'redeem-req-1',
+      requestedCreditId: 'default-cred',
+      consumedCreditId: null,
+      consumedCreditMismatch: false,
+      windowsReset: 0,
     });
 
     const renderer = await renderAccountsPage();
@@ -15908,14 +16729,7 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    await clickResetModalConfirm(renderer);
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).not.toHaveBeenCalled();
     expect(mocks.showNotification).toHaveBeenCalledWith(
@@ -15938,10 +16752,13 @@ describe('AccountsPage replacement flows', () => {
     );
     mocks.consumeResetCredit.mockResolvedValueOnce({
       statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: JSON.stringify({ code: 'reset' }),
-      body: { code: 'reset' },
+      outcome: 'reset',
+      code: 'reset',
+      redeemRequestId: 'redeem-req-1',
+      requestedCreditId: 'default-cred',
+      consumedCreditId: 'default-cred',
+      consumedCreditMismatch: false,
+      windowsReset: 1,
     });
     mocks.resetQuota.mockRejectedValueOnce(new Error('Gateway timeout'));
 
@@ -15951,14 +16768,7 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
-
+    await clickResetModalConfirm(renderer);
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).toHaveBeenCalledWith('auth-1', expect.anything());
     expect(mocks.showNotification).toHaveBeenCalledWith(
@@ -15967,49 +16777,70 @@ describe('AccountsPage replacement flows', () => {
     );
   });
 
-  it('fails closed and skips gateway reset when upstream consume response is missing code outcome', async () => {
-    mocks.quotaState.codexQuota = {
-      'codex.json': {
-        status: 'success',
-        authFileKey: 'codex.json::auth-1',
-        windows: [],
-        rateLimitResetCreditsAvailableCount: 1,
-      },
-    };
-    vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(
-      makeCodexQuotaData(1, [makeResetCredit('fresh-credit-1')])
-    );
-    mocks.consumeResetCredit.mockResolvedValueOnce({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: '{}',
-      body: {},
-    });
+  it('keeps pending intent active as still_available_unverified and skips gateway reset when upstream consume returns outcome_unknown while credit stays available', async () => {
+    vi.stubGlobal('localStorage', createMemoryStorage());
+    vi.stubGlobal('sessionStorage', createMemoryStorage());
+    resetCodexResetCreditLocksForTests();
+    try {
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        },
+      };
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 200,
+        outcome: 'outcome_unknown',
+        redeemRequestId: 'redeem-req-1',
+        requestedCreditId: 'default-cred',
+        consumedCreditId: null,
+        consumedCreditMismatch: false,
+        errorMessage: 'Upstream response is missing a valid reset status',
+      });
 
-    const renderer = await renderAccountsPage();
-    await openCodexQuotaTab(renderer, 'codex.json');
-    await act(async () => {
-      renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
-    });
-    await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
+      const lockKey = buildCodexResetCreditLockKey({
+        connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+        accountId: null,
+        storeKey: CODEX_CONFIG.getStoreKey?.(mocks.files[0]) ?? 'codex.json',
+      });
 
-    expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
-    expect(mocks.resetQuota).not.toHaveBeenCalled();
-    expect(mocks.showNotification).toHaveBeenCalledWith(
-      expect.stringContaining('codex_quota.reset_failed'),
-      'error'
-    );
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+      expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+        creditId: 'default-cred',
+        redeemRequestId: 'redeem-req-1',
+        status: 'still_available_unverified',
+      });
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-unknown-panel': 'true' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root
+          .findAllByProps({ 'data-codex-reset-retry-same': 'true' })
+          .filter((node) => node.type === 'button')
+      ).toHaveLength(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_unknown_still_available_warning'),
+        'warning'
+      );
+    } finally {
+      resetCodexResetCreditLocksForTests();
+      vi.unstubAllGlobals();
+    }
   });
 
-  it('fails closed and skips gateway reset when upstream reports unrecognized outcome', async () => {
+  it('fails closed and skips gateway reset when upstream reports rejected outcome', async () => {
     mocks.quotaState.codexQuota = {
       'codex.json': {
         status: 'success',
@@ -16018,15 +16849,15 @@ describe('AccountsPage replacement flows', () => {
         rateLimitResetCreditsAvailableCount: 1,
       },
     };
-    vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(
-      makeCodexQuotaData(1, [makeResetCredit('fresh-credit-1')])
-    );
     mocks.consumeResetCredit.mockResolvedValueOnce({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: JSON.stringify({ code: 'unknown_future_status' }),
-      body: { code: 'unknown_future_status' },
+      statusCode: 400,
+      outcome: 'rejected',
+      code: 'unknown_future_status',
+      redeemRequestId: 'redeem-req-1',
+      requestedCreditId: 'default-cred',
+      consumedCreditId: null,
+      consumedCreditMismatch: false,
+      errorMessage: 'unknown_future_status',
     });
 
     const renderer = await renderAccountsPage();
@@ -16035,13 +16866,7 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
+    await clickResetModalConfirm(renderer);
 
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).not.toHaveBeenCalled();
@@ -16051,7 +16876,7 @@ describe('AccountsPage replacement flows', () => {
     );
   });
 
-  it('clears stale UI credits and skips gateway reset when upstream reports no_credit', async () => {
+  it('converges UI credits via read-only refresh and skips gateway reset when upstream reports no_credit with zero remaining', async () => {
     mocks.quotaState.codexQuota = {
       'codex.json': {
         status: 'success',
@@ -16060,15 +16885,26 @@ describe('AccountsPage replacement flows', () => {
         rateLimitResetCreditsAvailableCount: 1,
       },
     };
-    vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(
-      makeCodexQuotaData(1, [makeResetCredit('fresh-credit-1')])
-    );
+    let resetCreditsFetchCount = 0;
+    mocks.apiRequest.mockImplementation(async (call?: { url?: string }): Promise<ApiCallResult> => {
+      if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+        resetCreditsFetchCount += 1;
+        // First two calls: Verifying + Revalidating; third call: post-no_credit read-only convergence.
+        if (resetCreditsFetchCount <= 2) {
+          return makeResetCreditsApiResponse([makeRawResetCredit('default-cred')], 1);
+        }
+        return makeResetCreditsApiResponse([], 0);
+      }
+      return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+    });
     mocks.consumeResetCredit.mockResolvedValueOnce({
-      statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: JSON.stringify({ code: 'no_credit' }),
-      body: { code: 'no_credit' },
+      statusCode: 400,
+      outcome: 'no_credit',
+      code: 'no_credit',
+      redeemRequestId: 'redeem-req-1',
+      requestedCreditId: 'default-cred',
+      consumedCreditId: null,
+      consumedCreditMismatch: false,
     });
 
     const renderer = await renderAccountsPage();
@@ -16077,13 +16913,7 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
+    await clickResetModalConfirm(renderer);
 
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).not.toHaveBeenCalled();
@@ -16104,15 +16934,14 @@ describe('AccountsPage replacement flows', () => {
         rateLimitResetCreditsAvailableCount: 1,
       },
     };
-    vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(
-      makeCodexQuotaData(1, [makeResetCredit('fresh-credit-1')])
-    );
     mocks.consumeResetCredit.mockResolvedValueOnce({
       statusCode: 200,
-      hasStatusCode: true,
-      header: {},
-      bodyText: JSON.stringify({ code: 'already_redeemed' }),
-      body: { code: 'already_redeemed' },
+      outcome: 'already_redeemed',
+      code: 'already_redeemed',
+      redeemRequestId: 'redeem-req-1',
+      requestedCreditId: 'default-cred',
+      consumedCreditId: 'default-cred',
+      consumedCreditMismatch: false,
     });
 
     const renderer = await renderAccountsPage();
@@ -16121,13 +16950,7 @@ describe('AccountsPage replacement flows', () => {
       renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
     });
     await flushPromises();
-    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-      onConfirm: () => Promise<void>;
-    };
-    await act(async () => {
-      await confirmation.onConfirm();
-    });
-    await flushPromises();
+    await clickResetModalConfirm(renderer);
 
     expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
     expect(mocks.resetQuota).toHaveBeenCalledWith('auth-1', expect.anything());
@@ -17310,6 +18133,127 @@ describe('AccountsPage replacement flows', () => {
     expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
     expect(listAccountCredentialMutationMarkers('http://cpa-b.local:8317:key-b')).toHaveLength(1);
   });
+  it('does not falsely invalidate baseline workbuddy credentials when a workbuddy-ai multi-provider marker sees no new file', async () => {
+    vi.useFakeTimers();
+    const markerAtMs = Date.now();
+    const existingWorkbuddyFile = {
+      id: 'wb-existing',
+      name: 'workbuddy-old.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-old',
+      account: 'wb-old@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const existingSelectionKey = getAuthFileSelectionKey(existingWorkbuddyFile);
+    mocks.files = [existingWorkbuddyFile];
+    mocks.loadFiles.mockResolvedValue([existingWorkbuddyFile]);
+
+    const marker = recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
+      baseline: createAccountCredentialMutationBaseline(
+        [existingWorkbuddyFile],
+        'workbuddy-ai',
+        ['workbuddy', 'workbuddy-ai']
+      ),
+      requireObservedMutation: true,
+      createdAtMs: markerAtMs,
+    });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flushPromises();
+
+    expect(marker).not.toBeNull();
+    expect(listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key')).toEqual([
+      marker,
+    ]);
+    expect(publishAccountCredentialMutationRevision).not.toHaveBeenCalled();
+    expect(getAccountCardText(renderer, existingSelectionKey)).toContain('accounts.health_reauth');
+  });
+  it('consumes a multi-provider workbuddy-ai marker when reload returns a new workbuddy credential and preserves baseline files', async () => {
+    const markerAtMs = Date.now();
+    const existingWorkbuddyFile = {
+      id: 'wb-existing',
+      name: 'workbuddy-old.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-old',
+      account: 'wb-old@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const newWorkbuddyFile = {
+      id: 'wb-new',
+      name: 'workbuddy-new.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-new',
+      account: 'wb-new@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const existingSelectionKey = getAuthFileSelectionKey(existingWorkbuddyFile);
+    const newSelectionKey = getAuthFileSelectionKey(newWorkbuddyFile);
+    mocks.files = [existingWorkbuddyFile];
+    mocks.loadFiles.mockImplementation(async () => {
+      if (mocks.loadFiles.mock.calls.length === 1) return mocks.files;
+      mocks.files = [existingWorkbuddyFile, newWorkbuddyFile];
+      return mocks.files;
+    });
+
+    recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
+      baseline: createAccountCredentialMutationBaseline(
+        [existingWorkbuddyFile],
+        'workbuddy-ai',
+        ['workbuddy', 'workbuddy-ai']
+      ),
+      requireObservedMutation: true,
+      createdAtMs: markerAtMs,
+    });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    await act(async () => {
+      renderer.update(<AccountsPage />);
+      await Promise.resolve();
+    });
+    await flushPromises();
+
+    expect(mocks.loadFiles).toHaveBeenCalledTimes(2);
+    expect(listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key')).toEqual([]);
+    expect(getAccountCardText(renderer, existingSelectionKey)).toContain('accounts.health_reauth');
+    expect(getAccountCardText(renderer, newSelectionKey)).not.toContain('accounts.health_reauth');
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledTimes(2);
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      kind: 'oauth',
+    });
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy',
+      kind: 'oauth',
+    });
+  });
   it('polls passive Header and inspection evidence only while the accounts view is visible', async () => {
     vi.useFakeTimers();
     let visibilityState: DocumentVisibilityState = 'visible';
@@ -17356,6 +18300,485 @@ describe('AccountsPage replacement flows', () => {
     });
     expect(mocks.getHeaderSnapshots).toHaveBeenCalledTimes(3);
     expect(mocks.listCodexInspectionRuns).toHaveBeenCalledTimes(3);
+  });
+  it('reflects externally enabled account state on 60s passive refresh and visibility return without status writes or quota probes', async () => {
+    vi.useFakeTimers();
+    let visibilityState: DocumentVisibilityState = 'visible';
+    const documentEvents = new EventTarget();
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: documentEvents.addEventListener.bind(documentEvents),
+      removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
+    });
+    mocks.useRealAuthFilesData = true;
+    mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: true,
+    };
+    const file = makeCodexFile('repro-codex.json', 'repro-auth', 'synthetic-account');
+    let backendDisabled = true;
+    mocks.authFilesList.mockImplementation(async () => ({
+      files: [{ ...file, disabled: backendDisabled, unavailable: false, status: 'active' }],
+    }));
+    mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+      status: 'success',
+      windows: [makeCodexQuotaWindow({ usedPercent: 20 })],
+      planType: 'plus',
+      updatedAt: Date.now(),
+    });
+    mocks.listCodexInspectionRuns.mockResolvedValue({ items: [] });
+    mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    const selectionKey = getAuthFileSelectionKey(file);
+    const readCardState = () => {
+      const card = findAccountCardByKey(renderer, selectionKey);
+      const toggle = card.findByType(ToggleSwitch);
+      const input = toggle.findByType('input');
+      return {
+        checked: input.props.checked as boolean,
+        grey: String(card.props.className).includes('accountGridCardDisabled'),
+        listCalls: mocks.authFilesList.mock.calls.length,
+        headerCalls: mocks.getHeaderSnapshots.mock.calls.length,
+        inspectionCalls: mocks.listCodexInspectionRuns.mock.calls.length,
+      };
+    };
+
+    expect(readCardState()).toMatchObject({
+      checked: false,
+      grey: true,
+      listCalls: 1,
+      headerCalls: 1,
+      inspectionCalls: 1,
+    });
+
+    backendDisabled = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await flushPromises();
+    expect(readCardState()).toMatchObject({
+      checked: true,
+      grey: false,
+      listCalls: 2,
+      headerCalls: 2,
+      inspectionCalls: 2,
+    });
+
+    backendDisabled = true;
+    visibilityState = 'hidden';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityState = 'visible';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushPromises();
+    expect(readCardState()).toMatchObject({
+      checked: false,
+      grey: true,
+      listCalls: 3,
+      headerCalls: 3,
+      inspectionCalls: 3,
+    });
+    expect(mocks.authFilesSetStatus).not.toHaveBeenCalled();
+    expect(mocks.authFilesPatchFields).not.toHaveBeenCalled();
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
+    expect(mocks.resetQuota).not.toHaveBeenCalled();
+  });
+  it('silently refreshes auth files in pure CPA Panel mode without calling Manager endpoints and pauses when disconnected', async () => {
+    vi.useFakeTimers();
+    let visibilityState: DocumentVisibilityState = 'visible';
+    const documentEvents = new EventTarget();
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: documentEvents.addEventListener.bind(documentEvents),
+      removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
+    });
+    mocks.useRealAuthFilesData = true;
+    mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: '',
+      requestMonitoringAvailable: false,
+      serverCodexInspectionAvailable: false,
+    };
+    const file = makeCodexFile('panel-only-codex.json', 'panel-auth', 'panel@example.com');
+    let backendDisabled = true;
+    mocks.authFilesList.mockImplementation(async () => ({
+      files: [{ ...file, disabled: backendDisabled, unavailable: false, status: 'active' }],
+    }));
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    const selectionKey = getAuthFileSelectionKey(file);
+    const readChecked = () =>
+      findAccountCardByKey(renderer, selectionKey).findByType(ToggleSwitch).findByType('input')
+        .props.checked as boolean;
+
+    expect(readChecked()).toBe(false);
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(1);
+
+    // 60s passive poll syncs disabled -> enabled in pure CPA Panel mode.
+    backendDisabled = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await flushPromises();
+    expect(readChecked()).toBe(true);
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+
+    // Visibility return syncs enabled -> disabled in pure CPA Panel mode.
+    backendDisabled = true;
+    visibilityState = 'hidden';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+
+    visibilityState = 'visible';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushPromises();
+    expect(readChecked()).toBe(false);
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(3);
+
+    // Disconnected state must not poll auth-file list passively.
+    mocks.connectionStatus = 'disconnected';
+    await act(async () => {
+      renderer.update(<AccountsPage />);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    visibilityState = 'hidden';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityState = 'visible';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushPromises();
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(3);
+
+    // Zero Manager Server API calls, zero status writes, zero upstream quota probes.
+    expect(mocks.getHeaderSnapshots).not.toHaveBeenCalled();
+    expect(mocks.listCodexInspectionRuns).not.toHaveBeenCalled();
+    expect(mocks.getCodexInspectionRun).not.toHaveBeenCalled();
+    expect(mocks.getActiveQuotaCooldowns).not.toHaveBeenCalled();
+    expect(mocks.listAccountActionCandidates).not.toHaveBeenCalled();
+    expect(mocks.getAccountHistory).not.toHaveBeenCalled();
+    expect(mocks.getAccountWindowUsage).not.toHaveBeenCalled();
+    expect(mocks.authFilesSetStatus).not.toHaveBeenCalled();
+    expect(mocks.authFilesPatchFields).not.toHaveBeenCalled();
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
+    expect(mocks.resetQuota).not.toHaveBeenCalled();
+  });
+  it('preserves rendered accounts on passive refresh failure, avoids request piling, and keeps manual refresh and local status toggles authoritative', async () => {
+    vi.useFakeTimers();
+    let visibilityState: DocumentVisibilityState = 'visible';
+    const documentEvents = new EventTarget();
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: documentEvents.addEventListener.bind(documentEvents),
+      removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
+    });
+    mocks.useRealAuthFilesData = true;
+    mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: '',
+      requestMonitoringAvailable: false,
+      serverCodexInspectionAvailable: false,
+    };
+    const file = {
+      ...makeCodexFile('resilient-codex.json', 'resilient-auth', 'resilient@example.com'),
+      id: 'resilient-codex.json',
+    };
+    const selectionKey = getAuthFileSelectionKey(file);
+    const initialItem = { ...file, disabled: true, unavailable: false, status: 'active' };
+    mocks.authFilesList.mockResolvedValueOnce({ files: [initialItem] });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    const readCard = () => findAccountCardByKey(renderer, selectionKey);
+    const readChecked = () =>
+      readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+    expect(readChecked()).toBe(false);
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(false);
+
+    // 1. Passive refresh failure preserves loaded cards, emits no error notification, and never strands loading.
+    mocks.authFilesList.mockRejectedValueOnce(new Error('temporary cpa failure'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await flushPromises();
+    expect(readChecked()).toBe(false);
+    expect(findLoadingSpinners(renderer.root)).toHaveLength(0);
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(false);
+    expect(mocks.showNotification).not.toHaveBeenCalled();
+
+    // 2. Repeated passive triggers while one silent refresh is in flight do not pile up authFilesApi.list calls.
+    const slowSilent = createDeferred<{ files: AuthFileItem[] }>();
+    mocks.authFilesList.mockReturnValueOnce(slowSilent.promise);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(3);
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(false);
+
+    visibilityState = 'hidden';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityState = 'visible';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(3);
+
+    // 3. Clicking manual Refresh while a silent refresh is in flight supersedes the silent response and clears loading cleanly.
+    const manualRefresh = createDeferred<{ files: AuthFileItem[] }>();
+    const enabledItem = { ...file, disabled: false, unavailable: false, status: 'active' };
+    mocks.authFilesList.mockReturnValueOnce(manualRefresh.promise);
+    await act(async () => {
+      findButtonByText(renderer, 'common.refresh').props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(4);
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(true);
+
+    await act(async () => {
+      manualRefresh.resolve({ files: [enabledItem] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(false);
+    expect(readChecked()).toBe(true);
+
+    await act(async () => {
+      slowSilent.resolve({ files: [initialItem] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(readChecked()).toBe(true);
+
+    // 4. Local status toggle committed while a silent refresh is in flight must not be overwritten by the stale passive response.
+    const staleBeforeToggle = createDeferred<{ files: AuthFileItem[] }>();
+    const disabledItem = { ...file, disabled: true, unavailable: false, status: 'active' };
+    mocks.authFilesList.mockReturnValueOnce(staleBeforeToggle.promise);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(5);
+
+    let currentBackendItem = enabledItem;
+    mocks.authFilesLookup.mockImplementation(async () => [currentBackendItem]);
+    mocks.authFilesSetStatus.mockImplementationOnce(async () => {
+      currentBackendItem = disabledItem;
+      return {
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      };
+    });
+    await act(async () => {
+      readCard().findByType(ToggleSwitch).props.onChange(false);
+      await Promise.resolve();
+    });
+    await flushPromises();
+    await flushPromises();
+    expect(readChecked()).toBe(false);
+    expect(mocks.authFilesSetStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      staleBeforeToggle.resolve({ files: [enabledItem] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(readChecked()).toBe(false);
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
+  });
+  it('keeps manual loading clean during overlapping passive triggers and rejects stale passive responses after switching CPA connection', async () => {
+    vi.useFakeTimers();
+    mocks.useRealAuthFilesData = true;
+    mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: '',
+      requestMonitoringAvailable: false,
+      serverCodexInspectionAvailable: false,
+    };
+    const connAFile = {
+      ...makeCodexFile('conn-a.json', 'auth-a', 'conn-a@example.com'),
+      id: 'conn-a.json',
+      disabled: true,
+    };
+    const connBFile = {
+      ...makeCodexFile('conn-b.json', 'auth-b', 'conn-b@example.com'),
+      id: 'conn-b.json',
+      disabled: false,
+    };
+    mocks.authFilesList.mockResolvedValueOnce({ files: [connAFile] });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+
+    // 1. Trigger manual Refresh, then fire 60s passive poll while manual Refresh is still pending.
+    const manualRefresh = createDeferred<{ files: AuthFileItem[] }>();
+    const enabledConnA = { ...connAFile, disabled: false };
+    mocks.authFilesList.mockReturnValueOnce(manualRefresh.promise);
+    await act(async () => {
+      findButtonByText(renderer, 'common.refresh').props.onClick();
+      await Promise.resolve();
+    });
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(true);
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(true);
+
+    await act(async () => {
+      manualRefresh.resolve({ files: [enabledConnA] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(findButtonByText(renderer, 'common.refresh').props.disabled).toBe(false);
+    expect(
+      findAccountCardByKey(renderer, getAuthFileSelectionKey(connAFile))
+        .findByType(ToggleSwitch)
+        .findByType('input').props.checked
+    ).toBe(true);
+
+    // 2. Start passive refresh on connection A, switch to connection B, then resolve stale A response.
+    const staleConnAPassive = createDeferred<{ files: AuthFileItem[] }>();
+    mocks.authFilesList
+      .mockReturnValueOnce(staleConnAPassive.promise)
+      .mockResolvedValueOnce({ files: [connBFile] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(3);
+
+    mocks.apiBase = 'http://cpa-b.local:8317';
+    mocks.managementKey = 'manager-key-b';
+    await act(async () => {
+      renderer.update(<AccountsPage />);
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(4);
+    expect(
+      findAccountCardByKey(renderer, getAuthFileSelectionKey(connBFile))
+        .findByType(ToggleSwitch)
+        .findByType('input').props.checked
+    ).toBe(true);
+
+    await act(async () => {
+      staleConnAPassive.resolve({ files: [connAFile] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(
+      findAccountCardByKey(renderer, getAuthFileSelectionKey(connBFile))
+        .findByType(ToggleSwitch)
+        .findByType('input').props.checked
+    ).toBe(true);
+    expect(
+      renderer.root.findAllByProps({ 'data-account-card': getAuthFileSelectionKey(connAFile) })
+    ).toHaveLength(0);
+    expect(mocks.authFilesSetStatus).not.toHaveBeenCalled();
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
+  });
+  it('prevents a superseded slow passive inspection cycle from triggering a duplicate auth-file refresh', async () => {
+    vi.useFakeTimers();
+    let visibilityState: DocumentVisibilityState = 'visible';
+    const documentEvents = new EventTarget();
+    vi.stubGlobal('document', {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: documentEvents.addEventListener.bind(documentEvents),
+      removeEventListener: documentEvents.removeEventListener.bind(documentEvents),
+    });
+    mocks.useRealAuthFilesData = true;
+    mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: true,
+    };
+    const file = makeCodexFile('overlap-passive.json', 'auth-overlap', 'overlap@example.com');
+    mocks.authFilesList
+      .mockResolvedValueOnce({ files: [{ ...file, disabled: true }] })
+      .mockResolvedValueOnce({ files: [{ ...file, disabled: false }] });
+    const slowInspectionCycle1 = createDeferred<{ items: CodexInspectionRun[] }>();
+    mocks.listCodexInspectionRuns
+      .mockResolvedValueOnce({ items: [] })
+      .mockReturnValueOnce(slowInspectionCycle1.promise)
+      .mockResolvedValueOnce({ items: [] });
+    mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(1);
+
+    // Cycle 1 starts on 60s timer and stalls in listCodexInspectionRuns.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(mocks.listCodexInspectionRuns).toHaveBeenCalledTimes(2);
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(1);
+
+    // Cycle 2 runs on visibility return and finishes auth-file refresh cleanly.
+    visibilityState = 'hidden';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilityState = 'visible';
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flushPromises();
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+    expect(
+      findAccountCardByKey(renderer, getAuthFileSelectionKey(file))
+        .findByType(ToggleSwitch)
+        .findByType('input').props.checked
+    ).toBe(true);
+
+    // Late resolution of superseded Cycle 1 must NOT trigger a duplicate auth-file list call.
+    await act(async () => {
+      slowInspectionCycle1.resolve({ items: [] });
+      await Promise.resolve();
+    });
+    await flushPromises();
+    expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
   });
   it('synchronizes automatic inspection credential mutations once after completion', async () => {
     vi.useFakeTimers();
@@ -17440,7 +18863,11 @@ describe('AccountsPage replacement flows', () => {
     });
     await flushPromises();
 
-    expect(mocks.loadFiles).toHaveBeenCalledTimes(2);
+    expect(mocks.loadFiles).toHaveBeenCalledTimes(3);
+    expect(mocks.loadFiles).toHaveBeenLastCalledWith({ silent: true });
+    expect(
+      mocks.loadFiles.mock.calls.filter(([options]) => options?.throwOnError === true)
+    ).toHaveLength(1);
     expect(mocks.getActiveQuotaCooldowns).toHaveBeenCalledTimes(1);
     expect(mocks.listAccountActionCandidates).toHaveBeenCalledTimes(1);
   });
@@ -17544,7 +18971,11 @@ describe('AccountsPage replacement flows', () => {
         await vi.advanceTimersByTimeAsync(60_000);
       });
       await flushPromises();
-      expect(mocks.loadFiles).toHaveBeenCalledTimes(3);
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(4);
+      expect(mocks.loadFiles).toHaveBeenLastCalledWith({ silent: true });
+      expect(
+        mocks.loadFiles.mock.calls.filter(([options]) => options?.throwOnError === true)
+      ).toHaveLength(2);
       expect(mocks.getActiveQuotaCooldowns).toHaveBeenCalledTimes(2);
       expect(mocks.listAccountActionCandidates).toHaveBeenCalledTimes(2);
     }
@@ -18168,7 +19599,7 @@ describe('AccountsPage replacement flows', () => {
       mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
         return {
           generated_at_ms: now,
-          items: request.windows.map((w: any) => ({
+          items: request.windows.map((w) => ({
             request_key: w.request_key,
             row_key: w.row_key,
             window_key: w.window_key,
@@ -19375,16 +20806,8 @@ describe('AccountsPage replacement flows', () => {
         ([call]) => call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL
       );
       expect(resetCalls.length).toBeGreaterThanOrEqual(1);
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
-      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        onConfirm: () => Promise<void>;
-      };
-
-      await act(async () => {
-        await confirmation.onConfirm();
-      });
-      await flushPromises();
-
+      expect(isResetModalOpen(renderer)).toBe(true);
+      await clickResetModalConfirm(renderer);
       expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
       expect(fullSpy).toHaveBeenCalledTimes(1);
     });
@@ -19557,13 +20980,10 @@ describe('AccountsPage replacement flows', () => {
       });
       await flushPromises();
 
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
-      const confirmationArgs = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        message: string;
-        confirmText: string;
-      };
-      expect(confirmationArgs.message).toBe('codex_quota.reset_confirm_message:inferred@example.com:1');
-      expect(confirmationArgs.confirmText).toBe('codex_quota.reset_button:1');
+      expect(isResetModalOpen(renderer)).toBe(true);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-credit-option': 'cred-a' })
+      ).toHaveLength(1);
       const committed = applyCodexQuotaCommits();
       expect(committed[storeKey]?.rateLimitResetCreditsAvailableCount).toBe(1);
       expect(committed[storeKey]?.rateLimitResetCredits).toHaveLength(1);
@@ -19620,13 +21040,10 @@ describe('AccountsPage replacement flows', () => {
       });
       await flushPromises();
 
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
-      const confirmationArgs = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        message: string;
-        confirmText: string;
-      };
-      expect(confirmationArgs.message).toBe('codex_quota.reset_confirm_message:explicit@example.com:5');
-      expect(confirmationArgs.confirmText).toBe('codex_quota.reset_button:5');
+      expect(isResetModalOpen(renderer)).toBe(true);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-truncated-notice': 'true' })
+      ).toHaveLength(1);
       const committed = applyCodexQuotaCommits();
       expect(committed[storeKey]?.rateLimitResetCreditsAvailableCount).toBe(5);
       expect(committed[storeKey]?.rateLimitResetCredits).toHaveLength(1);
@@ -19753,13 +21170,13 @@ describe('AccountsPage replacement flows', () => {
       });
       await flushPromises();
 
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
-      const confirmationArgs = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        message: string;
-        confirmText: string;
-      };
-      expect(confirmationArgs.message).toBe('codex_quota.reset_confirm_message:livecount@example.com:1');
-      expect(confirmationArgs.confirmText).toBe('codex_quota.reset_button:1');
+      // Count-only payload preserves existing trusted display details, yet fails closed for consumption!
+      expect(isResetModalOpen(renderer)).toBe(false);
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_blocked_count_only'),
+        'error'
+      );
       const committed = applyCodexQuotaCommits();
       expect(committed[storeKey]?.rateLimitResetCreditsAvailableCount).toBe(1);
       expect(committed[storeKey]?.rateLimitResetCredits).toEqual([creditA]);
@@ -19922,17 +21339,16 @@ describe('AccountsPage replacement flows', () => {
       expect(applyCodexQuotaCommits()[storeKey]?.rateLimitResetCreditsAvailableCount).not.toBe(99);
 
       // 8. C 返回 fresh reset-credit evidence
-      resetC.resolve({
-        statusCode: 200,
-        hasStatusCode: true,
-        header: {},
-        body: { available_count: 2, credits: [makeResetCredit('fresh-credit-1'), makeResetCredit('fresh-credit-2')] },
-        bodyText: '{"available_count":2,"credits":[]}',
-      });
+      resetC.resolve(
+        makeResetCreditsApiResponse(
+          [makeRawResetCredit('fresh-credit-1'), makeRawResetCredit('fresh-credit-2')],
+          2
+        )
+      );
       await flushPromises();
 
-      // 9. verification 只能使用 C，打开 confirmation
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      // 9. verification 只能使用 C，打开 reset credit modal
+      expect(isResetModalOpen(renderer)).toBe(true);
       expect(applyCodexQuotaCommits()[storeKey].rateLimitResetCreditsAvailableCount).toBe(2);
 
       summaryRefresh.resolve(makeCodexQuotaData(0));
@@ -20450,24 +21866,19 @@ describe('AccountsPage replacement flows', () => {
       );
       expect(resetCalls).toHaveLength(1);
 
-      deferred.resolve({
-        statusCode: 200,
-        hasStatusCode: true,
-        header: {},
-        body: { available_count: 1, credits: [] },
-        bodyText: '{"available_count":1,"credits":[]}',
-      });
+      deferred.resolve(makeResetCreditsApiResponse([makeRawResetCredit('shared-credit-1')], 1));
       await flushPromises();
 
-      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
-      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
-        onConfirm: () => Promise<void>;
-      };
-      await act(async () => {
-        await confirmation.onConfirm();
+      // Revalidation issues a live GET before POST /consume; provide the live credit response.
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse([makeRawResetCredit('shared-credit-1')], 1);
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
       });
-      await flushPromises();
 
+      expect(isResetModalOpen(renderer)).toBe(true);
+      await clickResetModalConfirm(renderer);
       expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
       expect(fullSpy).toHaveBeenCalledTimes(1);
     });
@@ -20687,6 +22098,4415 @@ describe('AccountsPage replacement flows', () => {
       await flushPromises();
 
       expect(readText(filteredRenderer.root)).toContain('only@example.com');
+    });
+  });
+
+  describe('Codex reset credit precise consumption & manual card selection', () => {
+
+    it('selects earliest FEFO credit by default and sends explicit credit_id + stable redeemRequestId', async () => {
+      const nowMs = Date.now();
+      const lateCredit = makeRawResetCredit('cr_late_0001', {
+        granted_at: new Date(nowMs - 2 * 86_400_000).toISOString(),
+        expires_at: new Date(nowMs + 20 * 86_400_000).toISOString(),
+        title: 'Later Card',
+      });
+      const earlyCredit = makeRawResetCredit('cr_early_0001', {
+        granted_at: new Date(nowMs - 5 * 86_400_000).toISOString(),
+        expires_at: new Date(nowMs + 3 * 86_400_000).toISOString(),
+        title: 'Earliest Card',
+      });
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        },
+      };
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse([lateCredit, earlyCredit], 2);
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeCodexQuotaData(1));
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+
+      const options = renderer.root.findAll(
+        (node) => typeof node.props['data-codex-reset-credit-option'] === 'string'
+      );
+      expect(options.map((n) => n.props['data-codex-reset-credit-option'])).toEqual([
+        'cr_early_0001',
+        'cr_late_0001',
+      ]);
+      expect(options[0].props['aria-checked']).toBe(true);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-non-fefo-warning': 'true' })
+      ).toHaveLength(0);
+
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+      expect(mocks.consumeResetCredit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          creditId: 'cr_early_0001',
+          redeemRequestId: 'redeem-req-1',
+        })
+      );
+      const audit = getCodexResetCreditAuditLog();
+      expect(audit[audit.length - 1]).toMatchObject({
+        creditId: 'cr_early_0001',
+        redeemRequestId: 'redeem-req-1',
+        selectionMode: 'auto_fefo',
+        selectedWasEarliest: true,
+        outcome: 'reset',
+        gatewayResetStatus: 'succeeded',
+      });
+    });
+
+    it('allows manual non-FEFO selection with warning banner and rotates redeemRequestId before confirm', async () => {
+      const nowMs = Date.now();
+      const earlyCredit = makeRawResetCredit('cr_early_0002', {
+        expires_at: new Date(nowMs + 2 * 86_400_000).toISOString(),
+      });
+      const lateCredit = makeRawResetCredit('cr_late_0002', {
+        expires_at: new Date(nowMs + 15 * 86_400_000).toISOString(),
+      });
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        },
+      };
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse([earlyCredit, lateCredit], 2);
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeCodexQuotaData(1));
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+
+      const lateOption = renderer.root.findByProps({
+        'data-codex-reset-credit-option': 'cr_late_0002',
+      });
+      await act(async () => {
+        lateOption.props.onClick();
+      });
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-non-fefo-warning': 'true' })
+      ).toHaveLength(1);
+
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.consumeResetCredit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          creditId: 'cr_late_0002',
+          redeemRequestId: 'redeem-req-2',
+        })
+      );
+      const audit = getCodexResetCreditAuditLog();
+      expect(audit[audit.length - 1]).toMatchObject({
+        creditId: 'cr_late_0002',
+        selectionMode: 'manual',
+        selectedWasEarliest: false,
+        outcome: 'reset',
+      });
+    });
+
+    it('pre-selects clicked credit from AccountQuotaTab after live verify and notifies if gone', async () => {
+      const nowMs = Date.now();
+      const earlyIso = new Date(nowMs + 2 * 86_400_000).toISOString();
+      const lateIso = new Date(nowMs + 10 * 86_400_000).toISOString();
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+          rateLimitResetCredits: [
+            makeResetCredit('cr_tab_early', { expiresAt: earlyIso }),
+            makeResetCredit('cr_tab_late', { expiresAt: lateIso }),
+          ],
+        },
+      };
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse(
+            [
+              makeRawResetCredit('cr_tab_early', { expires_at: earlyIso }),
+              makeRawResetCredit('cr_tab_late', { expires_at: lateIso }),
+            ],
+            2
+          );
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      const lateRowButton = renderer.root.findByProps({
+        'data-quota-reset-credit-id': 'cr_tab_late',
+      });
+      await act(async () => {
+        lateRowButton.props.onClick();
+      });
+      await flushPromises();
+
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-credit-option': 'cr_tab_late' }).props[
+          'aria-checked'
+        ]
+      ).toBe(true);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-non-fefo-warning': 'true' })
+      ).toHaveLength(1);
+      await clickResetModalCancel(renderer);
+
+      // Now simulate clicked card disappearing before live verify returns.
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse(
+            [makeRawResetCredit('cr_tab_early', { expires_at: earlyIso })],
+            1
+          );
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-credit-id': 'cr_tab_late' }).props.onClick();
+      });
+      await flushPromises();
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-notice': 'preferred_unavailable' })
+      ).toHaveLength(1);
+      // Must require explicit user selection instead of silently switching to cr_tab_early.
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-credit-option': 'cr_tab_early' }).props[
+          'aria-checked'
+        ]
+      ).toBe(false);
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' }).props.disabled
+      ).toBe(true);
+      // Explicitly selecting cr_tab_early re-enables Confirm.
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-codex-reset-credit-option': 'cr_tab_early' })
+          .props.onClick();
+      });
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' }).props.disabled
+      ).toBe(false);
+    });
+
+    it('aborts fail-closed during pre-submit revalidation without silently switching when confirmed card disappears', async () => {
+      const nowMs = Date.now();
+      const earlyCredit = makeRawResetCredit('cr_reval_early', {
+        expires_at: new Date(nowMs + 2 * 86_400_000).toISOString(),
+      });
+      const otherCredit = makeRawResetCredit('cr_reval_other', {
+        expires_at: new Date(nowMs + 8 * 86_400_000).toISOString(),
+      });
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        },
+      };
+      let fetchCount = 0;
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          fetchCount += 1;
+          if (fetchCount === 1) {
+            return makeResetCreditsApiResponse([earlyCredit, otherCredit], 2);
+          }
+          // Selected card disappeared before Confirm completed revalidation!
+          return makeResetCreditsApiResponse([otherCredit], 1);
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(isResetModalOpen(renderer)).toBe(true);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-notice': 'revalidation_invalidated' })
+      ).toHaveLength(1);
+      // Must require explicit user selection after revalidation invalidation (no silent auto-select).
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-credit-option': 'cr_reval_other' }).props[
+          'aria-checked'
+        ]
+      ).toBe(false);
+      expect(
+        renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' }).props.disabled
+      ).toBe(true);
+    });
+
+    it('fails closed on all-expired credits and account_id mismatch without mutating store or consuming', async () => {
+      const file = {
+        ...makeCodexFile('codex-acct.json', 'auth-acct-1', 'acct@example.com'),
+        account_id: 'acct-expected',
+      };
+      mocks.files = [file];
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+        status: 'success' as const,
+        windows: [],
+        rateLimitResetCreditsAvailableCount: 1,
+      });
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse(
+            [
+              makeRawResetCredit('cr_expired', {
+                expires_at: new Date(Date.now() - 3600_000).toISOString(),
+              }),
+            ],
+            1
+          );
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, file.name);
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      expect(isResetModalOpen(renderer)).toBe(false);
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_blocked_all_expired'),
+        'error'
+      );
+
+      // Top-level payload account_id mismatch must fail closed and NOT mutate codexQuota store.
+      const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+      mocks.quotaState.setCodexQuota.mockClear();
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse([makeRawResetCredit('cr_other_acct')], 1, {
+            account_id: 'acct-different',
+          });
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      expect(isResetModalOpen(renderer)).toBe(false);
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_blocked_account_mismatch'),
+        'error'
+      );
+      const committedAfterTopMismatch = applyCodexQuotaCommits();
+      expect(committedAfterTopMismatch[storeKey]?.rateLimitResetCredits ?? []).toEqual([]);
+      expect(mocks.quotaState.setCodexQuota).not.toHaveBeenCalled();
+
+      // Per-credit account_id mismatch must ALSO fail closed and NOT mutate codexQuota store.
+      mocks.quotaState.setCodexQuota.mockClear();
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          return makeResetCreditsApiResponse(
+            [makeRawResetCredit('cr_foreign_item', { account_id: 'acct-different' })],
+            1,
+            { account_id: 'acct-expected' }
+          );
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      expect(isResetModalOpen(renderer)).toBe(false);
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      const committedAfterItemMismatch = applyCodexQuotaCommits();
+      expect(committedAfterItemMismatch[storeKey]?.rateLimitResetCredits ?? []).toEqual([]);
+      expect(mocks.quotaState.setCodexQuota).not.toHaveBeenCalled();
+    });
+
+    it('handles unsupported_credit_id without fallback and warns on consumedCreditMismatch', async () => {
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        },
+      };
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 422,
+        outcome: 'unsupported_credit_id',
+        redeemRequestId: 'redeem-req-1',
+        requestedCreditId: 'default-cred',
+        consumedCreditId: null,
+        consumedCreditMismatch: false,
+        errorMessage: 'Extra inputs are not permitted: credit_id Bearer secret_tok_abc123',
+      });
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_unsupported_credit_id'),
+        'error'
+      );
+      const auditEntries = getCodexResetCreditAuditLog();
+      const latestAudit = auditEntries[auditEntries.length - 1];
+      expect(latestAudit?.outcome).toBe('unsupported_credit_id');
+      expect(latestAudit?.detail).not.toContain('secret_tok_abc123');
+      expect(latestAudit?.detail).toContain('Bearer [REDACTED]');
+
+      // Now test consumedCreditMismatch on already_redeemed
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 200,
+        outcome: 'already_redeemed',
+        code: 'already_redeemed',
+        redeemRequestId: 'redeem-req-2',
+        requestedCreditId: 'default-cred',
+        consumedCreditId: 'cr_actual_diff',
+        consumedCreditMismatch: true,
+      });
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-1', expect.anything());
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_credit_mismatch_warning'),
+        'warning'
+      );
+    });
+
+    it('preserves remaining valid cards on no_credit instead of forcing availableCount to 0', async () => {
+      const cardA = makeRawResetCredit('cr_card_a', {
+        expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+      });
+      const cardB = makeRawResetCredit('cr_card_b', {
+        expires_at: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      });
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        },
+      };
+      let fetchCount = 0;
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          fetchCount += 1;
+          if (fetchCount <= 2) {
+            return makeResetCreditsApiResponse([cardA, cardB], 2);
+          }
+          return makeResetCreditsApiResponse([cardB], 1);
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 400,
+        outcome: 'no_credit',
+        code: 'no_credit',
+        redeemRequestId: 'redeem-req-1',
+        requestedCreditId: 'cr_card_a',
+        consumedCreditId: null,
+        consumedCreditMismatch: false,
+      });
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      const committed = applyCodexQuotaCommits();
+      expect(committed['codex.json::auth-1'].rateLimitResetCreditsAvailableCount).toBe(1);
+      expect(committed['codex.json::auth-1'].rateLimitResetCredits?.map((c) => c.id)).toEqual([
+        'cr_card_b',
+      ]);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_selected_credit_no_longer_available'),
+        'warning'
+      );
+    });
+
+    it('handles outcome_unknown unresolved panel with Verify live status (no retry consume, no cooldown clear)', async () => {
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        },
+      };
+      let fetchCount = 0;
+      mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+        if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+          fetchCount += 1;
+          if (fetchCount <= 2) {
+            return makeResetCreditsApiResponse([makeRawResetCredit('cr_lost_1')], 1);
+          }
+          if (fetchCount === 3) {
+            throw new Error('temporary network drop');
+          }
+          // 4th call (user clicked Verify live status): target is now redeemed!
+          return makeResetCreditsApiResponse(
+            [
+              makeRawResetCredit('cr_lost_1', {
+                status: 'redeemed',
+                redeemed_at: new Date().toISOString(),
+              }),
+            ],
+            0
+          );
+        }
+        return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+      });
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 504,
+        outcome: 'outcome_unknown',
+        redeemRequestId: 'redeem-req-1',
+        requestedCreditId: 'cr_lost_1',
+        consumedCreditId: null,
+        consumedCreditMismatch: false,
+        errorMessage: 'Gateway Timeout',
+      });
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(makeCodexQuotaData(0));
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      // Modal transitions to outcome_unknown panel (no confirm/retry button!).
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-unknown-panel': 'true' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-confirm': 'true' })
+      ).toHaveLength(0);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+
+      // Click read-only Verify live status.
+      const verifyButton = renderer.root.findByProps({ 'data-codex-reset-verify-live': 'true' });
+      await act(async () => {
+        verifyButton.props.onClick();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(
+        renderer.root.findAllByProps({ 'data-codex-reset-unknown-panel': 'true' })
+      ).toHaveLength(0);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('codex_quota.reset_unknown_target_redeemed'),
+        'warning'
+      );
+    });
+
+    it('enforces cross-tab localStorage lock and same-account multi-credential lock without blocking other accounts', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const fileA = {
+          ...makeCodexFile('codex-a.json', 'auth-a', 'shared@example.com'),
+          account_id: 'acct-shared',
+        };
+        const fileB = {
+          ...makeCodexFile('codex-b.json', 'auth-b', 'shared-2@example.com'),
+          account_id: 'acct-shared',
+        };
+        const fileOther = {
+          ...makeCodexFile('codex-other.json', 'auth-other', 'other@example.com'),
+          account_id: 'acct-other',
+        };
+        mocks.files = [fileA, fileB, fileOther];
+        mocks.quotaState.codexQuota = {
+          ...buildCredentialScopedQuotaRecord(fileA, {
+            status: 'success' as const,
+            windows: [],
+            rateLimitResetCreditsAvailableCount: 1,
+          }),
+          ...buildCredentialScopedQuotaRecord(fileB, {
+            status: 'success' as const,
+            windows: [],
+            rateLimitResetCreditsAvailableCount: 1,
+          }),
+          ...buildCredentialScopedQuotaRecord(fileOther, {
+            status: 'success' as const,
+            windows: [],
+            rateLimitResetCreditsAvailableCount: 1,
+          }),
+        };
+
+        // Pre-seed cross-tab lease for acct-shared!
+        const sharedLockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-shared',
+          storeKey: fileA.name,
+        });
+        globalThis.localStorage.setItem(
+          `cpamp:codex-reset-credit-lock:v1:${sharedLockKey}`,
+          JSON.stringify({
+            lockKey: sharedLockKey,
+            ownerId: 'remote-browser-tab',
+            acquiredAtMs: Date.now(),
+            expiresAtMs: Date.now() + 60_000,
+          })
+        );
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, fileA.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+
+        expect(isResetModalOpen(renderer)).toBe(false);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('codex_quota.reset_in_progress_busy'),
+          'warning'
+        );
+
+        // Different account (acct-other) MUST NOT be blocked by acct-shared's lock!
+        await openCodexQuotaTab(renderer, fileOther.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+        expect(isResetModalOpen(renderer)).toBe(true);
+        await clickResetModalCancel(renderer);
+
+        // Clear cross-tab lease; start verifying on fileA and verify fileB (same accountId) is blocked!
+        resetCodexResetCreditLocksForTests();
+        const pendingVerify = createDeferred<ApiCallResult>();
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            return pendingVerify.promise;
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+
+        await openCodexQuotaTab(renderer, fileA.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await openCodexQuotaTab(renderer, fileB.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+
+        const busyNotifications = mocks.showNotification.mock.calls.filter(
+          (call) =>
+            typeof call[0] === 'string' &&
+            call[0].includes('codex_quota.reset_in_progress_busy:shared-2@example.com')
+        );
+        expect(busyNotifications).toHaveLength(1);
+        pendingVerify.resolve(makeResetCreditsApiResponse([makeRawResetCredit('cr_a')], 1));
+        await flushPromises();
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('enforces active pending-intent guard across auto-fetch, truncated lists, different card clicks, and explicit same-ID retry', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+        const file = {
+          ...makeCodexFile('codex-guarded.json', 'auth-guard-1', 'guard@example.com'),
+          account_id: 'acct-guard',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          quotaInventoryObserved: true,
+          rateLimitResetCreditsAvailableCount: 2,
+          rateLimitResetCredits: [
+            makeResetCredit('cr_guarded_1'),
+            makeResetCredit('cr_other_2'),
+          ],
+          fetchedAtMs: 1,
+        });
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-guard',
+          storeKey,
+        });
+        recordCodexResetPendingIntent({
+          lockKey,
+          transactionId: 'tx-persisted-1',
+          ownerId: 'owner-persisted-1',
+          creditId: 'cr_guarded_1',
+          redeemRequestId: 'req-guarded-1',
+          accountId: 'acct-guard',
+          authIndex: 'auth-guard-1',
+          expiresAtMs: Date.now() + 86_400_000,
+          status: 'outcome_unknown',
+        });
+
+        let fetchMode: 'truncated' | 'still_available' | 'delayed_redeemed' = 'truncated';
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            if (fetchMode === 'truncated') {
+              // available_count=2 with only 1 available + 2 redeemed (guarded card absent -> truncated -> unresolved_unknown).
+              return makeResetCreditsApiResponse(
+                [
+                  makeRawResetCredit('cr_other_avail'),
+                  makeRawResetCredit('cr_hist_1', { status: 'redeemed' }),
+                  makeRawResetCredit('cr_hist_2', { status: 'redeemed' }),
+                ],
+                2
+              );
+            }
+            if (fetchMode === 'still_available') {
+              return makeResetCreditsApiResponse(
+                [makeRawResetCredit('cr_guarded_1'), makeRawResetCredit('cr_other_2')],
+                2
+              );
+            }
+            return makeResetCreditsApiResponse(
+              [
+                makeRawResetCredit('cr_guarded_1', {
+                  status: 'redeemed',
+                  redeemed_at: new Date().toISOString(),
+                }),
+                makeRawResetCredit('cr_other_2'),
+              ],
+              1
+            );
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+        vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(makeCodexQuotaData(1));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+
+        // 1. Auto-fetch on reset-records anchor click MUST skip while pending intent is active!
+        const anchorButtons = renderer.root.findAll(
+          (node) => node.props['data-detail-anchor'] === 'reset-records'
+        );
+        expect(anchorButtons.length).toBeGreaterThan(0);
+        await act(async () => {
+          anchorButtons[0].props.onClick({ stopPropagation: () => {}, preventDefault: () => {} });
+          await Promise.resolve();
+        });
+        await flushPromises();
+        const resetCallsAfterAnchor = mocks.apiRequest.mock.calls.filter(
+          ([call]) => call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL
+        );
+        expect(resetCallsAfterAnchor).toHaveLength(0);
+        expect(getCodexResetPendingIntent(lockKey)).not.toBeNull();
+
+        // 2. Clicking a DIFFERENT card (cr_other_2) while guarded intent is active reconciles against cr_guarded_1;
+        // when truncated (unresolved_unknown), guard stays active and read-only outcome_unknown modal opens WITHOUT retry button.
+        await openCodexQuotaTab(renderer, file.name);
+        const card2Trigger = renderer.root.findByProps({ 'data-quota-reset-credit-id': 'cr_other_2' });
+        await act(async () => {
+          card2Trigger.props.onClick();
+        });
+        await flushPromises();
+
+        expect(getCodexResetPendingIntent(lockKey)).not.toBeNull();
+        expect(
+          renderer.root.findAllByProps({ 'data-codex-reset-unknown-panel': 'true' })
+        ).toHaveLength(1);
+        expect(
+          renderer.root.findByProps({ 'data-codex-reset-unknown-credit-id': 'cr_guarded_1' })
+        ).toBeTruthy();
+        expect(
+          renderer.root.findByProps({ 'data-codex-reset-unknown-redeem-id': 'req-guarded-1' })
+        ).toBeTruthy();
+        expect(
+          renderer.root.findAllByProps({ 'data-codex-reset-retry-same': 'true' })
+        ).toHaveLength(0);
+        expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+
+        // Close outcome_unknown modal (pending intent stays active in localStorage).
+        const closeBtn = renderer.root.findByProps({ 'data-codex-reset-unknown-close': 'true' });
+        await act(async () => {
+          closeBtn.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+        expect(getCodexResetPendingIntent(lockKey)).not.toBeNull();
+
+        // 3. When live check shows target still available, guard STILL remains active (still_available_unverified)
+        // and modal offers explicit Retry same request locked to exact (cr_guarded_1, req-guarded-1).
+        fetchMode = 'still_available';
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_guarded_1',
+          redeemRequestId: 'req-guarded-1',
+          status: 'still_available_unverified',
+        });
+        const retryBtn = renderer.root.findByProps({ 'data-codex-reset-retry-same': 'true' });
+        expect(retryBtn).toBeTruthy();
+
+        // 4. Before retry POST dispatches, pre-submit revalidation detects delayed upstream completion (redeemed) ->
+        // clears pending intent, skips POST, skips cooldown clear, and notifies target_redeemed!
+        fetchMode = 'delayed_redeemed';
+        await act(async () => {
+          retryBtn.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(getCodexResetPendingIntent(lockKey)).toBeNull();
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('codex_quota.reset_unknown_target_redeemed'),
+          'warning'
+        );
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('reuses exact persisted (creditId, redeemRequestId) on explicit same-intent retry after still_available_unverified', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-retry-same.json', 'auth-retry-1', 'retry@example.com'),
+          account_id: 'acct-retry-same',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        });
+        const card1 = makeRawResetCredit('cr_target_1', {
+          expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+        });
+        const card2 = makeRawResetCredit('cr_other_2', {
+          expires_at: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+        });
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            return makeResetCreditsApiResponse([card1, card2], 2);
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+        mocks.consumeResetCredit
+          .mockResolvedValueOnce({
+            statusCode: 504,
+            outcome: 'outcome_unknown',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_target_1',
+            consumedCreditId: null,
+            consumedCreditMismatch: false,
+            errorMessage: 'Gateway Timeout',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            outcome: 'reset',
+            code: 'reset',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_target_1',
+            consumedCreditId: 'cr_target_1',
+            consumedCreditMismatch: false,
+            windowsReset: 1,
+          });
+        vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeCodexQuotaData(1));
+
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-retry-same',
+          storeKey,
+        });
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+        await clickResetModalConfirm(renderer);
+
+        expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_target_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'still_available_unverified',
+        });
+
+        const retryBtn = renderer.root.findByProps({ 'data-codex-reset-retry-same': 'true' });
+        await act(async () => {
+          retryBtn.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(2);
+        expect(mocks.consumeResetCredit).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({
+            creditId: 'cr_target_1',
+            redeemRequestId: 'redeem-req-1',
+          })
+        );
+        expect(getCodexResetPendingIntent(lockKey)).toBeNull();
+        expect(mocks.resetQuota).toHaveBeenCalledWith('auth-retry-1', expect.anything());
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('preserves original pending intent when explicit same-intent retry hits HTTP 429 rejected and reuses same (creditId, redeemRequestId) on subsequent attempt', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-retry-429.json', 'auth-retry-429', 'retry429@example.com'),
+          account_id: 'acct-retry-429',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 2,
+        });
+        const card1 = makeRawResetCredit('cr_429_1', {
+          expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+        });
+        const card2 = makeRawResetCredit('cr_429_2', {
+          expires_at: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+        });
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            return makeResetCreditsApiResponse([card1, card2], 2);
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+        mocks.consumeResetCredit
+          .mockResolvedValueOnce({
+            statusCode: 504,
+            outcome: 'outcome_unknown',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_429_1',
+            consumedCreditId: null,
+            consumedCreditMismatch: false,
+            errorMessage: 'Gateway Timeout',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 429,
+            outcome: 'rejected',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_429_1',
+            consumedCreditId: null,
+            consumedCreditMismatch: false,
+            errorMessage: 'Too Many Requests',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            outcome: 'reset',
+            code: 'reset',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_429_1',
+            consumedCreditId: 'cr_429_1',
+            consumedCreditMismatch: false,
+            windowsReset: 1,
+          });
+        vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeCodexQuotaData(1));
+
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-retry-429',
+          storeKey,
+        });
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+        await clickResetModalConfirm(renderer);
+
+        expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(1);
+        const initialIntent = getCodexResetPendingIntent(lockKey);
+        expect(initialIntent).toMatchObject({
+          creditId: 'cr_429_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'still_available_unverified',
+        });
+
+        // Attempt 2: Retry same request -> HTTP 429 rejected -> pending intent MUST stay intact!
+        const retryBtn1 = renderer.root.findByProps({ 'data-codex-reset-retry-same': 'true' });
+        await act(async () => {
+          retryBtn1.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(2);
+        const preservedIntent = getCodexResetPendingIntent(lockKey);
+        expect(preservedIntent).toMatchObject({
+          creditId: 'cr_429_1',
+          redeemRequestId: 'redeem-req-1',
+          createdAtMs: initialIntent?.createdAtMs,
+          status: 'still_available_unverified',
+        });
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+
+        // Attempt 3: Subsequent retry still reuses exact (creditId, redeemRequestId) and succeeds.
+        const retryBtn2 = renderer.root.findByProps({ 'data-codex-reset-retry-same': 'true' });
+        await act(async () => {
+          retryBtn2.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.consumeResetCredit).toHaveBeenCalledTimes(3);
+        expect(mocks.consumeResetCredit).toHaveBeenNthCalledWith(
+          3,
+          expect.objectContaining({
+            creditId: 'cr_429_1',
+            redeemRequestId: 'redeem-req-1',
+          })
+        );
+        expect(getCodexResetPendingIntent(lockKey)).toBeNull();
+        expect(mocks.resetQuota).toHaveBeenCalledWith('auth-retry-429', expect.anything());
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('persists write-ahead pending intent before POST and preserves it across unmount/connection switch during Consuming and Reconciling', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-persist.json', 'auth-persist-1', 'persist@example.com'),
+          account_id: 'acct-persist',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        const originalApiBase = mocks.apiBase;
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${originalApiBase}:${mocks.managementKey}`,
+          accountId: 'acct-persist',
+          storeKey,
+        });
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        });
+
+        const deferredPost = createDeferred<ConsumeCodexResetCreditResult>();
+        const deferredReconcileGet = createDeferred<ApiCallResult>();
+        let getCount = 0;
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            getCount += 1;
+            if (getCount <= 2) {
+              return makeResetCreditsApiResponse([makeRawResetCredit('cr_persist_1')], 1);
+            }
+            return deferredReconcileGet.promise;
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+        mocks.consumeResetCredit.mockImplementationOnce(() => deferredPost.promise);
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+
+        const confirmBtn = renderer.root.findByProps({ 'data-codex-reset-confirm': 'true' });
+        await act(async () => {
+          confirmBtn.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        // Write-ahead pending intent MUST already be persisted in localStorage while POST is in flight!
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_persist_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'in_flight',
+        });
+
+        // Switch connection / unmount while POST is still pending!
+        mocks.apiBase = 'http://cpa-b.local:8317';
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+        // Guard MUST NOT be cleared on connection switch!
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_persist_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'in_flight',
+        });
+
+        // Now POST resolves with outcome_unknown while user is on Connection B!
+        await act(async () => {
+          deferredPost.resolve({
+            statusCode: 504,
+            outcome: 'outcome_unknown',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_persist_1',
+            consumedCreditId: null,
+            consumedCreditMismatch: false,
+            errorMessage: 'Gateway Timeout',
+          });
+          await Promise.resolve();
+        });
+        await flushPromises();
+        expect(getCodexResetPendingIntent(lockKey)?.status).toBe('outcome_unknown');
+
+        // Unmount completely during live reconciliation GET!
+        await act(async () => {
+          renderer.unmount();
+        });
+
+        // Live reconciliation GET resolves showing redeeming -> STILL persisted in localStorage!
+        await act(async () => {
+          deferredReconcileGet.resolve(
+            makeResetCreditsApiResponse(
+              [
+                makeRawResetCredit('cr_persist_1', {
+                  status: 'redeeming',
+                  redeem_started_at: new Date().toISOString(),
+                }),
+              ],
+              0
+            )
+          );
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_persist_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'target_redeeming',
+        });
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('prevents stale transaction cleanup after connection switch from clearing a newer transaction sharing the same requestKey', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-same-reqkey.json', 'auth-srk-1', 'srk@example.com'),
+          account_id: 'acct-srk',
+        };
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        });
+
+        const deferredConnA = createDeferred<ApiCallResult>();
+        let connBReached = false;
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            if (!connBReached) {
+              return deferredConnA.promise;
+            }
+            return makeResetCreditsApiResponse([makeRawResetCredit('cr_conn_b')], 1);
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+
+        // Switch to Connection B while Connection A verification is still pending.
+        mocks.apiBase = 'http://cpa-b.local:8317';
+        connBReached = true;
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        // Start Transaction 2 on Connection B with the exact same storeKey (`codex-same-reqkey.json`).
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+        expect(isResetModalOpen(renderer)).toBe(true);
+        expect(
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.disabled
+        ).toBe(true);
+
+        // Now Connection A's stale verification resolves!
+        await act(async () => {
+          deferredConnA.resolve(makeResetCreditsApiResponse([makeRawResetCredit('cr_conn_a')], 1));
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        // Connection B's modal and disabled busy state MUST remain intact!
+        expect(isResetModalOpen(renderer)).toBe(true);
+        expect(
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.disabled
+        ).toBe(true);
+        expect(
+          renderer.root.findByProps({ 'data-codex-reset-credit-option': 'cr_conn_b' })
+        ).toBeTruthy();
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('discloses truncated lists with Earliest observed badge and handles target_redeeming without retry button or cooldown clear even when availableCount drops to 0', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-redeeming.json', 'auth-red-1', 'redeeming@example.com'),
+          account_id: 'acct-red',
+          disabled: true,
+          status_message: 'quota exceeded',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-red',
+          storeKey,
+        });
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 4,
+        });
+
+        const c1 = makeRawResetCredit('cr_obs_1', {
+          expires_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+        });
+        const c2 = makeRawResetCredit('cr_obs_2', {
+          expires_at: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+        });
+        let mode: 'truncated_avail' | 'redeeming' | 'redeemed' = 'truncated_avail';
+        mocks.apiRequest.mockImplementation(async (call?: { url?: string }) => {
+          if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
+            if (mode === 'truncated_avail') {
+              return makeResetCreditsApiResponse([c1, c2], 4);
+            }
+            if (mode === 'redeeming') {
+              return makeResetCreditsApiResponse(
+                [
+                  makeRawResetCredit('cr_obs_1', {
+                    status: 'redeeming',
+                    redeem_started_at: new Date().toISOString(),
+                  }),
+                ],
+                0
+              );
+            }
+            return makeResetCreditsApiResponse(
+              [
+                makeRawResetCredit('cr_obs_1', {
+                  status: 'redeemed',
+                  redeemed_at: new Date().toISOString(),
+                }),
+              ],
+              0
+            );
+          }
+          return { statusCode: 200, hasStatusCode: true, header: {}, body: {}, bodyText: '{}' };
+        });
+        mocks.consumeResetCredit.mockImplementationOnce(async () => {
+          mode = 'redeeming';
+          return {
+            statusCode: 504,
+            outcome: 'outcome_unknown',
+            redeemRequestId: 'redeem-req-1',
+            requestedCreditId: 'cr_obs_1',
+            consumedCreditId: null,
+            consumedCreditMismatch: false,
+            errorMessage: 'Gateway Timeout',
+          };
+        });
+        vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(makeCodexQuotaData(0));
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+
+        // Truncated list: opens modal with disclosure notice and Earliest observed badge on item 0.
+        expect(
+          renderer.root.findAllByProps({ 'data-codex-reset-truncated-notice': 'true' })
+        ).toHaveLength(1);
+        expect(
+          renderer.root.findByProps({ 'data-codex-reset-earliest-observed': 'true' }).children.join('')
+        ).toContain('codex_quota.reset_card_earliest_observed_badge');
+
+        await clickResetModalConfirm(renderer);
+
+        // target_redeeming: keeps guard, blocks retry button, NEVER clears CPA or Manager cooldown!
+        expect(getCodexResetPendingIntent(lockKey)).toMatchObject({
+          creditId: 'cr_obs_1',
+          redeemRequestId: 'redeem-req-1',
+          status: 'target_redeeming',
+        });
+        expect(
+          renderer.root.findAllByProps({ 'data-codex-reset-unknown-panel': 'true' })
+        ).toHaveLength(1);
+        expect(
+          renderer.root.findAllByProps({ 'data-codex-reset-retry-same': 'true' })
+        ).toHaveLength(0);
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+
+        // Close modal even though availableCount is now 0 -> Reset button remains enabled to allow verifying!
+        await act(async () => {
+          renderer.root.findByProps({ 'data-codex-reset-unknown-close': 'true' }).props.onClick();
+        });
+        await flushPromises();
+        const resetActionAfterClose = renderer.root.findByProps({
+          'data-quota-reset-action': 'true',
+        });
+        expect(resetActionAfterClose.props.disabled).toBe(false);
+
+        // Verify again once upstream finishes redeeming -> clears guard without clearing cooldowns!
+        mode = 'redeemed';
+        await act(async () => {
+          resetActionAfterClose.props.onClick();
+        });
+        await flushPromises();
+        expect(getCodexResetPendingIntent(lockKey)).toBeNull();
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('codex_quota.reset_unknown_target_redeemed'),
+          'warning'
+        );
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('enforces Web Locks API busy rejection when another tab holds the Web Lock', async () => {
+      vi.stubGlobal('localStorage', createMemoryStorage());
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      vi.stubGlobal('navigator', {
+        locks: {
+          request: vi.fn(
+            (
+              _name: string,
+              _options: { ifAvailable?: boolean },
+              callback: (lock: { name: string } | null) => Promise<void>
+            ) => callback(null)
+          ),
+        },
+      });
+      try {
+        const file = makeCodexFile('codex-weblock.json', 'auth-wl-1', 'weblock@example.com');
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        });
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+        });
+        await flushPromises();
+
+        expect(isResetModalOpen(renderer)).toBe(false);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('codex_quota.reset_in_progress_busy'),
+          'warning'
+        );
+        const audits = getCodexResetCreditAuditLog();
+        expect(audits[audits.length - 1]).toMatchObject({
+          outcome: 'lock_busy',
+          detail: 'web_lock_busy',
+        });
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('renews lock lease via keepalive heartbeat while modal is open and aborts before POST /consume if lease is lost', async () => {
+      vi.useFakeTimers();
+      const storage = createMemoryStorage();
+      vi.stubGlobal('localStorage', storage);
+      vi.stubGlobal('sessionStorage', createMemoryStorage());
+      resetCodexResetCreditLocksForTests();
+      try {
+        const file = {
+          ...makeCodexFile('codex-lease.json', 'auth-lease-1', 'lease@example.com'),
+          account_id: 'acct-lease',
+        };
+        const storeKey = CODEX_CONFIG.getStoreKey?.(file) ?? file.name;
+        mocks.files = [file];
+        mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success' as const,
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        });
+
+        const lockKey = buildCodexResetCreditLockKey({
+          connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+          accountId: 'acct-lease',
+          storeKey,
+        });
+        const storageKey = `cpamp:codex-reset-credit-lock:v1:${lockKey}`;
+
+        const renderer = await renderAccountsPage();
+        await openCodexQuotaTab(renderer, file.name);
+        await act(async () => {
+          renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+        expect(isResetModalOpen(renderer)).toBe(true);
+
+        const initialLease = JSON.parse(storage.getItem(storageKey) || '{}') as {
+          expiresAtMs?: number;
+        };
+        expect(typeof initialLease.expiresAtMs).toBe('number');
+
+        // Advance 25s -> 20s keepalive heartbeat renews the lease!
+        await act(async () => {
+          vi.advanceTimersByTime(25_000);
+          await Promise.resolve();
+        });
+        const renewedLease = JSON.parse(storage.getItem(storageKey) || '{}') as {
+          expiresAtMs?: number;
+        };
+        expect((renewedLease.expiresAtMs ?? 0) > (initialLease.expiresAtMs ?? 0)).toBe(true);
+
+        // Simulate another tab stealing the lease right before Confirm triggers POST /consume.
+        storage.setItem(
+          storageKey,
+          JSON.stringify({
+            lockKey,
+            ownerId: 'stealing-tab-owner',
+            acquiredAtMs: Date.now(),
+            expiresAtMs: Date.now() + 60_000,
+          })
+        );
+
+        await clickResetModalConfirm(renderer);
+
+        expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+        expect(isResetModalOpen(renderer)).toBe(false);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('codex_quota.reset_in_progress_busy'),
+          'warning'
+        );
+        const audits = getCodexResetCreditAuditLog();
+        expect(audits[audits.length - 1]?.outcome).toBe('lock_busy');
+      } finally {
+        vi.useRealTimers();
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('records consumedCreditId as null in audit log when server response omits credit echo', async () => {
+      mocks.quotaState.codexQuota = {
+        'codex.json': {
+          status: 'success',
+          authFileKey: 'codex.json::auth-1',
+          windows: [],
+          rateLimitResetCreditsAvailableCount: 1,
+        },
+      };
+      mocks.consumeResetCredit.mockResolvedValueOnce({
+        statusCode: 200,
+        outcome: 'reset',
+        code: 'reset',
+        redeemRequestId: 'redeem-req-1',
+        requestedCreditId: 'default-cred',
+        consumedCreditId: null,
+        consumedCreditMismatch: false,
+        windowsReset: 1,
+      });
+      vi.spyOn(CODEX_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeCodexQuotaData(0));
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, 'codex.json');
+      await act(async () => {
+        renderer.root.findByProps({ 'data-quota-reset-action': 'true' }).props.onClick();
+      });
+      await flushPromises();
+      await clickResetModalConfirm(renderer);
+
+      const audits = getCodexResetCreditAuditLog();
+      const resetEntry = audits.find((entry) => entry.outcome === 'reset');
+      expect(resetEntry).toBeDefined();
+      expect(resetEntry?.creditId).toBe('default-cred');
+      expect(resetEntry?.consumedCreditId).toBeNull();
+    });
+  });
+
+  describe('Codex cooldown reconciliation without reset credits', () => {
+    const makeHealthyCodexData = (overrides: Partial<CodexQuotaData> = {}): CodexQuotaData => ({
+      ...makeCodexQuotaData(null, []),
+      windows: [makeCodexQuotaWindow({ usedPercent: 18 })],
+      mainRateLimitHealthy: true,
+      mainRateLimitExhausted: false,
+      ...overrides,
+    });
+
+    const makeCooledCodexFile = (overrides: Partial<AuthFileItem> = {}): AuthFileItem => ({
+      ...makeCodexFile('codex-cooldown.json', 'auth-cool-1', 'alice@example.com'),
+      account_id: 'workspace-cool-1',
+      disabled: true,
+      quota_exceeded: true,
+      next_retry_after: Math.floor((Date.now() + 60 * 60 * 1000) / 1000),
+      ...overrides,
+    });
+
+    const makeManagerCooldown = (
+      overrides: Partial<QuotaCooldownInfo> = {}
+    ): QuotaCooldownInfo => ({
+      cooldownId: 42,
+      updatedAtMs: 7000,
+      authFileName: 'codex-cooldown.json',
+      authIndex: 'auth-cool-1',
+      accountId: 'workspace-cool-1',
+      accountSnapshot: 'alice@example.com',
+      provider: 'codex',
+      owner: 'cpamp_usage_429',
+      recoverAtMs: Date.now() + 60 * 60 * 1000,
+      disabledAtMs: Date.now() - 60_000,
+      createdAtMs: Date.now() - 60_000,
+      ...overrides,
+    });
+
+    const enableManagerService = () => {
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+    };
+
+    it('reconciles gateway and Manager cooldowns on healthy manual refresh without consuming reset credits', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const clearedGatewayFile = makeCooledCodexFile({ quota_exceeded: false });
+      const enabledFile = makeCooledCodexFile({ quota_exceeded: false, disabled: false });
+      const cooldown = makeManagerCooldown();
+      let liveFiles = [cooledFile];
+      let liveCooldowns = [cooldown];
+
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockImplementation(async () => ({ files: liveFiles }));
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => liveCooldowns);
+      mocks.resetQuota.mockImplementation(async () => {
+        liveFiles = [clearedGatewayFile];
+        return { status: 'ok', auth_index: 'auth-cool-1', models: [] };
+      });
+      mocks.recoverQuotaCooldown.mockImplementation(async () => {
+        liveFiles = [enabledFile];
+        liveCooldowns = [];
+        return { recovered: true };
+      });
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.loadFiles.mockClear();
+      mocks.getActiveQuotaCooldowns.mockClear();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-cool-1', expect.anything());
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledTimes(1);
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledWith(
+        'http://manager.local:18317',
+        mocks.managementKey,
+        {
+          authFileName: 'codex-cooldown.json',
+          authIndex: 'auth-cool-1',
+          provider: 'codex',
+          mode: 'conditional',
+          cooldownId: 42,
+          updatedAtMs: 7000,
+          expectedAccountId: 'workspace-cool-1',
+          expectedAccountSnapshot: 'alice@example.com',
+        }
+      );
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'accounts.quota_refresh_success:alice@example.com',
+        'success'
+      );
+    });
+
+    it('keeps cooldown intact when refreshed quota is still exhausted or lacks mainRateLimitHealthy=true', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const cooldown = makeManagerCooldown();
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([cooldown]);
+
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota')
+        .mockResolvedValueOnce(
+          makeHealthyCodexData({
+            windows: [makeCodexQuotaWindow({ usedPercent: 100 })],
+            mainRateLimitHealthy: false,
+            mainRateLimitExhausted: true,
+          })
+        )
+        .mockResolvedValueOnce(
+          makeHealthyCodexData({
+            mainRateLimitHealthy: undefined,
+          })
+        );
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('blocks automatic reconciliation and explicit clear when earlyRecoveryBlocked or identity conflict is present', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const blockedCooldown = makeManagerCooldown({ earlyRecoveryBlocked: true });
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([blockedCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+      const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+      expect(clearBtn.props.disabled).toBe(true);
+      expect(clearBtn.props.title).toContain('codex_quota.cooldown_clear_blocked_pre_disabled');
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('blocks automatic reconciliation and explicit clear when a reset-credit lock exists in another tab', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const cooldown = makeManagerCooldown();
+      const storeKey = getQuotaCredentialStoreKey(cooledFile);
+      const lockKey = buildCodexResetCreditLockKey({
+        connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+        accountId: 'workspace-cool-1',
+        storeKey,
+      });
+      const storageMap = new Map<string, string>();
+      storageMap.set(
+        `cpamp:codex-reset-credit-lock:v1:${lockKey}`,
+        JSON.stringify({
+          lockKey,
+          ownerId: 'other-tab-owner',
+          acquiredAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        })
+      );
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storageMap.set(k, v),
+        removeItem: (k: string) => storageMap.delete(k),
+        clear: () => storageMap.clear(),
+        key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
+        get length() {
+          return storageMap.size;
+        },
+      });
+      try {
+        mocks.files = [cooledFile];
+        mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+        mocks.getActiveQuotaCooldowns.mockResolvedValue([cooldown]);
+        vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+        const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+        expect(clearBtn.props.disabled).toBe(true);
+        expect(clearBtn.props.title).toContain('codex_quota.cooldown_clear_blocked_reset');
+
+        await act(async () => {
+          findAccountCardButtonByAriaLabel(
+            renderer,
+            'codex-cooldown.json\u0000auth-cool-1',
+            'accounts.refresh_quota'
+          ).props.onClick();
+        });
+        await flushPromises();
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('cancels stale reconciliation when Manager cooldown generation advances during quota refresh', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const initialCooldown = makeManagerCooldown({ updatedAtMs: 7000 });
+      const newerCooldown = makeManagerCooldown({ updatedAtMs: 7001 });
+      let currentCooldown = initialCooldown;
+
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => [currentCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockImplementationOnce(async () => {
+        currentCooldown = newerCooldown;
+        return makeHealthyCodexData();
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('clears cooldown explicitly from the AccountQuotaTab cooldown card after confirmation', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const clearedGatewayFile = makeCooledCodexFile({ quota_exceeded: false });
+      const cooldown = makeManagerCooldown();
+      let liveFiles = [cooledFile];
+      let liveCooldowns = [cooldown];
+
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockImplementation(async () => ({ files: liveFiles }));
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => liveCooldowns);
+      mocks.resetQuota.mockImplementation(async () => {
+        liveFiles = [clearedGatewayFile];
+        return { status: 'ok', auth_index: 'auth-cool-1', models: [] };
+      });
+      mocks.recoverQuotaCooldown.mockImplementation(async () => {
+        liveCooldowns = [];
+        return { recovered: true };
+      });
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-cooldown-source': 'manager' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-cooldown-source': 'gateway' })
+      ).toHaveLength(1);
+
+      const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+      expect(clearBtn.props.disabled).toBe(false);
+
+      await act(async () => {
+        clearBtn.props.onClick();
+      });
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const confirmArgs = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+      await act(async () => {
+        confirmArgs.onConfirm();
+      });
+      await flushPromises();
+
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledTimes(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'codex_quota.cooldown_clear_success:alice@example.com',
+        'success'
+      );
+    });
+
+    it('coalesces cooldown state reloads to once per batch quota refresh', async () => {
+      enableManagerService();
+      const fileA = makeCooledCodexFile({
+        name: 'codex-a.json',
+        authIndex: 'auth-a',
+        auth_index: 'auth-a',
+        account: 'a@example.com',
+        account_id: 'ws-a',
+        disabled: false,
+      });
+      const fileB = makeCooledCodexFile({
+        name: 'codex-b.json',
+        authIndex: 'auth-b',
+        auth_index: 'auth-b',
+        account: 'b@example.com',
+        account_id: 'ws-b',
+        disabled: false,
+      });
+      const liveFiles = [fileA, fileB];
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockResolvedValue({ files: liveFiles });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.loadFiles.mockClear();
+      mocks.getActiveQuotaCooldowns.mockClear();
+
+      await act(async () => {
+        await findButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+    });
+
+    it('fails closed when live inventory keeps filename and authIndex but changes workspace or member before baseline read', async () => {
+      enableManagerService();
+      const originalFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-a',
+      });
+      const rotatedWorkspaceFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-b',
+      });
+      const rotatedMemberFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'bob@example.com',
+        account_id: 'workspace-a',
+      });
+      const workspaceBCooldown = makeManagerCooldown({
+        accountId: 'workspace-b',
+        accountSnapshot: 'alice@example.com',
+      });
+      const memberBobCooldown = makeManagerCooldown({
+        accountId: 'workspace-a',
+        accountSnapshot: 'bob@example.com',
+      });
+
+      mocks.files = [originalFile];
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [rotatedWorkspaceFile] })
+        .mockResolvedValueOnce({ files: [rotatedMemberFile] });
+      mocks.getActiveQuotaCooldowns
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([memberBobCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota')
+        .mockResolvedValueOnce(makeHealthyCodexData())
+        .mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Case 1: workspace changed (workspace-a -> workspace-b) under same filename + authIndex.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      // Case 2: member changed (alice -> bob) under same filename + authIndex + workspace.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('per-account clear proxy cooldown', () => {
+    const makeCooldownClaudeFile = (
+      overrides: Partial<AuthFileItem> = {}
+    ): AuthFileItem => ({
+      name: 'claude-cooldown.json',
+      type: 'claude',
+      provider: 'claude',
+      authIndex: 'auth-claude-1',
+      account: 'claude@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: '429 rate_limit_exceeded',
+      cooldowns: [
+        {
+          scope: 'credential',
+          model_key: '',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          remaining_seconds: 3600,
+        },
+      ],
+      ...overrides,
+    });
+
+    const openDrawerForFile = async (renderer: ReactTestRenderer, fileName: string) => {
+      await act(async () => {
+        findDetailButtonByName(renderer, fileName).props.onClick();
+      });
+      await flushPromises();
+    };
+
+    it('offers the drawer action for an active proxy cooldown, confirms local-only scope, resets and refreshes', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+      mocks.useRealAuthFilesData = true;
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      expect(item).toMatchObject({ key: 'clear-proxy-cooldown' });
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        title: string;
+        message: string;
+        onConfirm: () => void;
+      };
+      expect(confirmation.message).toContain('accounts.proxy_cooldown_clear_confirm_message');
+      expect(confirmation.message).toContain('claude@example.com');
+
+      mocks.loadFiles.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-claude-1', expect.anything());
+      expect(mocks.authFilesList.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+    });
+
+    it('does not offer or clear a proxy cooldown for an explicitly disabled credential', async () => {
+      const file = makeCooldownClaudeFile({ disabled: true });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('does not offer a proxy cooldown clear for an authentication failure', async () => {
+      const file = makeCooldownClaudeFile({
+        status: 'error',
+        statusMessage: '401 unauthorized',
+        statusCode: 401,
+      });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('surfaces unsupported-backend errors without falling back to another reset path', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+      const unsupported = Object.assign(new Error('unsupported'), { status: 404 });
+      mocks.resetQuota.mockRejectedValueOnce(unsupported);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        'error'
+      );
+    });
+
+    it('runs a single proxy-cooldown reset when confirmed twice quickly', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    const openProxyCooldownConfirmation = async (
+      renderer: ReactTestRenderer,
+      fileName: string
+    ) => {
+      await openDrawerForFile(renderer, fileName);
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const calls = mocks.showConfirmation.mock.calls;
+      return calls[calls.length - 1]?.[0] as { onConfirm: () => void };
+    };
+
+    it('reloads inventory and reports failure for CPA v8 404 {"error":"auth not found"} (not unsupported)', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.loadFiles.mockClear();
+      const notFound = Object.assign(new Error('auth not found'), {
+        status: 404,
+        details: { error: 'auth not found' },
+      });
+      mocks.resetQuota.mockRejectedValueOnce(notFound);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.loadFiles).toHaveBeenCalled();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        expect.anything()
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_failed'),
+        'error'
+      );
+    });
+
+    it.each([404, 405, 501])(
+      'reports unsupported backend for route-missing %d without falling back',
+      async (status) => {
+        const file = makeCooldownClaudeFile();
+        mocks.files = [file];
+        const renderer = await renderAccountsPage();
+        const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+        mocks.resetQuota.mockRejectedValueOnce(Object.assign(new Error('route missing'), { status }));
+
+        await act(async () => {
+          confirmation.onConfirm();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+          'error'
+        );
+      }
+    );
+
+    it('does not send requests or leak locks when the server changes while confirmation is open', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.hideConfirmation).toHaveBeenCalled();
+
+      mocks.authFilesList.mockClear();
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.authFilesList).not.toHaveBeenCalled();
+
+      // Switching back and re-confirming works: no stale lock on the new scope.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not pollute locks when the server changes while resetQuota is in flight', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      mocks.showNotification.mockClear();
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+
+      // Back on A the action remains usable: the stale finally did not leak a lock.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not show duplicate proxy-cooldown UI for a Codex credential governed by the Codex workflow', async () => {
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-cooldown.json', 'auth-codex-1', 'codex@example.com'),
+        account_id: 'workspace-codex-1',
+        disabled: false,
+        status: 'error',
+        statusMessage: '429 rate_limit_exceeded',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'quota',
+            retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+            remaining_seconds: 3600,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      expect(
+        renderer.root.findAllByProps({ 'data-account-quota-cooldown': 'true' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+
+      const drawerItems = renderer.root.findByType(DropdownMenu).props.items as Array<{
+        key?: string;
+      }>;
+      expect(drawerItems.some((entry) => entry.key === 'clear-proxy-cooldown')).toBe(false);
+    });
+
+    it('masks the account label in the missing-identity notification when display is masked', async () => {
+      const file = makeCooldownClaudeFile({ authIndex: 'auth-claude-1' });
+      mocks.files = [file];
+      mocks.location = { pathname: '/accounts', search: '?display=masked' };
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_config').props.onClick();
+      });
+      await flushPromises();
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      // Simulate the selected row losing its auth_index between render and click.
+      const rowWithRaw = renderer.root
+        .findAll((node) => Boolean(node.props && typeof node.props.row === 'object'))
+        .map((node) => node.props.row as { authIndex?: string; raw?: { authIndex?: string } })
+        .find((row) => row.raw?.authIndex === 'auth-claude-1');
+      expect(rowWithRaw).toBeTruthy();
+      if (rowWithRaw) rowWithRaw.authIndex = '';
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('claude@example.com'),
+        expect.anything()
+      );
+    });
+
+    it('blocks when live file keeps fileName and auth_index but the account changed', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      // Same file name and auth_index, different account identity in live inventory.
+      mocks.files = [makeCooldownClaudeFile({ account: 'other@example.com', email: undefined })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('fails closed when two live credentials share the same auth_index', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [
+        file,
+        makeCooldownClaudeFile({ name: 'claude-other-file.json', account: 'other@example.com' }),
+      ];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_ambiguous_identity'),
+        'warning'
+      );
+    });
+
+    it('uses strictly v8-only inventory precheck without /auth-files fallback', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledWith(expect.anything(), { v8Only: true });
+    });
+
+    it('blocks dispatch when live inventory flips the credential to runtime_only: true', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [makeCooldownClaudeFile({ runtime_only: true })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('preserves Codex HTTP 402 payment_required recovery timestamp on the unified Codex cooldown card', async () => {
+      const retryAt = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-402-cooldown.json', 'auth-codex-402', 'codex402@example.com'),
+        account_id: 'workspace-codex-402',
+        disabled: false,
+        status: 'error',
+        statusMessage: '402 payment_required',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'payment_required',
+            http_status: 402,
+            retry_at: retryAt,
+            remaining_seconds: 5400,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      const cooldownCard = renderer.root.findByProps({ 'data-account-quota-cooldown': 'true' });
+      const text = cooldownCard
+        .findAll(() => true)
+        .flatMap((node) => node.children)
+        .filter((child): child is string => typeof child === 'string')
+        .join(' ');
+      expect(text).toContain('codex_quota.cooldown_reason_gateway_retry');
+      expect(text).toMatch(/\d{2}\/\d{2}\s+\d{2}:\d{2}/);
+    });
+  });
+
+  describe('inline note and priority editing regression audit', () => {
+    const mountWithInlineSpies = async (viewMode: 'grid' | 'table') => {
+      const focusSpy = vi.fn();
+      const selectSpy = vi.fn();
+
+      let renderer: ReactTestRenderer | null = null;
+      await act(async () => {
+        renderer = create(<AccountsPage />, {
+          createNodeMock: (element) => {
+            if (element.type !== 'input') return null;
+            const props = element.props as Record<string, unknown> | null;
+            const noteKey = props?.['data-account-note-input'];
+            const priorityKey = props?.['data-account-priority-input'];
+            if (typeof noteKey !== 'string' && typeof priorityKey !== 'string') return null;
+            return {
+              focus: () => focusSpy(noteKey ?? priorityKey),
+              select: () => selectSpy(noteKey ?? priorityKey),
+              setSelectionRange: vi.fn(),
+              blur: vi.fn(),
+            };
+          },
+        });
+        await Promise.resolve();
+      });
+      mountedAccountsRenderers.add(renderer!);
+      await flushPromises();
+
+      if (viewMode === 'grid') {
+        const gridButton = renderer!.root.find(
+          (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.view_mode_grid'
+        );
+        await act(async () => {
+          gridButton.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+      }
+
+      return { renderer: renderer!, focusSpy, selectSpy };
+    };
+
+    it.each([
+      { field: 'note', drafts: ['生', '生产', '生产主'], patch: { note: '生产主' } },
+      { field: 'priority', drafts: ['-', '-1', '-12'], patch: { priority: -12 } },
+    ])(
+      'only focuses and selects the inline $field input when editing starts',
+      async ({ field, drafts, patch }) => {
+        const targetFile = {
+          ...makeCodexFile('keystroke.json', 'auth-keystroke', 'keystroke@example.com'),
+          note: '生产备用账号',
+        };
+        mocks.files = [targetFile];
+
+        const selectSpy = vi.fn();
+        const focusSpy = vi.fn();
+
+        let renderer: ReactTestRenderer | null = null;
+        await act(async () => {
+          renderer = create(<AccountsPage />, {
+            createNodeMock: (element) => {
+              if (element.type !== 'input') return null;
+              const props = element.props as Record<string, unknown> | null;
+              const isInlineEditor =
+                typeof props?.['data-account-note-input'] === 'string' ||
+                typeof props?.['data-account-priority-input'] === 'string';
+              if (!isInlineEditor) return null;
+              return { focus: focusSpy, select: selectSpy, setSelectionRange: vi.fn() };
+            },
+          });
+          await Promise.resolve();
+        });
+        mountedAccountsRenderers.add(renderer!);
+        await flushPromises();
+
+        const gridButton = renderer!.root.find(
+          (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.view_mode_grid'
+        );
+        await act(async () => {
+          gridButton.props.onClick();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        const targetKey = getAuthFileSelectionKey(targetFile);
+        const triggerProps = { [`data-account-${field}-trigger`]: targetKey };
+        const inputProps = { [`data-account-${field}-input`]: targetKey };
+        await act(async () => {
+          renderer!.root.findByProps(triggerProps).props.onClick({ stopPropagation: vi.fn() });
+        });
+
+        // Opening the editor focuses and selects the existing value exactly once.
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        for (const value of drafts) {
+          await act(async () => {
+            renderer!.root.findByProps(inputProps).props.onChange({ target: { value } });
+          });
+          expect(renderer!.root.findByProps(inputProps).props.value).toBe(value);
+        }
+
+        // Typing must not re-run the focus/select effect: a second select() would select
+        // the whole field again and the next keystroke would replace it entirely.
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+
+        mocks.batchPatchFields.mockClear();
+        await act(async () => {
+          await renderer!.root.findByProps(inputProps).props.onBlur({
+            currentTarget: { value: drafts[drafts.length - 1] },
+          });
+        });
+        expect(mocks.batchPatchFields).toHaveBeenCalledWith(
+          [getAuthFilePatchTarget(targetFile)],
+          patch
+        );
+        expect(renderer!.root.findAllByProps(inputProps)).toHaveLength(0);
+
+        // Reopening the same row must still focus/select, even though its rowKey is unchanged.
+        await act(async () => {
+          renderer!.root.findByProps(triggerProps).props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(2);
+        expect(selectSpy).toHaveBeenCalledTimes(2);
+
+        mocks.batchPatchFields.mockClear();
+        await act(async () => {
+          renderer!.root.findByProps(inputProps).props.onKeyDown({
+            key: 'Escape',
+            stopPropagation: vi.fn(),
+            preventDefault: vi.fn(),
+          });
+        });
+        expect(renderer!.root.findAllByProps(inputProps)).toHaveLength(0);
+        expect(mocks.batchPatchFields).not.toHaveBeenCalled();
+      }
+    );
+
+    it('supports clearing, retyping, and Enter saving for inline note in grid mode without reselecting', async () => {
+      const targetFile = {
+        ...makeCodexFile('note-clear-enter.json', 'auth-note-1', 'note1@example.com'),
+        note: '初始中文备注',
+      };
+      mocks.files = [targetFile];
+      const targetKey = getAuthFileSelectionKey(targetFile);
+      const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies('grid');
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-trigger': targetKey })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+      expect(renderer.root.findByProps({ 'data-account-note-input': targetKey }).props.value).toBe(
+        '初始中文备注'
+      );
+
+      // Clear to empty string and retype multiple Chinese characters.
+      for (const draft of ['', '新', '新备', '新备注']) {
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-note-input': targetKey })
+            .props.onChange({ target: { value: draft } });
+        });
+        expect(renderer.root.findByProps({ 'data-account-note-input': targetKey }).props.value).toBe(
+          draft
+        );
+      }
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+
+      // Enter triggers currentTarget.blur() which saves the trimmed note.
+      mocks.batchPatchFields.mockClear();
+      await act(async () => {
+        const input = renderer.root.findByProps({ 'data-account-note-input': targetKey });
+        await input.props.onKeyDown({
+          key: 'Enter',
+          stopPropagation: vi.fn(),
+          preventDefault: vi.fn(),
+          currentTarget: {
+            value: '新备注',
+            blur: () => input.props.onBlur({ currentTarget: { value: '新备注' } }),
+          },
+        });
+      });
+      expect(mocks.batchPatchFields).toHaveBeenCalledWith(
+        [getAuthFilePatchTarget(targetFile)],
+        { note: '新备注' }
+      );
+      expect(renderer.root.findAllByProps({ 'data-account-note-input': targetKey })).toHaveLength(0);
+
+      // Reopen, clear completely to empty string, and save on blur.
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-trigger': targetKey })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-input': targetKey })
+          .props.onChange({ target: { value: '' } });
+      });
+      mocks.batchPatchFields.mockClear();
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-account-note-input': targetKey })
+          .props.onBlur({ currentTarget: { value: '' } });
+      });
+      expect(mocks.batchPatchFields).toHaveBeenCalledWith(
+        [getAuthFilePatchTarget(targetFile)],
+        { note: '' }
+      );
+    });
+
+    it.each(['grid', 'table'] as const)(
+      'supports positive, negative, clear-and-retype, Enter save, and Escape restore for inline priority in %s mode',
+      async (viewMode) => {
+        const targetFile = {
+          ...makeCodexFile(`prio-${viewMode}.json`, `auth-prio-${viewMode}`, 'prio@example.com'),
+          priority: 5,
+        };
+        mocks.files = [targetFile];
+        const targetKey = getAuthFileSelectionKey(targetFile);
+        const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies(viewMode);
+
+        if (viewMode === 'table') {
+          expect(
+            renderer.root.findAllByProps({ 'data-account-note-trigger': targetKey })
+          ).toHaveLength(0);
+        }
+
+        // 1) Open -> clear -> type positive multi-digit priority -> Enter save
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-priority-trigger': targetKey })
+            .props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        for (const draft of ['', '1', '12']) {
+          await act(async () => {
+            renderer.root
+              .findByProps({ 'data-account-priority-input': targetKey })
+              .props.onChange({ target: { value: draft } });
+          });
+          expect(
+            renderer.root.findByProps({ 'data-account-priority-input': targetKey }).props.value
+          ).toBe(draft);
+        }
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        mocks.batchPatchFields.mockClear();
+        await act(async () => {
+          const input = renderer.root.findByProps({ 'data-account-priority-input': targetKey });
+          await input.props.onKeyDown({
+            key: 'Enter',
+            stopPropagation: vi.fn(),
+            preventDefault: vi.fn(),
+            currentTarget: {
+              value: '12',
+              blur: () => input.props.onBlur({ currentTarget: { value: '12' } }),
+            },
+          });
+        });
+        expect(mocks.batchPatchFields).toHaveBeenCalledWith(
+          [getAuthFilePatchTarget(targetFile)],
+          { priority: 12 }
+        );
+        expect(
+          renderer.root.findAllByProps({ 'data-account-priority-input': targetKey })
+        ).toHaveLength(0);
+
+        // 2) Reopen -> type negative multi-char -> Escape + subsequent blur does not save
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-priority-trigger': targetKey })
+            .props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(2);
+        expect(selectSpy).toHaveBeenCalledTimes(2);
+
+        for (const draft of ['-', '-1', '-12']) {
+          await act(async () => {
+            renderer.root
+              .findByProps({ 'data-account-priority-input': targetKey })
+              .props.onChange({ target: { value: draft } });
+          });
+          expect(
+            renderer.root.findByProps({ 'data-account-priority-input': targetKey }).props.value
+          ).toBe(draft);
+        }
+        expect(focusSpy).toHaveBeenCalledTimes(2);
+        expect(selectSpy).toHaveBeenCalledTimes(2);
+
+        mocks.batchPatchFields.mockClear();
+        await act(async () => {
+          const input = renderer.root.findByProps({ 'data-account-priority-input': targetKey });
+          input.props.onKeyDown({
+            key: 'Escape',
+            stopPropagation: vi.fn(),
+            preventDefault: vi.fn(),
+          });
+          await input.props.onBlur({ currentTarget: { value: '-12' } });
+        });
+        expect(mocks.batchPatchFields).not.toHaveBeenCalled();
+        expect(
+          renderer.root.findAllByProps({ 'data-account-priority-input': targetKey })
+        ).toHaveLength(0);
+
+        // 3) Reopen after Escape -> restores original priority '5' and focuses/selects once
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-priority-trigger': targetKey })
+            .props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(3);
+        expect(selectSpy).toHaveBeenCalledTimes(3);
+        expect(
+          renderer.root.findByProps({ 'data-account-priority-input': targetKey }).props.value
+        ).toBe('5');
+      }
+    );
+
+    it('focuses/selects once per credential when switching directly between credential A and credential B', async () => {
+      const fileA = {
+        ...makeCodexFile('switch-a.json', 'auth-a', 'a@example.com'),
+        note: '备注A',
+        priority: 1,
+      };
+      const fileB = {
+        ...makeCodexFile('switch-b.json', 'auth-b', 'b@example.com'),
+        note: '备注B',
+        priority: 2,
+      };
+      mocks.files = [fileA, fileB];
+      const keyA = getAuthFileSelectionKey(fileA);
+      const keyB = getAuthFileSelectionKey(fileB);
+
+      const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies('grid');
+
+      // Switch note directly from A to B without intermediate blur
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-trigger': keyA })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenNthCalledWith(1, keyA);
+      expect(selectSpy).toHaveBeenNthCalledWith(1, keyA);
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-input': keyA })
+          .props.onChange({ target: { value: 'A草稿' } });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-note-trigger': keyB })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(renderer.root.findAllByProps({ 'data-account-note-input': keyA })).toHaveLength(0);
+      expect(renderer.root.findByProps({ 'data-account-note-input': keyB }).props.value).toBe(
+        '备注B'
+      );
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(focusSpy).toHaveBeenNthCalledWith(2, keyB);
+      expect(selectSpy).toHaveBeenNthCalledWith(2, keyB);
+
+      for (const draft of ['B', 'B新']) {
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-note-input': keyB })
+            .props.onChange({ target: { value: draft } });
+        });
+      }
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+
+      mocks.batchPatchFields.mockClear();
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-account-note-input': keyB })
+          .props.onBlur({ currentTarget: { value: 'B新' } });
+      });
+      expect(mocks.batchPatchFields).toHaveBeenCalledTimes(1);
+      expect(mocks.batchPatchFields).toHaveBeenCalledWith([getAuthFilePatchTarget(fileB)], {
+        note: 'B新',
+      });
+
+      // Switch priority directly from A to B
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-trigger': keyA })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(3);
+      expect(selectSpy).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-input': keyA })
+          .props.onChange({ target: { value: '99' } });
+      });
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-trigger': keyB })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(4);
+      expect(selectSpy).toHaveBeenCalledTimes(4);
+      expect(renderer.root.findByProps({ 'data-account-priority-input': keyB }).props.value).toBe(
+        '2'
+      );
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-input': keyB })
+          .props.onChange({ target: { value: '25' } });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(4);
+      expect(selectSpy).toHaveBeenCalledTimes(4);
+    });
+
+    it.each([
+      { field: 'note', draft: '失败备注', failMode: 'reject' as const },
+      { field: 'note', draft: '失败备注2', failMode: 'partial' as const },
+      { field: 'priority', draft: '77', failMode: 'reject' as const },
+      { field: 'priority', draft: '-77', failMode: 'partial' as const },
+    ])(
+      'closes editor without extra focus/select and reverts display when $field save fails ($failMode)',
+      async ({ field, draft, failMode }) => {
+        const targetFile = {
+          ...makeCodexFile('fail-save.json', 'auth-fail', 'fail@example.com'),
+          note: '原备注',
+          priority: 3,
+        };
+        mocks.files = [targetFile];
+        const targetKey = getAuthFileSelectionKey(targetFile);
+        const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies('grid');
+
+        const triggerProps = { [`data-account-${field}-trigger`]: targetKey };
+        const inputProps = { [`data-account-${field}-input`]: targetKey };
+
+        await act(async () => {
+          renderer.root.findByProps(triggerProps).props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          renderer.root.findByProps(inputProps).props.onChange({ target: { value: draft } });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        const deferred = createDeferred<{ success: number; failed: number; failedNames: never[] }>();
+        mocks.batchPatchFields.mockReturnValueOnce(deferred.promise);
+        mocks.showNotification.mockClear();
+
+        let blurPromise!: Promise<void>;
+        await act(async () => {
+          blurPromise = renderer.root.findByProps(inputProps).props.onBlur({
+            currentTarget: { value: draft },
+          });
+        });
+
+        // While saving, input remains mounted & disabled without re-running focus/select
+        expect(renderer.root.findByProps(inputProps).props.disabled).toBe(true);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          if (failMode === 'reject') {
+            deferred.reject(new Error('save failed'));
+          } else {
+            deferred.resolve({ success: 0, failed: 1, failedNames: [] });
+          }
+          await blurPromise;
+        });
+
+        // Editor closes and reverts to original value; notification shown; no extra focus/select
+        expect(renderer.root.findAllByProps(inputProps)).toHaveLength(0);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(selectSpy).toHaveBeenCalledTimes(1);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          failMode === 'reject'
+            ? 'save failed'
+            : field === 'note'
+              ? 'accounts.note_update_failed'
+              : 'accounts.priority_update_failed',
+          'error'
+        );
+
+        // Reopening shows original value and focuses/selects cleanly
+        await act(async () => {
+          renderer.root.findByProps(triggerProps).props.onClick({ stopPropagation: vi.fn() });
+        });
+        expect(focusSpy).toHaveBeenCalledTimes(2);
+        expect(selectSpy).toHaveBeenCalledTimes(2);
+        expect(renderer.root.findByProps(inputProps).props.value).toBe(
+          field === 'note' ? '原备注' : '3'
+        );
+      }
+    );
+
+    it('focuses/selects once per credential across sequential blur-save and credential switch in table mode', async () => {
+      const fileA = {
+        ...makeCodexFile('seq-a.json', 'auth-seq-a', 'seq-a@example.com'),
+        priority: 1,
+      };
+      const fileB = {
+        ...makeCodexFile('seq-b.json', 'auth-seq-b', 'seq-b@example.com'),
+        priority: 2,
+      };
+      mocks.files = [fileA, fileB];
+      const keyA = getAuthFileSelectionKey(fileA);
+      const keyB = getAuthFileSelectionKey(fileB);
+
+      const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies('table');
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-trigger': keyA })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+
+      for (const draft of ['1', '18']) {
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-priority-input': keyA })
+            .props.onChange({ target: { value: draft } });
+        });
+      }
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+
+      mocks.batchPatchFields.mockClear();
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-account-priority-input': keyA })
+          .props.onBlur({ currentTarget: { value: '18' } });
+      });
+      expect(mocks.batchPatchFields).toHaveBeenCalledWith([getAuthFilePatchTarget(fileA)], {
+        priority: 18,
+      });
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-trigger': keyB })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(focusSpy).toHaveBeenNthCalledWith(2, keyB);
+      expect(selectSpy).toHaveBeenNthCalledWith(2, keyB);
+
+      for (const draft of ['', '-', '-5']) {
+        await act(async () => {
+          renderer.root
+            .findByProps({ 'data-account-priority-input': keyB })
+            .props.onChange({ target: { value: draft } });
+        });
+      }
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+
+      mocks.batchPatchFields.mockClear();
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-account-priority-input': keyB })
+          .props.onBlur({ currentTarget: { value: '-5' } });
+      });
+      expect(mocks.batchPatchFields).toHaveBeenCalledWith([getAuthFilePatchTarget(fileB)], {
+        priority: -5,
+      });
+    });
+
+    it('rejects cleared empty priority on blur without extra focus/select and restores cleanly', async () => {
+      const targetFile = {
+        ...makeCodexFile('empty-prio.json', 'auth-empty-prio', 'emptyprio@example.com'),
+        priority: 7,
+      };
+      mocks.files = [targetFile];
+      const targetKey = getAuthFileSelectionKey(targetFile);
+      const { renderer, focusSpy, selectSpy } = await mountWithInlineSpies('grid');
+
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-trigger': targetKey })
+          .props.onClick({ stopPropagation: vi.fn() });
+      });
+      await act(async () => {
+        renderer.root
+          .findByProps({ 'data-account-priority-input': targetKey })
+          .props.onChange({ target: { value: '' } });
+      });
+
+      mocks.batchPatchFields.mockClear();
+      mocks.showNotification.mockClear();
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-account-priority-input': targetKey })
+          .props.onBlur({ currentTarget: { value: '' } });
+      });
+      expect(mocks.batchPatchFields).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith('accounts.priority_invalid', 'error');
+      expect(renderer.root.findAllByProps({ 'data-account-priority-input': targetKey })).toHaveLength(
+        0
+      );
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('generic plugin credential quota', () => {
+    it('renders non-percentage metric cards without empty bars and exposes refresh for plugin credentials', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-pro.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-1',
+        email: 'acme@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      const plainGeminiFile: AuthFileItem = {
+        name: 'gemini-plain.json',
+        type: 'gemini',
+        provider: 'gemini',
+        auth_index: 'auth-gemini-1',
+        email: 'plain@example.com',
+      };
+      mocks.files = [pluginFile, plainGeminiFile];
+      mocks.language = 'en-US';
+      mocks.quotaState.genericQuota = {
+        [getQuotaCredentialStoreKey(pluginFile)]: {
+          ...buildQuotaCredentialIdentity(pluginFile),
+          status: 'success',
+          pluginId: 'acme-quota',
+          provider: 'acme-ai',
+          fetchedAtMs: Date.parse('2026-12-08T10:00:00Z'),
+          subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+          summary: [
+            {
+              key: 'balance',
+              label: 'Balance',
+              value: 12.5,
+              unit: 'USD',
+              format: 'currency',
+              currency: 'USD',
+            },
+          ],
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [
+                {
+                  window: '5h',
+                  remainingFraction: 0.75,
+                  resetTime: '2026-12-08T15:00:00Z',
+                  description: '5-hour rolling',
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      const renderer = await renderAccountsPage();
+      const pluginKey = getAuthFileSelectionKey(pluginFile);
+      const plainKey = getAuthFileSelectionKey(plainGeminiFile);
+      const pluginCard = findAccountCardByKey(renderer, pluginKey);
+      const plainCard = findAccountCardByKey(renderer, plainKey);
+
+      const metricCard = pluginCard.findByProps({ 'data-account-quota-metric': 'true' });
+      const metricText = readText(metricCard);
+      expect(metricText).toContain('Balance');
+      expect(metricText).toContain('$12.50');
+      expect(metricText).not.toContain('-');
+      expect(
+        metricCard.findAll(
+          (node) => typeof node.props.className === 'string' && node.props.className.includes('quotaTrack')
+        )
+      ).toHaveLength(0);
+
+      const bucketCard = pluginCard.findByProps({
+        'data-account-quota-window': 'generic:bucket:Chat:5h',
+      });
+      expect(readText(bucketCard)).toContain('75%');
+      expect(readText(pluginCard)).toContain('Pro');
+
+      const pluginRefreshButtons = pluginCard.findAll(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+      expect(pluginRefreshButtons).toHaveLength(1);
+
+      const plainRefreshButtons = plainCard.findAll(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+      expect(plainRefreshButtons).toHaveLength(0);
+    });
+
+    it('calls pluginsApi.fetchQuota on refresh and surfaces plugin failure without fallback', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-fail.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-2',
+        email: 'fail@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota.mockRejectedValueOnce(
+        Object.assign(new Error('Upstream plugin gateway failed'), { status: 502 })
+      );
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledWith(
+        'acme-quota',
+        'auth-acme-2',
+        expect.objectContaining({ apiBase: expect.any(String) })
+      );
+      expect(mocks.apiRequest).not.toHaveBeenCalled();
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'error',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        error: 'Upstream plugin gateway failed',
+        errorStatus: 502,
+      });
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('Upstream plugin gateway failed'),
+        'error'
+      );
+    });
+
+    it('fails cleanly when a plugin credential is missing auth_index without calling CPA', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-no-auth-index.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        email: 'missing@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).not.toHaveBeenCalled();
+      expect(mocks.apiRequest).not.toHaveBeenCalled();
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'error',
+        error: 'accounts.quota_missing_auth_index',
+      });
+    });
+
+    it('refreshes generic plugin quota cleanly and persists snapshot with generic-plugin scope', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-live.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-live',
+        email: 'live@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.panelFeatureAvailability.requestMonitoringAvailable = true;
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota.mockResolvedValueOnce({
+        subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
+        summary: [
+          { key: 'balance', label: 'Balance', value: 42.5, format: 'currency', currency: 'USD' },
+        ],
+        groups: [
+          {
+            displayName: 'Chat',
+            buckets: [{ window: '5h', remainingFraction: 0.6, resetTime: '2026-12-08T15:00:00Z' }],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledWith(
+        'acme-quota',
+        'auth-acme-live',
+        expect.objectContaining({ apiBase: expect.any(String) })
+      );
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
+        quotaInventoryObserved: true,
+      });
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalledWith(
+        'http://manager.local:18317',
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            provider: 'acme-ai',
+            observation: expect.objectContaining({
+              source: 'api_query',
+              inventory_scope_key: 'generic-plugin:acme-quota',
+              inventory_mode: 'complete',
+            }),
+          }),
+        ])
+      );
+    });
+  });
+
+  describe('scoped lookup trustworthiness and bounded fallback in real AccountsPage flow', () => {
+    it('preserves rendered account card and warns when status toggle read-back lookup returns null and full fallback is invalid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-null.json', 'auth-null', 'null-guard@example.com'),
+        id: 'resilient-null.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce(null as unknown as { files: AuthFileItem[] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'notification.refresh_failed: Invalid auth-files list response',
+        'warning'
+      );
+    });
+
+    it('reconciles rendered account card cleanly when status toggle lookup returns null and bounded full fallback is valid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-recover.json', 'auth-recover', 'recover@example.com'),
+        id: 'resilient-recover.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const disabledFile = { ...file, disabled: true };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce({ files: [disabledFile] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('notification.refresh_failed'),
+        'warning'
+      );
+    });
+
+    it('preserves both sibling cards on a shared physical source when post-toggle scoped lookup returns only one member', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const member1 = {
+        ...makeCodexFile('shared-pair.json', 'auth-1', 'first-pair@example.com'),
+        id: 'runtime-pair-1',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const member2 = {
+        ...makeCodexFile('shared-pair.json', 'auth-2', 'second-pair@example.com'),
+        id: 'runtime-pair-2',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const updatedMember1 = { ...member1, disabled: true };
+      const key1 = getAuthFileSelectionKey(member1);
+      const key2 = getAuthFileSelectionKey(member2);
+
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [member1, member2] })
+        .mockResolvedValueOnce({ files: [updatedMember1, member2] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([member1, member2])
+        .mockResolvedValueOnce([member1])
+        .mockResolvedValueOnce([updatedMember1]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const card1 = findAccountCardByKey(renderer, key1);
+      expect(findAccountCardByKey(renderer, key2)).toBeTruthy();
+
+      await act(async () => {
+        card1.findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(
+        findAccountCardByKey(renderer, key1).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(false);
+      expect(
+        findAccountCardByKey(renderer, key2).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(true);
+    });
+  });
+
+  describe('Wave 2 plugin branding, detail plugin tabs, async URL lifecycle, reauth & snapshot header merge', () => {
+    it('calls ensureLoaded when supportsPlugin is true, renders plugin branding on tabs/cards/drawer, and keeps built-in precedence', async () => {
+      vi.stubGlobal('window', {
+        location: { origin: 'http://cpa-a.local:8317', hash: '', pathname: '/accounts', search: '' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+      const ensureLoaded = vi.fn(async () => undefined);
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'wb',
+            oauthProviderEntries: [
+              {
+                identifier: 'wb',
+                name: 'Workbuddy Pro',
+                logo: '/v0/resource/plugins/wb-plugin/logo.svg',
+              },
+            ],
+            logo: '/v0/resource/plugins/wb-plugin/logo.svg',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+          {
+            id: 'codex-spoof',
+            path: 'plugins/codex-spoof',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'codex',
+            oauthProviderEntries: [
+              {
+                identifier: 'codex',
+                name: 'Spoofed Codex',
+                logo: '/v0/resource/plugins/codex-spoof/spoof.svg',
+              },
+            ],
+            logo: '/v0/resource/plugins/codex-spoof/spoof.svg',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {
+          'wb-plugin': {
+            schemaVersion: 1,
+            drawerTabs: [
+              {
+                id: 'quota-tab',
+                target: 'account-detail',
+                providers: ['wb'],
+                label: { en: 'Plugin Quota' },
+                entry: '/v0/resource/plugins/wb-plugin/tabs/quota.html',
+                order: 10,
+              },
+            ],
+          },
+        },
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded,
+      };
+
+      const wbFile = {
+        name: 'wb-1.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-1',
+        account: 'wb-user@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const codexFile = makeCodexFile('codex.json', 'auth-codex-1', 'codex@example.com');
+      mocks.files = [wbFile, codexFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile, codexFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(ensureLoaded).toHaveBeenCalledTimes(1);
+      const serialized = JSON.stringify(renderer.toJSON());
+      expect(serialized).toContain('Workbuddy Pro');
+      expect(serialized).toContain('/v0/resource/plugins/wb-plugin/logo.svg');
+      expect(serialized).not.toContain('Spoofed Codex');
+      expect(serialized).not.toContain('/v0/resource/plugins/codex-spoof/spoof.svg');
+
+      await act(async () => {
+        findDetailButtonByName(renderer, 'wb-1.json').props.onClick();
+      });
+      await flushPromises();
+
+      const pluginTabBtn = renderer.root.findByProps({
+        'data-testid': 'accounts-detail-plugin-tab-wb-plugin-quota-tab',
+      });
+      expect(readText(pluginTabBtn.props.children)).toContain('Plugin Quota');
+
+      // Lazily mounts AccountPluginTab iframe only once clicked
+      expect(renderer.root.findAllByType('iframe')).toHaveLength(0);
+      await act(async () => {
+        pluginTabBtn.props.onClick();
+      });
+      await flushPromises();
+      const iframes = renderer.root.findAllByType('iframe');
+      expect(iframes).toHaveLength(1);
+      expect(iframes[0].props.src).toContain('/v0/resource/plugins/wb-plugin/tabs/quota.html');
+
+      // Switching to Codex account resets unowned plugin tab immediately to overview
+      await act(async () => {
+        findDetailButtonByName(renderer, 'codex.json').props.onClick();
+      });
+      await flushPromises();
+      expect(renderer.root.findAllByType('iframe')).toHaveLength(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.not.stringContaining('plugin%3A'),
+        }),
+        { replace: true }
+      );
+    });
+
+    it('holds plugin URL tab while plugin catalog is pending and degrades to overview once settled if unowned', async () => {
+      const wbFile = {
+        name: 'wb-1.json',
+        type: 'wb',
+        provider: 'wb',
+        authIndex: 'auth-wb-1',
+        account: 'wb-user@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Amissing-tab`;
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [],
+        manifestsByPluginId: {},
+        loaded: false,
+        manifestsSettled: false,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // While catalog is still loading, URL is NOT overwritten and loading indicator stays visible
+      expect(
+        renderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(1);
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Once catalog settles without the tab, gracefully degrades to overview via replace: true
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        loaded: true,
+        manifestsSettled: true,
+      };
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const lastSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(lastSearch).not.toContain('tab=plugin');
+    });
+
+    it('runs confirmConfigurationDiscard before reauth navigation and supports ambiguous plugin reauth', async () => {
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'multi-plugin',
+            path: 'plugins/multi',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'multi-a',
+            oauthProviders: ['multi-a', 'multi-b'],
+            credentialProvider: 'multi',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {},
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+
+      const multiFile = {
+        name: 'multi.json',
+        type: 'multi',
+        provider: 'multi',
+        auth_index: 'auth-multi-1',
+        email: 'multi@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      mocks.files = [multiFile];
+      mocks.authFilesList.mockResolvedValue({ files: [multiFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findDetailButtonByName(renderer, 'multi.json').props.onClick();
+      });
+      await flushPromises();
+
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          getAuthFileSelectionKey(multiFile),
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const firstConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onCancel?: () => void;
+      };
+      await act(async () => {
+        firstConfirm.onCancel?.();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.navigate).not.toHaveBeenCalledWith('/oauth');
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          getAuthFileSelectionKey(multiFile),
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(2);
+      const secondConfirm = mocks.showConfirmation.mock.calls[1]?.[0] as {
+        onConfirm?: () => void;
+      };
+      await act(async () => {
+        secondConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.configurationReset).toHaveBeenCalledTimes(1);
+      expect(mocks.allowNextNavigation).toHaveBeenCalledTimes(1);
+      expect(mocks.navigate).toHaveBeenCalledWith('/oauth');
+    });
+
+    it('uses snapshot-merged effectiveQuotaWindowDefinitionsByRowKey for card quotaWindowTitle and excludes pending_absent when active windows exist', async () => {
+      const genericFile: AuthFileItem = {
+        name: 'wb-snap.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-snap',
+        email: 'wb-snap@example.com',
+        supports_quota: true,
+        quota_provider: 'wb',
+        quota_plugin_id: 'wb-plugin',
+      };
+      const rowKey = getAuthFileSelectionKey(genericFile);
+      mocks.supportsPlugin = true;
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(rowKey)}&tab=quota`,
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: false,
+            quotaProvider: 'wb',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {},
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      mocks.files = [genericFile];
+      mocks.authFilesList.mockResolvedValue({ files: [genericFile] });
+      mocks.quotaState.genericQuota = {
+        [getQuotaCredentialStoreKey(genericFile)]: {
+          ...buildQuotaCredentialIdentity(genericFile),
+          status: 'success',
+          provider: 'wb',
+          pluginId: 'wb-plugin',
+          fetchedAtMs: 1_700_000_000_000,
+          summary: [],
+          groups: [
+            {
+              displayName: 'Main',
+              buckets: [
+                {
+                  window: 'daily',
+                  remainingFraction: 0.88,
+                  resetTime: '2026-12-18T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      };
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: 1_800_000_000_000,
+        items: [
+          {
+            row_key: rowKey,
+            account_key: rowKey,
+            provider: 'wb',
+            windows: [
+              {
+                provider_window_id: 'generic:bucket:Main:daily',
+                window_kind: 'daily',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'Main',
+                model_ids: [],
+                source: 'api_query',
+                observed_at_ms: 1_800_000_000_000,
+                boundary_accuracy: 'exact',
+                duration_seconds: 86400,
+                cycle_start_ms: 1_799_900_000_000,
+                cycle_end_ms: 1_800_086_400_000,
+                remaining_percent: 62,
+                used_percent: 38,
+                stale: false,
+                availability: 'active',
+              },
+              {
+                provider_window_id: 'generic:bucket:Legacy:weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'Legacy',
+                model_ids: [],
+                source: 'api_query',
+                observed_at_ms: 1_800_000_000_000,
+                boundary_accuracy: 'exact',
+                duration_seconds: 604800,
+                cycle_start_ms: 1_799_000_000_000,
+                cycle_end_ms: 1_800_604_800_000,
+                remaining_percent: 0,
+                used_percent: 100,
+                stale: false,
+                availability: 'pending_absent',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      const quotaRegion = findAccountDetailRegion(renderer, rowKey, 'quota');
+      expect(quotaRegion.props.title).toContain('62%');
+      expect(quotaRegion.props.title).not.toContain('Legacy');
+
+      const quotaTab = renderer.root.findByProps({ 'data-detail-tab': 'quota' });
+      const activeGroups = quotaTab.findAll(
+        (node) => typeof node.props['data-quota-window-group'] === 'string'
+      );
+      expect(activeGroups.map((node) => readText(node)).join(' ')).toContain('62%');
+      expect(activeGroups.map((node) => readText(node)).join(' ')).not.toContain('Legacy');
+      const unavailableDisclosure = quotaTab.findByProps({
+        'data-quota-unavailable-disclosure': 'true',
+      });
+      expect(unavailableDisclosure).toBeTruthy();
+    });
+
+    it('exits spinner and degrades plugin URL tab to overview on initial catalog error and on revocation', async () => {
+      const wbFile = {
+        name: 'wb-err.json',
+        type: 'wb',
+        provider: 'wb',
+        authIndex: 'auth-wb-err',
+        account: 'wb-err@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      mocks.supportsPlugin = true;
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [],
+        manifestsByPluginId: {},
+        status: 'error',
+        loading: false,
+        loaded: false,
+        error: 'HTTP 500',
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(
+        renderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const afterErrorSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(afterErrorSearch).not.toContain('tab=plugin');
+
+      // Now verify status: 'revoked' also exits spinner and degrades cleanly
+      mocks.navigate.mockClear();
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        status: 'revoked',
+        loading: false,
+        loaded: false,
+        error: 'HTTP 403',
+        manifestsSettled: true,
+      };
+      const revokedRenderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(
+        revokedRenderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const afterRevokedSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(afterRevokedSearch).not.toContain('tab=plugin');
+    });
+
+    it('aborts stale reauth navigation and plugin tab navigation when catalog owner disappears during confirmConfigurationDiscard, and retries auto-degrade once dirty clears', async () => {
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'wb-oauth',
+            oauthProviders: ['wb-oauth'],
+            credentialProvider: 'wb',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: { name: 'Workbuddy' },
+          },
+        ],
+        manifestsByPluginId: {
+          'wb-plugin': {
+            schemaVersion: 1,
+            accountDetailTabs: [
+              {
+                id: 'wb-tab',
+                label: 'WB Tab',
+                entry: 'tabs/wb.html',
+                match: { providers: ['wb'] },
+              },
+            ],
+          },
+        },
+        status: 'loaded',
+        loading: false,
+        loaded: true,
+        error: null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      const wbFile = {
+        name: 'wb-race.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-race',
+        email: 'wb-race@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=overview`;
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Scenario A: Owner disappears while confirmConfigurationDiscard() is pending for reauth
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const reauthConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      // Revoke plugin catalog before user confirms discard
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [],
+        manifestsByPluginId: {},
+        status: 'revoked',
+        loaded: false,
+        error: 'HTTP 403',
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        reauthConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Scenario B: Cancelled auto-degrade discard leaves retryable state once dirty clears
+      mocks.showConfirmation.mockClear();
+      mocks.navigate.mockClear();
+      mocks.configurationDirty = true;
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      const degradeRenderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const cancelDegrade = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onCancel?: () => void;
+      };
+      await act(async () => {
+        cancelDegrade.onCancel?.();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Clearing dirty lets auto-degrade retry cleanly and commit overview
+      mocks.configurationDirty = false;
+      await act(async () => {
+        degradeRenderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const degradedSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(degradedSearch).not.toContain('tab=plugin');
+    });
+
+    it('aborts normal card reauth and plugin-tab reauth without creating a session when plugin owner swaps or bumps generation during confirmConfigurationDiscard', async () => {
+      const storage = createMemoryStorage();
+      vi.stubGlobal('sessionStorage', storage);
+      vi.stubGlobal('window', {
+        location: {
+          origin: 'http://cpa-a.local:8317',
+          hash: '',
+          pathname: '/accounts',
+          search: '',
+        },
+        sessionStorage: storage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+
+      const makeWbPlugin = (overrides: Record<string, unknown> = {}) => ({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 1,
+        artifactSha256: 'a'.repeat(64),
+        path: 'plugins/wb',
+        configured: true,
+        registered: true,
+        enabled: true,
+        effectiveEnabled: true,
+        supportsOAuth: true,
+        oauthProvider: 'wb-oauth',
+        oauthProviders: ['wb-oauth'],
+        credentialProvider: 'wb',
+        logo: '',
+        configFields: [],
+        menus: [],
+        metadata: { name: 'Workbuddy' },
+        ...overrides,
+      });
+
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [makeWbPlugin()],
+        manifestsByPluginId: {
+          'wb-plugin-a': {
+            schemaVersion: 1,
+            drawerTabs: [
+              {
+                id: 'wb-tab',
+                target: 'account-detail',
+                label: 'WB Tab',
+                entry: '/v0/resource/plugins/wb-plugin-a/tabs/wb.html',
+                providers: ['wb'],
+                order: 10,
+              },
+            ],
+          },
+        },
+        status: 'loaded',
+        loading: false,
+        loaded: true,
+        error: null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      const wbFile = {
+        name: 'wb-swap-race.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-swap',
+        email: 'wb-swap@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=overview`;
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Case A: Normal account-card reauth with dirty config — plugin A replaced by plugin B claiming same oauthProvider
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const swapConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [
+          makeWbPlugin({
+            id: 'wb-plugin-b',
+            priority: 20,
+            artifactSha256: 'b'.repeat(64),
+          }),
+        ],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        swapConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Case B: Normal account-card reauth with dirty config — same plugin A bumps runtimeGeneration (1 -> 2)
+      mocks.showConfirmation.mockClear();
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 1 })],
+      };
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const genConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 2 })],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        genConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Case C: Plugin detail tab reauth (`handlePluginStartReauth`) with dirty config — same plugin A bumps runtimeGeneration
+      mocks.showConfirmation.mockClear();
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 2 })],
+      };
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin-a%3Awb-tab`;
+      const tabRenderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.configurationDirty = true;
+      await act(async () => {
+        tabRenderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      const pluginTabComponent = tabRenderer.root.findByType(AccountPluginTab);
+      await act(async () => {
+        pluginTabComponent.props.onStartReauth(pluginTabComponent.props.row);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const pluginTabConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 3 })],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        pluginTabConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
     });
   });
 });

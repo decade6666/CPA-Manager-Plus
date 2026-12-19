@@ -210,6 +210,30 @@ describe('canonical Full Web Public API transport', () => {
     });
   });
 
+  // One-click adopt answers the same typed External blockers as the key list
+  // (credential rejected, target moved, authority unavailable) plus the
+  // key-operation conflict code, so the page renders the blocker banner.
+  it('parses External blockers and key-operation conflicts on api-keys/adopt-external with real status codes', async () => {
+    browserOrigin();
+    for (const fixture of [
+      { code: 'external_management_key_rejected', status: 409 },
+      { code: 'external_target_moved', status: 409 },
+      { code: 'external_cpa_authority_unavailable', status: 503 },
+      { code: 'key_operation_conflict', status: 409 },
+      { code: 'key_operation_generation_mismatch', status: 409 },
+      // 499 carries the cancelled credential wait, not a bare HTTP error.
+      { code: 'external_credential_wait_cancelled', status: 499 },
+    ]) {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({ code: fixture.code }, { status: fixture.status })
+      );
+      const error = (await createPublicApiClient(() => context, transport)
+        .post('api-keys/adopt-external', {}, credential)
+        .catch((value) => value)) as Error & { code?: string };
+      expect(error).toMatchObject({ kind: 'http', status: fixture.status, code: fixture.code });
+    }
+  });
+
   // A single key is written through the same credential as the list, so its
   // writes answer the same typed codes. The operation journal keeps its own
   // answer: widening the resource must not swallow `key_operation_*` results.
@@ -932,4 +956,92 @@ describe('canonical Full Web Public API transport', () => {
       expect(transport).not.toHaveBeenCalled();
     }
   );
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in, and marks proxy redirects on network failure', async () => {
+    browserOrigin('https://manager.example:18317');
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    const client = createPublicApiClient(() => context, transport);
+    await client.get('operation', credential);
+    expect(transport).toHaveBeenNthCalledWith(
+      1,
+      'https://manager.example:18317/phase4-test/api/v2/operation',
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer full-web-admin-secret' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await client.get('operation', credential);
+    expect(transport).toHaveBeenNthCalledWith(
+      2,
+      'https://manager.example:18317/phase4-test/api/v2/operation',
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer full-web-admin-secret' }),
+      })
+    );
+
+    transport.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: true,
+    });
+
+    transport.mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: true,
+    });
+
+    // Generic browser TypeError('Failed to fetch') / ('Load failed') under redirect: 'error'
+    // must stay proxyRedirect: false rather than guessing.
+    transport.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: false,
+    });
+  });
+
+  it('retains typed custom client key error codes on 400 and 409 without leaking extra fields', async () => {
+    browserOrigin();
+    for (const [resource, status, code] of [
+      ['api-keys', 400, 'client_key_invalid'],
+      ['api-keys', 400, 'client_key_name_invalid'],
+      ['api-keys', 400, 'client_key_matches_admin_key'],
+      ['api-keys', 409, 'client_key_duplicate'],
+      ['api-keys/11111111111111111111111111111111/regenerate', 409, 'client_key_same_as_current'],
+      ['api-keys/11111111111111111111111111111111/regenerate', 409, 'client_key_retired'],
+    ] as const) {
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          Response.json(
+            { code, secret: 'never-leak', extra: { token: 'never-leak' } },
+            { status }
+          )
+        );
+      const error = await createPublicApiClient(() => context, transport)
+        .post(resource, {}, credential)
+        .catch((value: unknown) => value);
+      expect(error).toMatchObject({
+        kind: 'http',
+        status,
+        code,
+        key: undefined,
+        operationResult: undefined,
+      });
+      expect(JSON.stringify(error)).not.toContain('never-leak');
+    }
+  });
 });

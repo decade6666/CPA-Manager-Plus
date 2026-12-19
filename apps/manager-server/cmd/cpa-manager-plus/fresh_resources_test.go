@@ -21,18 +21,22 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	freshstrategy "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"gopkg.in/yaml.v3"
@@ -277,6 +281,12 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v0/management/usage/import-sessions/abc/complete", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/usage/maintenance", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/usage/maintenance", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodPut, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodDelete, allowed: false},
+		{resource: "v0/management/usage/maintenance/unknown", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity/extra", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/usage/archives", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/usage/archives", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/usage/archives/preview", method: http.MethodPost, allowed: true},
@@ -370,15 +380,32 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v8/management/config/api-keys/unknown", method: http.MethodPut, allowed: false},
 		{resource: "v8/management/config/api-keys/claude/extra", method: http.MethodGet, allowed: false},
 		{resource: "v8/management/config/api-keys/claude/extra", method: http.MethodPut, allowed: false},
-		{resource: "v8/management/config", method: http.MethodGet, allowed: false},
-		{resource: "v8/management/config", method: http.MethodPut, allowed: false},
-		{resource: "v8/management/config/access/api-keys", method: http.MethodGet, allowed: false},
-		{resource: "v8/management/config/access/api-keys", method: http.MethodPut, allowed: false},
+		{resource: "v8/management/config", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/config", method: http.MethodPut, allowed: true},
+		{resource: "v8/management/config", method: http.MethodDelete, allowed: false},
+		{resource: "v8/management/config.yaml", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/config.yaml", method: http.MethodPut, allowed: true},
+		{resource: "v8/management/config.yaml", method: http.MethodPatch, allowed: false},
+		{resource: "v8/management/config/access/api-keys", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/config/access/api-keys", method: http.MethodPut, allowed: true},
+		{resource: "v8/management/config/access/api-keys", method: http.MethodPatch, allowed: true},
+		{resource: "v8/management/config/access/api-keys", method: http.MethodDelete, allowed: true},
+		{resource: "v8/management/config/management", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/config/remote-management", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/config/server", method: http.MethodGet, allowed: false},
 		{resource: "v8/management/credentials", method: http.MethodGet, allowed: true},
-		{resource: "v8/management/credentials", method: http.MethodPost, allowed: false},
+		{resource: "v8/management/credentials", method: http.MethodPost, allowed: true},
 		{resource: "v8/management/credentials", method: http.MethodPut, allowed: false},
 		{resource: "v8/management/credentials", method: http.MethodPatch, allowed: false},
-		{resource: "v8/management/credentials", method: http.MethodDelete, allowed: false},
+		{resource: "v8/management/credentials", method: http.MethodDelete, allowed: true},
+		{resource: "v8/management/credentials/status", method: http.MethodPatch, allowed: true},
+		{resource: "v8/management/credentials/fields", method: http.MethodPatch, allowed: true},
+		{resource: "v8/management/credentials/download", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/credentials/models", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/credentials/refresh", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/routing/cooldown/reset", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/routing/cooldown/reset", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/routing/cooldown/reset", method: http.MethodDelete, allowed: false},
 		{resource: "v8/management/credentials/verify", method: http.MethodPost, allowed: false},
 		{resource: "v8/management/oauth/siwc/bind", method: http.MethodPost, allowed: true},
 		{resource: "v8/management/oauth/siwc/bind", method: http.MethodGet, allowed: false},
@@ -401,14 +428,79 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v8/management/oauth/siwc/bind/extra", method: http.MethodPost, allowed: false},
 		{resource: "v8/management/oauth/status/extra", method: http.MethodGet, allowed: false},
 		{resource: "v8/management/oauth/unknown", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodDelete, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPut, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPatch, allowed: false},
+		{resource: "v8/management/plugins", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugins/workbuddy", method: http.MethodDelete, allowed: true},
+		{resource: "v8/management/plugins/workbuddy", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/store", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugins/store/workbuddy/install", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugins/store/workbuddy", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/config", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota/reset", method: http.MethodPost, allowed: false},
+		{resource: "v8/management/plugins/bad%2Fid/quota", method: http.MethodPost, allowed: false},
+		{resource: "v8/management/observability/usage/queue", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/reload", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/workbuddy/status", method: http.MethodGet, allowed: true},
+		{resource: "v0/management/workbuddy/status", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodTrace, allowed: false},
+		{resource: "v8/management/plugin-routes/workbuddy", method: http.MethodGet, allowed: false},
 	} {
 		t.Run(test.method+" "+test.resource, func(t *testing.T) {
 			if got := legacyBridgePathAllowed(test.resource, test.method); got != test.allowed {
 				t.Fatalf("legacyBridgePathAllowed(%q, %q)=%v, want %v", test.resource, test.method, got, test.allowed)
 			}
 		})
+	}
+}
+
+func TestV8PluginQuotaIDContractParity(t *testing.T) {
+	maxLenID := strings.Repeat("a", 128)
+	tooLongID := strings.Repeat("a", 129)
+
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{id: "workbuddy", want: true},
+		{id: "a.b", want: true},
+		{id: "A1.b_2-c", want: true},
+		{id: maxLenID, want: true},
+		{id: "a..b", want: false},
+		{id: "..", want: false},
+		{id: ".hidden", want: false},
+		{id: "_under", want: false},
+		{id: "-dash", want: false},
+		{id: tooLongID, want: false},
+		{id: "a/b", want: false},
+		{id: "a%2Fb", want: false},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			wantAllowed := tc.want && method != http.MethodDelete
+			resource := "v8/management/plugins/" + tc.id + "/quota"
+			canonicalPath := "/" + resource
+			req := httptest.NewRequest(method, "http://example.test"+canonicalPath+"?auth_index=idx-1", nil)
+
+			if got := proxysvc.IsCPAV8PluginQuotaPath(canonicalPath); got != tc.want {
+				t.Fatalf("id=%q IsCPAV8PluginQuotaPath=%v, want %v", tc.id, got, tc.want)
+			}
+			if got := proxysvc.IsCanonicalV8PluginQuotaRequest(req); got != tc.want {
+				t.Fatalf("id=%q method=%s IsCanonicalV8PluginQuotaRequest=%v, want %v", tc.id, method, got, tc.want)
+			}
+			if got := legacyBridgePathAllowed(resource, method); got != wantAllowed {
+				t.Fatalf("id=%q method=%s legacyBridgePathAllowed=%v, want %v", tc.id, method, got, wantAllowed)
+			}
+			if got := legacyBridgePresentsSavedKey(req); got != wantAllowed {
+				t.Fatalf("id=%q method=%s legacyBridgePresentsSavedKey=%v, want %v", tc.id, method, got, wantAllowed)
+			}
+		}
 	}
 }
 
@@ -528,6 +620,207 @@ func TestFreshBridgedUsageServiceConfigOversizedPatchRejected(t *testing.T) {
 	}
 	if got := app.legacyCollector.StartCount(); got != startBefore {
 		t.Fatalf("collector StartCount after retention patch = %d, want %d", got, startBefore)
+	}
+}
+
+type spyBridgeReadBody struct {
+	reads atomic.Int32
+}
+
+func (b *spyBridgeReadBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	return 0, errors.New("unexpected bridge body read")
+}
+
+func (b *spyBridgeReadBody) Close() error { return nil }
+
+type partialErrorBridgeBody struct {
+	chunk []byte
+	step  int
+	err   error
+}
+
+func (b *partialErrorBridgeBody) Read(p []byte) (int, error) {
+	if b.step == 0 {
+		b.step = 1
+		n := copy(p, b.chunk)
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *partialErrorBridgeBody) Close() error { return nil }
+
+func TestFreshBridgedUsageServiceConfigContentEncodingAndLengthGuards(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+
+	resources := []string{"cpamp/usage-service/config", "cpamp/config"}
+	for _, resource := range resources {
+		for _, tc := range []struct {
+			name           string
+			proto          string
+			protoMajor     int
+			contentLength  int64
+			connections    []string
+			encodings      []string
+			wantStatus     int
+			wantConnection string
+		}{
+			{
+				name:           "gzip_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "gzip_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "connection_header_nominates_content_encoding",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				connections:    []string{"Content-Encoding"},
+				encodings:      []string{"identity"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "connection_nominated_token",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"connection-nominated"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "oversized_content_length_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "close",
+			},
+			{
+				name:           "oversized_content_length_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+		} {
+			t.Run(resource+"/"+tc.name, func(t *testing.T) {
+				spy := &spyBridgeReadBody{}
+				req := httptest.NewRequest(http.MethodPatch, currentInstallManagementAPIV2Prefix+resource, spy)
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = tc.contentLength
+				req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+				req.Header.Set("Content-Type", "application/json")
+				for _, c := range tc.connections {
+					req.Header.Add("Connection", c)
+				}
+				for _, enc := range tc.encodings {
+					req.Header.Add("Content-Encoding", enc)
+				}
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := spy.reads.Load(); got != 0 {
+					t.Fatalf("body reads = %d, want 0", got)
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name           string
+			proto          string
+			protoMajor     int
+			body           func() io.Reader
+			wantConnection string
+		}{
+			{
+				name:       "chunked_oversized_http11",
+				proto:      "HTTP/1.1",
+				protoMajor: 1,
+				body: func() io.Reader {
+					return strings.NewReader(`{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`)
+				},
+				wantConnection: "close",
+			},
+			{
+				name:       "chunked_oversized_http2",
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return strings.NewReader(`{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`)
+				},
+				wantConnection: "",
+			},
+			{
+				name:       "chunked_preread_error_after_partial_json_http2",
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return &partialErrorBridgeBody{chunk: []byte(`{"enabled":true}`), err: errors.New("stream reset")}
+				},
+				wantConnection: "",
+			},
+		} {
+			t.Run(resource+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPatch, currentInstallManagementAPIV2Prefix+resource, tc.body())
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = -1
+				req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+	}
+
+	// legacyStatusRecorder implements Unwrap() for ResponseController/UnwrapRootResponseWriter.
+	base := httptest.NewRecorder()
+	wrapped := &legacyStatusRecorder{ResponseWriter: base}
+	if wrapped.Unwrap() != base {
+		t.Fatalf("legacyStatusRecorder.Unwrap() did not return underlying writer")
+	}
+	if err := http.NewResponseController(wrapped).Flush(); err != nil {
+		t.Fatalf("ResponseController.Flush through legacyStatusRecorder failed: %v", err)
 	}
 }
 
@@ -930,8 +1223,9 @@ func TestFreshManagedBridgedV8APIKeysReadAndConditionalWrite(t *testing.T) {
 		{http.MethodDelete, "cpamp/v8/management/config/api-keys/claude"},
 		{http.MethodGet, "cpamp/v8/management/config/api-keys/unknown"},
 		{http.MethodPut, "cpamp/v8/management/config/api-keys/unknown"},
-		{http.MethodGet, "cpamp/v8/management/config"},
-		{http.MethodGet, "cpamp/v8/management/config/access/api-keys"},
+		{http.MethodGet, "cpamp/v8/management/config/remote-management"},
+		{http.MethodGet, "cpamp/v8/management/config/server"},
+		{http.MethodGet, "cpamp/v8/management/observability/usage/queue"},
 	} {
 		res := callBridge(blocked.method, blocked.resource, `{}`, "")
 		if res.Code != http.StatusNotFound {
@@ -970,6 +1264,9 @@ func TestV8OAuthLegacyBridgeGateAndProviderWaitHelpers(t *testing.T) {
 	if got := app.externalCredentialHoldBudget("/v8/management/credentials"); got <= 0 {
 		t.Fatalf("externalCredentialHoldBudget(v8 credentials) = %v, want > 0", got)
 	}
+	if got := app.externalCredentialHoldBudget("/v8/management/plugins/workbuddy/quota"); got <= 0 {
+		t.Fatalf("externalCredentialHoldBudget(v8 plugin quota) = %v, want > 0", got)
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -979,7 +1276,7 @@ func TestV8OAuthLegacyBridgeGateAndProviderWaitHelpers(t *testing.T) {
 	}{
 		{name: "canonical credentials", method: http.MethodGet, target: "/v8/management/credentials", want: true},
 		{name: "canonical credentials with query", method: http.MethodGet, target: "/v8/management/credentials?name=codex.json", want: true},
-		{name: "credentials wrong method", method: http.MethodPost, target: "/v8/management/credentials", want: false},
+		{name: "credentials wrong method", method: http.MethodPatch, target: "/v8/management/credentials", want: false},
 		{name: "credentials trailing slash", method: http.MethodGet, target: "/v8/management/credentials/", want: false},
 		{name: "credentials encoded unreserved", method: http.MethodGet, target: "/v8/management/%63redentials", want: false},
 		{name: "canonical siwc bind", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind", want: true},
@@ -996,6 +1293,14 @@ func TestV8OAuthLegacyBridgeGateAndProviderWaitHelpers(t *testing.T) {
 		{name: "encoded slash", method: http.MethodPost, target: "/v8/management/oauth/siwc%2Fbind", want: false},
 		{name: "extra segment", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind/extra", want: false},
 		{name: "oauth root", method: http.MethodGet, target: "/v8/management/oauth", want: false},
+		{name: "canonical plugin quota get", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: true},
+		{name: "canonical plugin quota post", method: http.MethodPost, target: "/v8/management/plugins/github-copilot/quota", want: true},
+		{name: "plugin quota delete rejected", method: http.MethodDelete, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: false},
+		{name: "plugin quota options rejected", method: http.MethodOptions, target: "/v8/management/plugins/workbuddy/quota", want: false},
+		{name: "plugin quota trailing slash", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/", want: false},
+		{name: "plugin quota encoded id", method: http.MethodPost, target: "/v8/management/plugins/%77orkbuddy/quota", want: false},
+		{name: "plugin quota reset unexposed", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/reset", want: false},
+		{name: "plugin config unexposed", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/config", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.target, nil)
@@ -1035,10 +1340,26 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 	}))
 	defer cpaServer.Close()
 
+	runtimeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/runtime/status" || r.Header.Get("Authorization") != "Bearer oauth-runtime-token" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"protocolVersion":"v1","runtimeIdentity":"runtime-01","runtimeGeneration":7,"state":"ready","cpaObservedVersion":"8.0.13","activeGatewayArtifact":{"engine":"cpa","artifactId":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"8.0.13"},"capabilities":[]}`))
+	}))
+	defer runtimeServer.Close()
+	runtimeTokenFile := filepath.Join(t.TempDir(), "runtime.token")
+	if err := os.WriteFile(runtimeTokenFile, []byte("oauth-runtime-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	opened, app := newUsageCompletionApplication(t, hostCtx, config.Config{
-		CPAUpstreamURL: cpaServer.URL,
-		CollectorMode:  "http",
-		PollInterval:   50 * time.Millisecond,
+		RuntimeURL:       runtimeServer.URL,
+		RuntimeTokenFile: runtimeTokenFile,
+		CPAUpstreamURL:   cpaServer.URL,
+		CollectorMode:    "http",
+		PollInterval:     50 * time.Millisecond,
 	})
 	current, err := app.store.Load(hostCtx)
 	if err != nil {
@@ -1124,6 +1445,18 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 			wantPath:  "/v8/management/oauth/session",
 			wantQuery: "state=st_1",
 		},
+		{
+			method:    http.MethodGet,
+			resource:  "cpamp/v8/management/plugins/workbuddy/quota?auth_index=idx-1",
+			wantPath:  "/v8/management/plugins/workbuddy/quota",
+			wantQuery: "auth_index=idx-1",
+		},
+		{
+			method:   http.MethodPost,
+			resource: "cpamp/v8/management/plugins/github-copilot/quota",
+			body:     `{"auth_index":"idx-2"}`,
+			wantPath: "/v8/management/plugins/github-copilot/quota",
+		},
 	} {
 		res := serveRequest(tc.method, apiBase+tc.resource, tc.body, "Bearer "+strategyTestAdmin, nil)
 		if res.Code != http.StatusOK {
@@ -1148,6 +1481,7 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/callback"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/oauth/status?state=st_1"},
 		{http.MethodDelete, apiBase + "cpamp/v8/management/oauth/session?state=st_1"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota"},
 	} {
 		before := len(hits)
 		res := serveRequest(crossSite.method, crossSite.target, "", "Bearer "+strategyTestAdmin, map[string]string{
@@ -1173,6 +1507,8 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{name: "wrong auth on callback", method: http.MethodPost, target: apiBase + "cpamp/v8/management/oauth/callback", auth: "Bearer wrong-admin-key"},
 		{name: "raw CPA key on bind", method: http.MethodPost, target: apiBase + "cpamp/v8/management/oauth/siwc/bind", auth: "Bearer " + mgmtKey},
 		{name: "missing auth on session", method: http.MethodDelete, target: apiBase + "cpamp/v8/management/oauth/session?state=st_1", auth: ""},
+		{name: "missing auth on plugin quota", method: http.MethodPost, target: apiBase + "cpamp/v8/management/plugins/workbuddy/quota", auth: ""},
+		{name: "raw CPA key on plugin quota", method: http.MethodPost, target: apiBase + "cpamp/v8/management/plugins/workbuddy/quota", auth: "Bearer " + mgmtKey},
 	} {
 		t.Run(unauth.name, func(t *testing.T) {
 			before := len(hits)
@@ -1191,7 +1527,7 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		method string
 		target string
 	}{
-		{http.MethodPost, apiBase + "cpamp/v8/management/credentials"},
+		{http.MethodPatch, apiBase + "cpamp/v8/management/credentials"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/credentials/"},
 		{http.MethodPost, apiBase + "cpamp/v8/management/credentials/verify"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/%63redentials"},
@@ -1206,6 +1542,14 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/siwc/%62ind"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/oauth/%2E%2E/config"},
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/siwc%2fbind"},
+		{http.MethodDelete, apiBase + "cpamp/v8/management/plugins/workbuddy/quota?auth_index=idx-1"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins/workbuddy"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins/store/workbuddy"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins/workbuddy/config"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota/reset"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota/"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/%77orkbuddy/quota"},
 	} {
 		before := len(hits)
 		res := serveRequest(blocked.method, blocked.target, "", "Bearer "+strategyTestAdmin, nil)
@@ -1600,7 +1944,8 @@ func TestCompletedUpgradeBridgeV8CredentialsAndOAuth(t *testing.T) {
 		method string
 		target string
 	}{
-		{http.MethodPost, upgBase + "cpamp/v8/management/credentials"},
+		{http.MethodPatch, upgBase + "cpamp/v8/management/credentials"},
+		{http.MethodPost, upgBase + "cpamp/v8/management/credentials/verify"},
 		{http.MethodGet, upgBase + "cpamp/v8/management/%63redentials"},
 		{http.MethodGet, upgBase + "cpamp/v8/management/oauth/%73tatus"},
 		{http.MethodGet, upgBase + "cpamp/v0/management/oauth-session?state=st_v0"},
@@ -1800,5 +2145,137 @@ func TestFreshCanonicalModelPricesRuntimeModels(t *testing.T) {
 	}
 	if !slices.Equal(payload.UnpricedModels, []string{"alpha-model", "zebra-model"}) {
 		t.Fatalf("unpricedModels = %v", payload.UnpricedModels)
+	}
+}
+
+func TestFreshCanonicalUsageMaintenanceRepairHourlyIdentity(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+	ctx := t.Context()
+
+	const hourMS = int64(time.Hour / time.Millisecond)
+	bucketMS := time.Date(2026, 9, 8, 16, 0, 0, 0, time.UTC).UnixMilli()
+	sum := sha256.Sum256([]byte("fresh-bridge-repair-1"))
+	inputTokens := int64(1000)
+	if _, err := app.legacyApp.Store.InsertEvents(ctx, []usage.Event{{
+		EventHash:                  hex.EncodeToString(sum[:]),
+		TimestampMS:                bucketMS + 1000,
+		Timestamp:                  time.UnixMilli(bucketMS + 1000).UTC().Format(time.RFC3339Nano),
+		Provider:                   "openai",
+		Model:                      "gpt-5.6-sol",
+		RequestedModel:             "gpt-5.6-sol",
+		ResolvedModel:              "gpt-5.6-sol",
+		ServiceTier:                "default",
+		InputTokens:                inputTokens,
+		OutputTokens:               500,
+		NormalizedTotalInputTokens: inputTokens,
+		TotalTokens:                1500,
+		CreatedAtMS:                bucketMS + 1001,
+	}}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	for {
+		res, err := app.legacyApp.Store.CatchUpUsageHourlyAggregate(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up hourly aggregate: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	for {
+		res, err := app.legacyApp.Store.CatchUpUsagePricing(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up pricing rollup: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	rawDB, err := sqliterepo.Open(app.legacyApp.Config.DBPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw'
+		where bucket_ms = ?`, bucketMS); err != nil {
+		t.Fatalf("seed stale row: %v", err)
+	}
+
+	repairPath := currentInstallManagementAPIV2Prefix + "cpamp/v0/management/usage/maintenance/repair-hourly-identity"
+
+	// Missing admin key must fail with 401.
+	unauthReq := httptest.NewRequest(http.MethodPost, repairPath, nil)
+	unauthRR := httptest.NewRecorder()
+	app.canonicalAPI(unauthRR, unauthReq)
+	if unauthRR.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST repair = %d, want 401", unauthRR.Code)
+	}
+
+	// GET on repair endpoint must fail closed at bridge allowlist (404), and POST on base maintenance stays disallowed.
+	getReq := httptest.NewRequest(http.MethodGet, repairPath, nil)
+	getReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	getRR := httptest.NewRecorder()
+	app.canonicalAPI(getRR, getReq)
+	if getRR.Code != http.StatusNotFound {
+		t.Fatalf("GET repair through bridge = %d, want 404", getRR.Code)
+	}
+	postBaseReq := httptest.NewRequest(http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/v0/management/usage/maintenance", nil)
+	postBaseReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	postBaseRR := httptest.NewRecorder()
+	app.canonicalAPI(postBaseRR, postBaseReq)
+	if postBaseRR.Code != http.StatusNotFound {
+		t.Fatalf("POST base maintenance through bridge = %d, want 404", postBaseRR.Code)
+	}
+	directBaseReq := httptest.NewRequest(http.MethodPost, "/v0/management/usage/maintenance", nil)
+	directBaseReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	directBaseRR := httptest.NewRecorder()
+	app.legacy.ServeHTTP(directBaseRR, directBaseReq)
+	if directBaseRR.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct POST /v0/management/usage/maintenance = %d, want 405", directBaseRR.Code)
+	}
+
+	// Authenticated POST with empty body defaults to dry-run and leaves DB untouched.
+	dryReq := httptest.NewRequest(http.MethodPost, repairPath, nil)
+	dryReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	dryRR := httptest.NewRecorder()
+	app.canonicalAPI(dryRR, dryReq)
+	if dryRR.Code != http.StatusOK {
+		t.Fatalf("POST repair dry-run = %d %s, want 200", dryRR.Code, dryRR.Body.String())
+	}
+	var dryRes usageaggregate.HourlyIdentityRepairResult
+	if err := json.Unmarshal(dryRR.Body.Bytes(), &dryRes); err != nil {
+		t.Fatalf("decode dry-run response: %v", err)
+	}
+	if !dryRes.DryRun || dryRes.DriftedBuckets != 1 || dryRes.RepairedBuckets != 0 ||
+		len(dryRes.Buckets) != 1 || dryRes.Buckets[0].Status != usageaggregate.RepairBucketStatusWouldRepair {
+		t.Fatalf("dry-run response = %+v", dryRes)
+	}
+
+	// Authenticated POST with dry_run: false repairs the bucket through the Fresh bridge.
+	applyReq := httptest.NewRequest(http.MethodPost, repairPath, strings.NewReader(`{"dry_run":false}`))
+	applyReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	applyRR := httptest.NewRecorder()
+	app.canonicalAPI(applyRR, applyReq)
+	if applyRR.Code != http.StatusOK {
+		t.Fatalf("POST repair apply = %d %s, want 200", applyRR.Code, applyRR.Body.String())
+	}
+	var applyRes usageaggregate.HourlyIdentityRepairResult
+	if err := json.Unmarshal(applyRR.Body.Bytes(), &applyRes); err != nil {
+		t.Fatalf("decode apply response: %v", err)
+	}
+	if applyRes.DryRun || applyRes.DriftedBuckets != 1 || applyRes.RepairedBuckets != 1 ||
+		len(applyRes.Buckets) != 1 || applyRes.Buckets[0].Status != usageaggregate.RepairBucketStatusRepaired {
+		t.Fatalf("apply response = %+v", applyRes)
+	}
+
+	var modelAfter string
+	if err := rawDB.QueryRowContext(ctx, `select model from usage_hourly_aggregate_v1 where bucket_ms = ?`, bucketMS).Scan(&modelAfter); err != nil {
+		t.Fatalf("read repaired model: %v", err)
+	}
+	if modelAfter != "gpt-5.6-sol" {
+		t.Fatalf("model after Fresh bridge repair = %q, want gpt-5.6-sol", modelAfter)
 	}
 }

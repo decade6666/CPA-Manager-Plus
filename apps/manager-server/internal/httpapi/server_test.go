@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -322,22 +326,22 @@ func TestSetupRejectsDifferentUpstreamWithoutExistingAuthorization(t *testing.T)
 func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 	observed := make(chan observedRequest, 10)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" {
+		if r.URL.Path == "/v8/management/config" {
 			observed <- observedRequest{
 				path: r.URL.Path,
 				auth: r.Header.Get("Authorization"),
 			}
 		}
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" &&
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" &&
 			r.Method == http.MethodPut &&
 			r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -359,7 +363,7 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 		t.Fatalf("setup status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 	got := <-observed
-	if got.path != "/v0/management/config" {
+	if got.path != "/v8/management/config" {
 		t.Fatalf("validation path = %q", got.path)
 	}
 	if got.auth != "Bearer rotated-key" {
@@ -378,9 +382,9 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 
 func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -413,9 +417,9 @@ func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 
 func TestManagerConfigRejectsPollIntervalAboveRetention(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -463,9 +467,9 @@ func TestManagerConfigRejectsInvalidCodexInspectionTimeZone(t *testing.T) {
 
 func TestManagerConfigReadsLegacySetup(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -502,16 +506,16 @@ func TestSetupCanDisableRequestMonitoring(t *testing.T) {
 	configCalls := 0
 	enableCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			configCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" {
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" {
 			enableCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -1018,15 +1022,13 @@ func TestManagerConfigSwitchWritePreservesUntouchedFields(t *testing.T) {
 	var statistics atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v0/management/config":
+		case "/v8/management/config":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case "/v0/management/usage-statistics-enabled":
-			body := struct {
-				Enabled bool `json:"usage-statistics-enabled"`
-			}{}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			statistics.Store(body.Enabled)
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			var enabled bool
+			_ = json.NewDecoder(r.Body).Decode(&enabled)
+			statistics.Store(enabled)
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -1107,7 +1109,7 @@ func TestManagerConfigSwitchWritePreservesUntouchedFields(t *testing.T) {
 			}
 		}
 	}
-	if statistics.Load() {
+	if !statistics.Load() {
 		t.Fatal("enabling the switch never reached the CPA's usage statistics")
 	}
 
@@ -1281,17 +1283,31 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 			t.Fatalf("unauthenticated oversized PUT Connection = %q, want close", got)
 		}
 
-		// Authenticated oversized body (>64 KiB) hits MaxBytesReader -> 400 too large + Connection: close.
+		// Authenticated oversized body (>64 KiB) with known Content-Length -> 413 + Connection: close.
 		oversized := `{"config":{"collector":{"enabled":false,"queue":"` + strings.Repeat("a", 70<<10) + `"}}}`
 		authBigReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
 		authBigReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
 		authBigRR := httptest.NewRecorder()
 		h.ServeHTTP(authBigRR, authBigReq)
-		if authBigRR.Code != http.StatusBadRequest || !strings.Contains(authBigRR.Body.String(), "request body too large") {
-			t.Fatalf("authenticated oversized PUT status = %d body=%s, want 400 request body too large", authBigRR.Code, authBigRR.Body.String())
+		if authBigRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authBigRR.Body.String(), "request body is too large") {
+			t.Fatalf("authenticated oversized PUT status = %d body=%s, want 413 request body is too large", authBigRR.Code, authBigRR.Body.String())
 		}
 		if got := authBigRR.Header().Get("Connection"); got != "close" {
 			t.Fatalf("authenticated oversized PUT Connection = %q, want close", got)
+		}
+
+		// Authenticated oversized chunked body (unknown Content-Length) hits MaxBytesReader -> 413 + Connection: close.
+		authChunkedReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
+		authChunkedReq.ContentLength = -1
+		authChunkedReq.TransferEncoding = []string{"chunked"}
+		authChunkedReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		authChunkedRR := httptest.NewRecorder()
+		h.ServeHTTP(authChunkedRR, authChunkedReq)
+		if authChunkedRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authChunkedRR.Body.String(), "request body too large") {
+			t.Fatalf("authenticated chunked oversized PUT status = %d body=%s, want 413 request body too large", authChunkedRR.Code, authChunkedRR.Body.String())
+		}
+		if got := authChunkedRR.Header().Get("Connection"); got != "close" {
+			t.Fatalf("authenticated chunked oversized PUT Connection = %q, want close", got)
 		}
 
 		// Trailing JSON token after closing brace is rejected with 400.
@@ -1349,4 +1365,58 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 		}
 		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, or retention is required")
 	})
+}
+
+func TestServerResponsesCarrySingleNoIndexRobotsTag(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add(middleware.RobotsTagHeader, "index, follow")
+		w.Header().Add(middleware.RobotsTagHeader, middleware.NoIndexRobotsTag)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	handler := newTestHandler(t, upstream.URL, true)
+	want := []string{middleware.NoIndexRobotsTag}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		authHeader string
+		wantStatus int
+	}{
+		{name: "health", method: http.MethodGet, path: "/health", wantStatus: http.StatusOK},
+		{name: "management panel", method: http.MethodGet, path: "/management.html", wantStatus: http.StatusOK},
+		{name: "brand favicon", method: http.MethodGet, path: "/favicon.ico", wantStatus: http.StatusOK},
+		{name: "brand apple touch icon", method: http.MethodGet, path: "/apple-touch-icon.png", wantStatus: http.StatusOK},
+		{name: "not found", method: http.MethodGet, path: "/nonexistent-path", wantStatus: http.StatusNotFound},
+		{name: "proxied management deduplicates upstream X-Robots-Tag", method: http.MethodGet, path: "/v0/management/config", authHeader: "Bearer " + testutil.AdminKey, wantStatus: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rr.Code, tc.wantStatus, rr.Body.String())
+			}
+			if got := rr.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+				t.Fatalf("X-Robots-Tag = %v, want %v", got, want)
+			}
+		})
+	}
+
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedProxy := middleware.NoIndex(httputil.NewSingleHostReverseProxy(upstreamURL))
+	rec := httptest.NewRecorder()
+	wrappedProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if got := rec.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("wrapped ReverseProxy X-Robots-Tag = %v, want %v", got, want)
+	}
 }

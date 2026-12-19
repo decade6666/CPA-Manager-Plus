@@ -24,10 +24,6 @@ import (
 )
 
 var (
-	// Version is the build-time launcher version injected via -ldflags "-X main.Version=...".
-	Version = "dev"
-	// SourceCommit is the build-time git commit SHA injected via -ldflags "-X main.SourceCommit=...".
-	SourceCommit = "unknown"
 	// ExtraTrustedSlotPublicKey is an optional "<key_id>:<64-lowercase-hex-ed25519-pubkey>"
 	// entry injectable ONLY at link time via -ldflags for offline unit/E2E testing.
 	// Public keys are NEVER read from environment variables or filesystem files.
@@ -71,8 +67,19 @@ var requiredSlotShareFiles = []string{
 	"share/cpamp/runtime/seed-lineage.json",
 	"share/cpamp/runtime/cpa-artifact.json",
 	"share/cpamp/release/base-abi.json",
+	"share/cpamp/release/third-party-inventory.txt",
+	"share/cpamp/release/source-dependency-inventory.json",
 }
 
+const requiredSlotLicenseFile = "share/licenses/cpamp/LICENSE"
+const requiredSlotLicensesPrefix = "share/licenses/"
+
+// Runtime verification enforces Ed25519 authenticity plus structural presence
+// of the CPAMP MIT license, third-party notices, and release inventories.
+// Exact byte matching against the repository LICENSE lives in the release
+// producer/verifier (package-cpamp-slot.mjs / generate-release-info.mjs) so
+// already-installed launchers can still verify future signed slots if the
+// LICENSE copyright year changes.
 // SlotError carries a machine-readable contract error code and HTTP status.
 type SlotError struct {
 	Code       string
@@ -652,11 +659,28 @@ func VerifySlotManifestBytes(
 		if !ok {
 			return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot manifest missing required metadata file %s", reqShare), nil)
 		}
-		if entry.Mode != "0444" {
-			return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot metadata file %s must declare mode 0444", reqShare), nil)
+		if entry.Mode != "0444" || entry.Size <= 0 {
+			return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot metadata file %s must declare mode 0444 and non-zero size", reqShare), nil)
 		}
 	}
-
+	if entry, ok := manifest.Files[requiredSlotLicenseFile]; !ok {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot manifest missing required MIT license %s", requiredSlotLicenseFile), nil)
+	} else if entry.Mode != "0444" || entry.Size <= 0 {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot MIT license %s must declare mode 0444 and non-zero size", requiredSlotLicenseFile), nil)
+	}
+	hasThirdPartyNotice := false
+	for relPath, entry := range manifest.Files {
+		if relPath == requiredSlotLicenseFile || !strings.HasPrefix(relPath, requiredSlotLicensesPrefix) {
+			continue
+		}
+		if entry.Mode == "0444" && entry.Size > 0 {
+			hasThirdPartyNotice = true
+			break
+		}
+	}
+	if !hasThirdPartyNotice {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, "slot manifest missing required third-party notices under share/licenses/", nil)
+	}
 	return &manifest, nil
 }
 

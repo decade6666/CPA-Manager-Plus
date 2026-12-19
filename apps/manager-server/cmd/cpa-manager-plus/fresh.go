@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/freshbootstrap"
 	healthcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/health"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
@@ -194,6 +195,7 @@ type freshApplication struct {
 	runtimeExternal    *runtimeservice.ExternalClient
 	embeddedModeLock   sync.Mutex
 	embeddedExecution  freshEmbeddedExecutionGate
+	embeddedReconciler atomic.Pointer[runtimeservice.Reconciler]
 	desiredState       runtimeservice.DesiredStateStore
 	runtimeSettings    setting.Repository
 	runtimeJournal     *freshRuntimeJournal
@@ -255,9 +257,11 @@ type freshApplication struct {
 	usageAwaitID                     uint64
 	usageAwaitArmed                  atomic.Bool
 	usageStartupPending              atomic.Bool
+	embeddedLifecycleEpoch           atomic.Uint64
 	lastStartedDisableSeq            int64
 	obsMu                            sync.Mutex
 	warmStartPending                 bool
+	discardedWarmRunID               uint64 // guarded by obsMu; never publish an aborted warm run
 	pendingWarmObs                   *collector.ObservationEvent
 	lastObserved                     collector.ObservationEvent
 	runObsWaiters                    map[uint64]*runObservationWaiter
@@ -385,6 +389,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// GET external/usage), and Managed/Adopt reconcile the host-bound Collector
 	// after PUT.
 	legacyContext.ManagerConfigService.UseExternalCollectorLifecycle()
+	legacyContext.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+		return a.resolveEffectiveRuntimeMode(modeCtx)
+	})
 	legacyContext.ManagerConfigService.SetCPAUsageProbeAllowed(func(probeCtx context.Context) bool {
 		if a.store == nil {
 			return true
@@ -399,13 +406,17 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		legacyContext.DatabaseMaintenance = freshDatabaseStatusProvider{dbPath: dbPath}
 	}
 	a.legacyStore = legacyStore
+	legacyStore.SetDerivedMaintenanceInitialDelay(18 * time.Second)
 	a.accountHistoryRollupWorker = worker.NewAccountHistoryRollupWorker(legacyStore)
+	a.accountHistoryRollupWorker.SetInitialDelay(0)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
+	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
 	if legacyContext.ModelPriceService != nil {
 		legacyContext.ModelPriceService.SetPricesChangedNotifier(a.usageDerivedRollupWorker.Wake)
 	}
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
+		a.usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
 	}
 	if cfg.DashboardHourlyRollupEnabled && legacyContext.UsageService != nil && legacyContext.ManagerConfigService != nil {
 		initialDays := 0
@@ -426,8 +437,10 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	legacyCollector.SetPreObserveSeqFunc(a.readUsageDisableSeq)
 	legacyCollector.SetObservationCallbacks(a.handleCollectorObserved, a.handleCollectorUnreplayedDisconnect)
 	legacyCollector.SetFirstPollErrorHandler(a.handleCollectorFirstPollError)
+	legacyCollector.SetRuntimeIncarnationFunc(a.embeddedRuntimeIncarnation)
 	// derived usage rollups so archive verification and retention have complete coverage.
 	initialProjection := identityprojection.NewWorker(legacyStore.IdentityProjections)
+	initialProjection.SetPeriodicPhaseOffset(9 * time.Second)
 	a.usageProjection = initialProjection
 	a.initialUsageProjection = initialProjection
 	if legacyContext.UsageService != nil {
@@ -447,18 +460,6 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		})
 	}
 	a.usageCacheMigrationWorker = worker.NewUsageCacheAccountingMigrationWorker(legacyStore, func() {
-		if a.accountHistoryRollupWorker != nil {
-			a.accountHistoryRollupWorker.Wake()
-		}
-		if a.usageDerivedRollupWorker != nil {
-			a.usageDerivedRollupWorker.Wake()
-		}
-		if a.usageHourlyAggregateWorker != nil {
-			a.usageHourlyAggregateWorker.Wake()
-		}
-		if a.usageProjection != nil {
-			a.usageProjection.Wake()
-		}
 		a.launchBackground(func() {
 			workerCtx := a.lifecycleContext(a.runCtx)
 			if workerCtx == nil {
@@ -478,6 +479,20 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				retention.Start(workerCtx)
 			}
 		})
+	})
+	a.usageCacheMigrationWorker.SetDerivedInvalidatedCallback(func() {
+		if a.accountHistoryRollupWorker != nil {
+			a.accountHistoryRollupWorker.Wake()
+		}
+		if a.usageDerivedRollupWorker != nil {
+			a.usageDerivedRollupWorker.Wake()
+		}
+		if a.usageHourlyAggregateWorker != nil {
+			a.usageHourlyAggregateWorker.Wake()
+		}
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
 	})
 	legacyCollector.SetUsageEventHandler(worker.NewUsageEventFanout(
 		a.accountHistoryRollupWorker,
@@ -593,6 +608,16 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		// The explicit private profile keeps its own host-supplied Collector
 		// authority. Managed and External installs never reach this branch and
 		// therefore never fall back to it.
+		a.collectorWorker.SetRuntimeStarter(func(startCtx context.Context, runtimeCfg collector.RuntimeConfig, start func(context.Context, collector.RuntimeConfig) error) {
+			mode, modeErr := a.resolveEffectiveRuntimeMode(startCtx)
+			if modeErr != nil {
+				return
+			}
+			if mode == model.RuntimeModeEmbedded {
+				runtimeCfg.CollectorMode = "subscribe"
+			}
+			_ = start(startCtx, runtimeCfg)
+		})
 		a.privateCollector = func(ctx context.Context) bool {
 			if a.collectorWorker == nil {
 				return false
@@ -636,6 +661,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				return a.externalSource(ctx)
 			},
 		)
+		externalAuthority.SetExternalCommitFence(freshExternalCommitFence(storeView))
 		a.keyApply = freshkeyapply.NewStrategySelector(
 			func(op bootstrap.FreshOperation) *freshkeyapply.Service {
 				switch {
@@ -694,7 +720,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// the command line cannot disagree about whether the upgrade finished.
 	a.upgradeWizard = a.newUpgradeWizard()
 	a.fixed = freshbootstrap.Handler{Authority: a.authority, Routing: a.routing, Current: a.current,
-		Shell: httpapi.BootstrapWebHandler(), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
+		Shell: httpapi.BootstrapWebHandlerWithEdgeAuth(cfg.EdgeAuthSameOriginCookies), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
 		Adoption: http.HandlerFunc(a.fixedAdoption), Artifact: http.HandlerFunc(a.fixedArtifact),
 		Upgrade: a.upgradeWizard}
 	return a
@@ -977,7 +1003,11 @@ func (a *freshApplication) Close() {
 			a.collectorWorker.Stop(context.Background())
 		}
 		if a.legacyCollector != nil {
-			_ = a.legacyCollector.StopAndWait(context.Background())
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := a.legacyCollector.StopAndWait(stopCtx); err != nil {
+				log.Printf("Fresh collector stop: %v", err)
+			}
+			cancelStop()
 		}
 		// 6. Close WAL maintenance and drain derived rollup/migration workers
 		// after all producers have stopped.
@@ -1044,6 +1074,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Connection", "close")
 		w.Header().Set("Cache-Control", "no-store")
+		middleware.SetNoIndexHeader(w)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -1088,7 +1119,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The plugin capability is a claim about the saved connection, so it is
 	// announced only when that connection proves it; a route existing is not a
 	// capability.
-	withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable).ServeHTTP(w, r)
+	middleware.NoIndex(withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable)).ServeHTTP(w, r)
 }
 
 func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
@@ -1166,6 +1197,11 @@ func (a *freshApplication) serveLegacyEntryAlias(w http.ResponseWriter, r *http.
 func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 	op, err := a.current(r.Context())
 	if err != nil {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		if errors.Is(err, freshstore.ErrNotFresh) {
 			http.NotFound(w, r)
 			return
@@ -1174,6 +1210,9 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if op.Routing.Target == "" {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -1184,6 +1223,11 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			snapshot = a.routing.Snapshot(r.Context())
 		}
 		if !snapshot.PublicAPIActive() {
+			if !proxysvc.RequestWithinControlPrefix(r, op.Routing.Target) && proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
 			if snapshot.State == routing.SnapshotUnavailable {
 				reloaded, loadErr := a.store.Load(r.Context())
 				if loadErr != nil && !errors.Is(loadErr, freshstore.ErrNotFresh) ||
@@ -1195,12 +1239,54 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		httpapi.FullWebHandler(snapshot, api).ServeHTTP(w, r)
+		effectivePrefix := op.Routing.Target
+		if eff, ok := snapshot.EffectiveControlBasePath(); ok && eff != "" {
+			effectivePrefix = eff
+		}
+		if !proxysvc.RequestWithinControlPrefix(r, effectivePrefix) {
+			if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+				w.Header().Set("Cache-Control", "no-store")
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if proxysvc.IsNonCanonicalBridgedControlRequest(r, effectivePrefix) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
+		a.fullWebHandler(snapshot, api).ServeHTTP(w, r)
+		return
+	}
+	if !proxysvc.RequestWithinControlPrefix(r, op.Routing.Target) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if proxysvc.IsNonCanonicalBridgedControlRequest(r, op.Routing.Target) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
 		return
 	}
 	// The pending route is explicitly owned by the existing Fresh checkpoint;
 	// it is a verification candidate and never a verified-effective snapshot.
-	httpapi.InitialFullWebHandler(op.Routing.Target, api).ServeHTTP(w, r)
+	a.initialFullWebHandler(op.Routing.Target, api).ServeHTTP(w, r)
+}
+
+func (a *freshApplication) fullWebHandler(snap routing.RoutingSnapshot, api http.Handler) http.Handler {
+	if testUpgradeFullWebDist != nil {
+		return fullweb.Handler{Snapshot: snap, Dist: testUpgradeFullWebDist, API: api, EdgeAuthSameOriginCookies: a.cfg.EdgeAuthSameOriginCookies}
+	}
+	return httpapi.FullWebHandlerWithEdgeAuth(snap, api, a.cfg.EdgeAuthSameOriginCookies)
+}
+
+func (a *freshApplication) initialFullWebHandler(target string, api http.Handler) http.Handler {
+	if testUpgradeFullWebDist != nil {
+		return fullweb.InitialHandler{Target: target, Dist: testUpgradeFullWebDist, API: api, EdgeAuthSameOriginCookies: a.cfg.EdgeAuthSameOriginCookies}
+	}
+	return httpapi.InitialFullWebHandlerWithEdgeAuth(target, api, a.cfg.EdgeAuthSameOriginCookies)
 }
 
 func writeFreshCanonicalStoreUnavailable(w http.ResponseWriter, r *http.Request) {
@@ -1245,6 +1331,12 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	base := op.Routing.Target + routing.PublicAPIV2Suffix + "/"
 	resource := strings.TrimPrefix(r.URL.Path, base)
 	if resource == r.URL.Path {
+		http.NotFound(w, r)
+		return
+	}
+	if (resource == "cpamp" || strings.HasPrefix(resource, "cpamp/") || strings.HasPrefix(resource, "cpamp;")) &&
+		!proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -1797,6 +1889,7 @@ func freshDriver(cfg config.Config) freshrouting.Driver {
 	driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 		IngressControlURL: strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")),
 		PublicOrigin:      freshPublicOriginFromEnv(),
+		ControlToken:      freshrouting.IngressControlTokenFromEnv(),
 	})
 	if err != nil {
 		return nil
@@ -1842,6 +1935,7 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	workerCtx := app.lifecycleContext(ctx)
 	app.runCtx = workerCtx
 	op := app.prepareCompletedStartup(workerCtx, opened.Record.Operation)
+	h.SetTrialReadiness(app.trialReadiness)
 	h.SetFreshHandler(app)
 	if app.runtime != nil && app.embeddedDesiredStateInner() != nil {
 		app.launchBackground(func() {
